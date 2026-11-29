@@ -44,6 +44,8 @@ data class ChatMessage(
     val suggestionTopic: String = "",
     val suggestionCardId: String = "",
     val suggestionTurn: String = "",
+    /** v92 话题漂移确认：仅展示，用户确认后才移出尾部到独立会话（role="drift"） */
+    val driftReason: String = "",
 )
 
 /**
@@ -2185,6 +2187,7 @@ object AiConsoleClient {
             delay(400L)
             refreshHistory()
             maybeShowRecallSuggestion()
+            maybeShowDriftConfirm()
         }
     }
 
@@ -2218,6 +2221,41 @@ object AiConsoleClient {
             try { request(path, "POST", payload) } catch (_: Exception) {}
             synchronized(_messages) {
                 _messages.removeAll { it.role == "suggestion" && it.suggestionCardId == cardId && it.suggestionTurn == turn }
+            }
+            notifyListeners()
+        }
+    }
+
+    /** v92: 拉取待确认的话题漂移，作为只展示消息插入；绝不自动移出。 */
+    private suspend fun maybeShowDriftConfirm() {
+        val sid = currentSessionId() ?: return
+        val r = try {
+            request("/api/topic/drift?s=" + enc(sid), "GET", null)
+        } catch (_: Exception) { null } ?: return
+        val p = r.optJSONObject("pending") ?: return
+        val turn = p.optString("turn")
+        if (turn.isBlank()) return
+        val reason = p.optString("reason")
+        synchronized(_messages) {
+            if (_messages.any { it.role == "drift" && it.suggestionTurn == turn }) return
+            _messages.add(ChatMessage(
+                role = "drift",
+                text = if (reason == "slow_drift") "话题在缓慢偏移，是否移出到独立会话？" else "话题已切换，是否移出到独立会话？",
+                suggestionTopic = p.optString("topic"),
+                suggestionTurn = turn, driftReason = reason))
+        }
+        notifyListeners()
+    }
+
+    /** v92: 用户点了移出/留下 —— 调后端并把卡片移除；移出后刷新会话列表。 */
+    fun decideDriftSplit(yes: Boolean, turn: String) {
+        val sid = currentSessionId() ?: return
+        val path = if (yes) "/api/topic/drift/confirm" else "/api/topic/drift/dismiss"
+        val payload = JSONObject().put("session", sid).put("turn", turn).toString()
+        scope.launch {
+            try { request(path, "POST", payload) } catch (_: Exception) { return@launch }
+            synchronized(_messages) {
+                _messages.removeAll { it.role == "drift" && it.suggestionTurn == turn }
             }
             notifyListeners()
         }

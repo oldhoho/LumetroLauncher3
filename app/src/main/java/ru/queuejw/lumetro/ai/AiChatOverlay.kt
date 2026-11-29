@@ -2211,6 +2211,7 @@ class AiChatOverlay(
     private fun bubble(msg: ChatMessage, index: Int): View {
         // P2b: recall 建议是可点击的提示卡，绝不自动恢复话题。
         if (msg.role == "suggestion") return suggestionBubble(msg)
+        if (msg.role == "drift") return driftBubble(msg)
         val isUser = msg.role == "user"
         val wrap = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -2477,6 +2478,48 @@ class AiChatOverlay(
         }
         row.addView(chip("恢复", true))
         row.addView(chip("忽略", false))
+        wrap.addView(row)
+        return wrap
+    }
+
+    // v92: 话题漂移确认卡。与 Web 端 .drift-card 一致：主线保持原主题，
+    // 用户确认后把尾部逐字节移到独立会话，不回切、不重锚。
+    private fun driftBubble(msg: ChatMessage): View {
+        val wrap = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.START
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#FF232830"))
+                setStroke(dp(1), Color.parseColor("#FF3A4657"))
+            }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        wrap.addView(TextView(context).apply {
+            text = msg.text + (if (msg.suggestionTopic.isNotBlank()) "「${msg.suggestionTopic}」" else "")
+            textSize = 13f
+            setTextColor(Color.parseColor("#FFE8E8E8"))
+        })
+        val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0) }
+        fun chip(label: String, yes: Boolean): TextView = TextView(context).apply {
+            text = label
+            textSize = 12f
+            setTextColor(Color.parseColor(if (yes) "#FF9FD8C0" else "#FFB9B0C8"))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(9).toFloat()
+                setColor(Color.parseColor(if (yes) "#FF2E4A42" else "#FF33343E"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(8) }
+            setOnClickListener { AiConsoleClient.decideDriftSplit(yes, msg.suggestionTurn) }
+        }
+        row.addView(chip("移出到独立会话", true))
+        row.addView(chip("留在主线", false))
         wrap.addView(row)
         return wrap
     }
