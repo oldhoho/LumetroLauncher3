@@ -2247,17 +2247,23 @@ object AiConsoleClient {
         notifyListeners()
     }
 
-    /** v92: 用户点了移出/留下 —— 调后端并把卡片移除；移出后刷新会话列表。 */
+    /** v94: 用户点了移出/留下 —— 调后端并把卡片移除。
+     *  移出成功后后端返回 new_session，直接跳到该独立会话：
+     *  用户落在漂移内容实际所在处；主线只删漂移尾部、前缀冻结不变。 */
     fun decideDriftSplit(yes: Boolean, turn: String) {
         val sid = currentSessionId() ?: return
         val path = if (yes) "/api/topic/drift/confirm" else "/api/topic/drift/dismiss"
         val payload = JSONObject().put("session", sid).put("turn", turn).toString()
         scope.launch {
-            try { request(path, "POST", payload) } catch (_: Exception) { return@launch }
+            val resp = try { request(path, "POST", payload) } catch (_: Exception) { null }
             synchronized(_messages) {
                 _messages.removeAll { it.role == "drift" && it.suggestionTurn == turn }
             }
             notifyListeners()
+            if (yes && resp != null) {
+                val ns = resp.optString("new_session", "")
+                if (ns.isNotBlank() && SESSION_RE.matches(ns)) switchSession(ns)
+            }
         }
     }
 
