@@ -200,6 +200,22 @@ object AiConsoleClient {
     var statusText = "AI 空闲"
         private set
 
+    /** 会话标题缓存：end 事件的权威标题 / meta 轮询 / 会话列表都会写这里。
+     *  AI 窗顶栏同步读它刷新，避免跑完再发一次 GET 与后端写标题竞态。 */
+    @Volatile
+    private var cachedTitleSid: String? = null
+    @Volatile
+    private var cachedTitle: String? = null
+
+    fun knownTitle(sid: String?): String? =
+        if (sid != null && sid == cachedTitleSid) cachedTitle else null
+
+    private fun rememberTitle(sid: String?, title: String?) {
+        if (sid.isNullOrBlank() || title.isNullOrBlank()) return
+        cachedTitleSid = sid
+        cachedTitle = title
+    }
+
     @Volatile
     var step = ""
         private set
@@ -1105,6 +1121,8 @@ object AiConsoleClient {
                 list.add(SessionItem(id, title, o.optString("mode"), o.optLong("mtime"),
                     think, search, o.optString("group"), o.optBoolean("pinned")))
             }
+            // 列表里的标题顺手入缓存，切会话时顶栏可同步显示，无需再发一次请求
+            list.firstOrNull { it.id == sessionId }?.let { rememberTitle(it.id, it.title) }
             onResult(list)
         }
     }
@@ -1634,6 +1652,10 @@ object AiConsoleClient {
     private suspend fun applyRemoteMeta(sid: String) {
         val r = request("/api/sessions/meta?s=" + enc(sid), "GET", null) ?: return
         val m = r.optJSONObject("meta") ?: return
+        // Web 端改名/漂移确认/压缩改名都只落 meta：标题变了也要推给顶栏，
+        // 否则本地跑完一轮前的改动永远看不到（旧逻辑只同步模式/开关）。
+        // 放在签名早退之前，首次基线读取也能把当前标题带进缓存。
+        rememberTitle(sid, m.optString("title"))
         val sig = metaSignature(m)
         if (sig == lastMetaSig) return
         if (lastMetaSig == null) { lastMetaSig = sig; return }
@@ -2145,6 +2167,12 @@ object AiConsoleClient {
 
     private fun finishFromResult(res: JSONObject?) {
         running = false
+        // v100: 后端先把标题写进 meta 再发 end，并在 end 载荷里带上权威标题。
+        // 这里直接入缓存：render() 同步刷新顶栏，不必再发一次 /api/sessions 与
+        // 后端写盘竞态（旧逻辑导致标题永远慢一轮）。
+        val sid = currentSessionId()
+        val endTitle = res?.optString("title").orEmpty()
+        if (!endTitle.isBlank()) rememberTitle(sid, endTitle)
         // 本轮最终用量并入会话累计；end 重放时 runUsageCommitted 已置位，不会重复记账
         commitRunUsage()
         val exit = res?.optInt("exit", 0) ?: 0
@@ -2259,6 +2287,9 @@ object AiConsoleClient {
             synchronized(_messages) {
                 _messages.removeAll { it.role == "drift" && it.suggestionTurn == turn }
             }
+            // 确认/拒绝漂移都会改标题（主线恢复旧话题 / 分支首注），立刻拉一次
+            // meta 让顶栏跟上，不等 1.5s 轮询。
+            applyRemoteMeta(sid)
             notifyListeners()
             if (yes && resp != null) {
                 val ns = resp.optString("new_session", "")

@@ -1664,19 +1664,30 @@ class AiChatOverlay(
         }
     }
 
-    /** 标题栏显示当前会话标题（与网页端一致）；sid 变化时异步拉取，避免每个 token 重复请求。
-     *  [force] 用于运行结束后后端 auto_title 改了标题的场景，需绕过 sid 相等判断重拉。 */
+    /** 标题栏显示当前会话标题（与网页端一致）。
+     *  v100: 先读客户端缓存（end 事件权威标题 / meta 轮询 / 会话列表已写入），
+     *  同步刷新，消除了"跑完再异步拉列表"与后端 auto_title 写盘的竞态。
+     *  只有缓存未命中时才异步拉取；sid 变化时仍先放短 id 占位。
+     *  [force] 保留给运行结束场景：即使缓存命中也再拉一次做最终校准。 */
     private fun refreshSessionTitle(sid: String?, force: Boolean = false) {
-        val changed = sid != headerSessionId
-        if (!force && !changed) return
-        val switched = headerSessionId != null && changed
-        headerSessionId = sid
         if (sid.isNullOrBlank()) {
-            headerTitle.text = "新会话"
+            if (headerSessionId != null || headerTitle.text.isNotBlank()) headerTitle.text = "新会话"
+            headerSessionId = null
             return
         }
-        // 切换会话时先用短 id 占位，避免异步拉取期间停留上一个会话的标题
-        if (switched) headerTitle.text = sid.take(8)
+        val changed = sid != headerSessionId
+        val switched = headerSessionId != null && changed
+        headerSessionId = sid
+        // 每次 render 都拿缓存对一次：meta 轮询改了标题（Web 端改名、漂移确认、
+        // 压缩改名）时也会触发 notifyListeners，这里就能即时跟上，不再等跑完一轮。
+        val cached = AiConsoleClient.knownTitle(sid)
+        if (!cached.isNullOrBlank() && headerTitle.text.toString() != cached) {
+            headerTitle.text = cached
+        }
+        if (!force && !changed) return
+        if (cached.isNullOrBlank() && (switched || headerTitle.text.isBlank())) {
+            headerTitle.text = sid.take(8)
+        }
         AiConsoleClient.loadSessions { list ->
             val title = list.firstOrNull { it.id == sid }?.title
             if (!title.isNullOrBlank()) headerTitle.text = title
