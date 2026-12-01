@@ -94,15 +94,13 @@ object AiConsoleClient {
     /**
      * 客户端重试风暴去重窗口。后台被系统杀掉时，用户反复点发送会让同一条消息
      * 被多次提交；后端虽有 12s 去重，但跨窗口或换实例仍会漏过，每条都成为新
-     * turn，直连模式再用 recent_history 全部重放 → 输入 token 雪球。
+     * turn，纯对话模式再用 recent_history 全部重放 → 输入 token 雪球。
      * 客户端在更长的窗口内拦截重复提交，从源头掐断重试风暴。
      */
     private const val SEND_DEDUP_WINDOW_MS = 60_000L
 
-    /** 与后端 WORK_MODES 对齐的合法模式集合。v105: chat 砍掉，仅作老会话兼容键 */
-    private val WORK_MODES_CLIENT = setOf("full", "lite", "custom", "device", "secretary", "chat")
-    private const val DEFAULT_MODE = "secretary"   // v105: 新会话默认助手模式
-    private const val LEGACY_MODE = "chat"          // 老会话兼容，UI 不再提供
+    /** 与后端 WORK_MODES 对齐的合法模式集合 */
+    private val WORK_MODES_CLIENT = setOf("full", "lite", "chat", "custom", "device", "secretary")
 
     /** 与后端 SESSION_RE 一致：s-YYMMDD-HHMM-xxxx */
     private val SESSION_RE = Regex("^s-\\d{6}-\\d{4}-[0-9a-z]{4}$")
@@ -166,13 +164,12 @@ object AiConsoleClient {
     private var sessionId: String? = null
 
     /**
-     * 当前会话发送时使用的模式。v105 默认 secretary（助手，含会话自动管理）：
-     * 启动器场景是快速问答，用 full 会加载工具/AGENTS.md 并可能在无设备控制权的
-     * 沙箱里陷入反复探测（正是日志里十几万 token 的来源）。切换已有会话时跟随
-     * 该会话自身 mode；老会话的 chat 仍按原样直连、前缀不变。
+     * 当前会话发送时使用的模式。默认 chat（纯对话）：启动器场景是快速问答，
+     * 用 full 会加载工具/AGENTS.md 并可能在无设备控制权的沙箱里陷入反复探测
+     * （正是日志里十几万 token 的来源）。切换已有会话时跟随该会话自身 mode。
      */
     @Volatile
-    private var currentMode: String = DEFAULT_MODE
+    private var currentMode: String = "chat"
 
     /** 网页端「深度思考 / 智能搜索」的本会话快速覆盖；null 表示沿用模式预设 */
     @Volatile
@@ -727,7 +724,7 @@ object AiConsoleClient {
 
     // ------------------------------------------------------------ work modes
     // 对齐 CodexWeb v58：内部 key 固定（后端按它区分直连/技能编排/Codex），
-    // 五种模式的名称、说明、推理强度、开关与携带系统词都可编辑，保存在本机 modeDefs。
+    // 六个模式的名称、说明、推理强度、开关与携带系统词都可编辑，保存在本机 modeDefs。
 
     data class ModeCfg(
         val name: String, val desc: String, val effort: String,
@@ -743,14 +740,12 @@ object AiConsoleClient {
     val MODE_DEFAULTS = mapOf(
         "full"   to ModeCfg("全能", "全部工具 + 高强度推理", "high", true, true, true),
         "lite"   to ModeCfg("轻量", "基础工具 + 低推理", "low", false, false, true),
+        "chat"   to ModeCfg("纯对话", "极简直连 API，零系统提示/零工具，最省 Token", "minimal", false, false, false),
         "device" to ModeCfg("手机控制", "从技能模块编排流程，不能自由操控手机", "minimal", false, false, false),
         "custom" to ModeCfg("自定义", "自定义选项", "medium", false, false, true),
-        // v105: 助手是唯一带会话自动管理的模式，也是新会话默认。
-        "secretary" to ModeCfg("助手", "会话自动管理 + 跨会话私人助手", "low", false, false, false),
+        // 助手：跨会话私人助手，长期记忆 + 稳定人格；走直连 API，由后端注入编译画像。
+        "secretary" to ModeCfg("助手", "跨会话私人助手，长期记忆 + 稳定人格", "low", false, false, false),
     )
-    // v105: 纯对话已砍。`chat` 仅作老会话兼容：显示名与默认配置不进 MODE_DEFAULTS
-    // （否则模式条会多出一个可点按钮），单独放这里供 modeLabel/modeCfg 回退。
-    private val LEGACY_MODE_CFG = ModeCfg("纯对话（旧）", "遗留直连模式", "minimal", false, false, false)
 
     private var modeDefsCache: Map<String, ModeCfg>? = null
 
@@ -777,7 +772,7 @@ object AiConsoleClient {
     }
 
     /**
-     * 五种模式的可编辑配置。优先级：服务端 /api/config.modeDefs > 本机缓存/prefs。
+     * 六个模式的可编辑配置。优先级：服务端 /api/config.modeDefs > 本机缓存/prefs。
      * 服务端是跨端唯一权威——Web 端改了模式名/开关，启动器下一轮轮询即可看到。
      * 首次读取会把旧 customCfg / injectMode 迁移进来，避免升级后丢失自定义。
      */
@@ -861,13 +856,11 @@ object AiConsoleClient {
 
     /** 当前模式的基础配置（不含本会话快速开关），对齐 Web 端 modeCfg() */
     fun modeCfg(mode: String = currentMode): ModeCfg =
-        modeDefs()[mode] ?: modeDefs()["custom"] ?: MODE_DEFAULTS[DEFAULT_MODE]!!
+        modeDefs()[mode] ?: modeDefs()["custom"] ?: MODE_DEFAULTS["chat"]!!
 
     /** 与 Web 端 modeLabel() 一致：取当前可编辑的模式名 */
     fun modeLabel(mode: String): String =
-        modeDefs()[mode]?.name?.ifBlank { null }
-            ?: MODE_DEFAULTS[mode]?.name
-            ?: (if (mode == LEGACY_MODE) LEGACY_MODE_CFG.name else mode)
+        modeDefs()[mode]?.name?.ifBlank { null } ?: MODE_DEFAULTS[mode]?.name ?: mode
 
     /** 智能模式提醒策略：两端共用 /api/config.suggestMode */
     data class SuggestCfg(val policy: String = "cautious", val preferred: String = "auto")
@@ -907,7 +900,7 @@ object AiConsoleClient {
 
     // ------------------------------------------------------- 系统词预设库
     // 与 Web 端 localStorage 的 cx.prompts / cx.injectMode / cx.promptBind 同语义，
-    // 启动器用 SharedPreferences 持久化；助手/手机控制模式仍不注入额外系统词。
+    // 启动器用 SharedPreferences 持久化；纯对话/手机控制模式仍不注入。
 
     data class PromptPreset(val id: String, val name: String, val text: String)
 
@@ -991,7 +984,7 @@ object AiConsoleClient {
 
     /**
      * 与网页端 effectiveSystemPrompt() 一致：系统词由当前模式直接携带。
-     * 各直连模式都支持，只有显式勾选注入并选了预设才生效。
+     * 所有模式（含纯对话）都支持，只有显式勾选注入并选了预设才生效。
      */
     fun effectiveSystemPrompt(): String {
         val cfg = modeCfg()
@@ -1180,8 +1173,8 @@ object AiConsoleClient {
         activeJob = null
         hadError = false
         recentSends.clear()
-        // 跟随该会话自身模式（网页端设置的 full/secretary/... 原样沿用；老 chat 兼容）
-        currentMode = if (mode in WORK_MODES_CLIENT) mode!! else DEFAULT_MODE
+        // 跟随该会话自身模式（网页端设置的 chat/full/... 原样沿用）
+        currentMode = if (mode in WORK_MODES_CLIENT) mode!! else "chat"
         sessionId = sid
         resetSessionUsage()
         resetUsage()
@@ -1217,7 +1210,7 @@ object AiConsoleClient {
         running = false
         submitInFlight = false
         activeJob = null
-        currentMode = DEFAULT_MODE
+        currentMode = "chat"
         recentSends.clear()
         synchronized(_messages) { _messages.clear() }
         appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -1650,7 +1643,7 @@ object AiConsoleClient {
         val think = if (m.has("think") && !m.isNull("think")) m.optBoolean("think").toString() else "null"
         val search = if (m.has("search") && !m.isNull("search")) m.optBoolean("search").toString() else "null"
         return listOf(
-            m.optString("mode", DEFAULT_MODE), think, search,
+            m.optString("mode", "chat"), think, search,
             m.optString("title"), m.optBoolean("pinned").toString()
         ).joinToString("\u0001")
     }
@@ -1669,7 +1662,7 @@ object AiConsoleClient {
         lastMetaSig = sig
         metaApplying = true
         try {
-            val wantMode = m.optString("mode", DEFAULT_MODE)
+            val wantMode = m.optString("mode", "chat")
             if (wantMode in WORK_MODES_CLIENT) currentMode = wantMode
             quickThink = if (m.has("think") && !m.isNull("think")) m.optBoolean("think") else null
             quickSearch = if (m.has("search") && !m.isNull("search")) m.optBoolean("search") else null
@@ -1764,7 +1757,7 @@ object AiConsoleClient {
 
     /**
      * 与 CodexWeb 前端 send() 一致的消息载荷（v58）：
-     * - 系统词由当前模式直接携带，各直连模式都支持，显式勾选才注入
+     * - 系统词由当前模式直接携带，所有模式（含纯对话）都支持，显式勾选才注入
      * - chat/device/secretary 是直连模式：think/search 走后端真实能力（thinking + web_search），
      *   助手画像与日志/笔记提取由后端按 mode=secretary 自动完成，只记审计说明
      * - 其余模式把思考/联网/设备边界写进 prompt
@@ -1780,7 +1773,7 @@ object AiConsoleClient {
         fun audit(kind: String, detail: String) {
             injections.put(JSONObject().put("kind", kind).put("text", detail))
         }
-        // 系统词前置：由模式自身携带，各直连模式生效（助手自带契约/画像，用户可另加）
+        // 系统词前置：由模式自身携带，所有模式生效（纯对话默认不带，用户可显式指定）
         val sys = effectiveSystemPrompt()
         if (sys.isNotBlank()) {
             out = "[系统指令 / 角色设定]\n$sys\n\n[用户请求]\n$out"

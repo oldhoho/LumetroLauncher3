@@ -237,12 +237,12 @@ fun modePage(ctx: Context, toast: ToastFn): View = root(ctx) {
                 AiConsoleClient.toggleQuick("search") { ok, msg -> toast(if (ok) msg else msg); refresh() }
             }
         }
-        hint("五种模式的名称、说明与全部配置都在「提示词」页调整；助手模式的会话自动管理随对话运行，长期记忆在「我的助手」页。")
+        hint("六个模式的名称、说明与全部配置都在「提示词」页调整；助手模式的长期记忆在「我的助手」页。")
     }
     section("说明") {
-        hint("助手（默认）：会话自动管理 + 跨会话长期记忆，直连 API")
         hint("全能：全部工具 + 高强度推理，能力最强但最费 token")
         hint("轻量：基础工具 + 低推理")
+        hint("纯对话：极简直连 API，零系统提示/零工具，最省 token")
         hint("手机控制：从自制技能模块编排流程，确定性执行")
         hint("自定义：在提示词库逐项配置")
     }

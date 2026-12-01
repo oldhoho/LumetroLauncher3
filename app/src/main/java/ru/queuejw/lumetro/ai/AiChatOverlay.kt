@@ -583,7 +583,7 @@ class AiChatOverlay(
         }
         inputRow.addView(sendBtn)
 
-        // ---- 工作模式条：对齐 Web 端 .modeSeg，五个模式等宽平分可视宽度（v105 砍掉纯对话）----
+        // ---- 工作模式条：对齐 Web 端 .modeSeg，六个模式等宽平分可视宽度 ----
         // 不再横滑：每个按钮 weight=1f 平分整行，字号/内边距压小以容纳 4 字模式名 + 选中点
         modeStrip = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1038,7 +1038,7 @@ class AiChatOverlay(
                         }
                     }
                     val row = SessionRow(
-                        id = sid, title = o.optString("title"), mode = o.optString("mode", "secretary"),
+                        id = sid, title = o.optString("title"), mode = o.optString("mode", "chat"),
                         mtime = o.optLong("mtime"), snippet = o.optString("snippet"),
                         matched = matched, hits = hits,
                     )
@@ -1543,7 +1543,7 @@ class AiChatOverlay(
                     rows.add(SessionRow(
                         id = o.optString("id"),
                         title = o.optString("title"),
-                        mode = o.optString("mode", "secretary"),
+                        mode = o.optString("mode", "chat"),
                         mtime = o.optLong("mtime"),
                         snippet = o.optString("snippet"),
                         matched = matched,
@@ -1923,7 +1923,7 @@ class AiChatOverlay(
 
     /**
      * 气泡下的模式按钮：按用户策略 + 当前模式的真实能力动态决定。
-     * 模式自定义后（例如助手开了联网、轻量关了联网），这里会立即跟着变，
+     * 模式自定义后（例如纯对话开了联网、轻量关了联网），这里会立即跟着变，
      * 不再写死「chat 没工具 / lite 有工具」这类过时假设。
      */
     private val cliIntentRe = Regex(
