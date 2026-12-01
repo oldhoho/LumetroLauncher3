@@ -100,7 +100,9 @@ object AiConsoleClient {
     private const val SEND_DEDUP_WINDOW_MS = 60_000L
 
     /** 与后端 WORK_MODES 对齐的合法模式集合 */
-    private val WORK_MODES_CLIENT = setOf("full", "lite", "chat", "custom", "device", "secretary")
+    // v106: 只剩 4 个可选模式；secretary/lite 作为 legacy 仍可读取老会话 meta
+    private val WORK_MODES_CLIENT = setOf("full", "chat", "custom", "device")
+    private val LEGACY_MODES_CLIENT = setOf("secretary", "lite")
 
     /** 与后端 SESSION_RE 一致：s-YYMMDD-HHMM-xxxx */
     private val SESSION_RE = Regex("^s-\\d{6}-\\d{4}-[0-9a-z]{4}$")
@@ -724,28 +726,33 @@ object AiConsoleClient {
 
     // ------------------------------------------------------------ work modes
     // 对齐 CodexWeb v58：内部 key 固定（后端按它区分直连/技能编排/Codex），
-    // 六个模式的名称、说明、推理强度、开关与携带系统词都可编辑，保存在本机 modeDefs。
+    // 四种模式的名称、说明、推理强度、开关与携带系统词都可编辑，保存在本机 modeDefs。
 
     data class ModeCfg(
         val name: String, val desc: String, val effort: String,
         val think: Boolean, val search: Boolean, val prompt: Boolean,
-        val promptId: String = ""
+        val promptId: String = "",
+        // v106: 会话管理 / 助手记忆 / 直连API 三项能力开关
+        val memory: Boolean = false, val ctx: Boolean = false, val direct: Boolean = false
     ) {
         fun toJson() = JSONObject()
             .put("name", name).put("desc", desc).put("effort", effort)
             .put("think", think).put("search", search).put("prompt", prompt)
             .put("promptId", promptId)
+            .put("memory", memory).put("ctx", ctx).put("direct", direct)
     }
 
+    // v106: 助手(secretary)能力与会话管理已迁入 chat；轻量(lite)模式移除。
     val MODE_DEFAULTS = mapOf(
         "full"   to ModeCfg("全能", "全部工具 + 高强度推理", "high", true, true, true),
-        "lite"   to ModeCfg("轻量", "基础工具 + 低推理", "low", false, false, true),
-        "chat"   to ModeCfg("纯对话", "极简直连 API，零系统提示/零工具，最省 Token", "minimal", false, false, false),
+        // 纯对话：直连 API + 会话自动管理 + 助手长期记忆，最省 Token
+        "chat"   to ModeCfg("纯对话", "直连 API + 会话管理 + 助手长期记忆，最省 Token", "minimal", false, false, false, memory = true, ctx = true, direct = true),
         "device" to ModeCfg("手机控制", "从技能模块编排流程，不能自由操控手机", "minimal", false, false, false),
+        // custom：可独立开关会话管理/助手记忆/直连API
         "custom" to ModeCfg("自定义", "自定义选项", "medium", false, false, true),
-        // 助手：跨会话私人助手，长期记忆 + 稳定人格；走直连 API，由后端注入编译画像。
-        "secretary" to ModeCfg("助手", "跨会话私人助手，长期记忆 + 稳定人格", "low", false, false, false),
     )
+    // 老会话 meta 里残留的 legacy 模式名，仅用于 label 显示
+    val LEGACY_MODE_LABEL = mapOf("secretary" to "助手（旧）", "lite" to "轻量（旧）")
 
     private var modeDefsCache: Map<String, ModeCfg>? = null
 
@@ -762,7 +769,10 @@ object AiConsoleClient {
                 think = if (o.has("think")) o.optBoolean("think") else base.think,
                 search = if (o.has("search")) o.optBoolean("search") else base.search,
                 prompt = if (o.has("prompt")) o.optBoolean("prompt") else base.prompt,
-                promptId = o.optString("promptId", base.promptId)
+                promptId = o.optString("promptId", base.promptId),
+                memory = if (o.has("memory")) o.optBoolean("memory") else base.memory,
+                ctx = if (o.has("ctx")) o.optBoolean("ctx") else base.ctx,
+                direct = if (o.has("direct")) o.optBoolean("direct") else base.direct
             )
         }
     }
@@ -772,7 +782,7 @@ object AiConsoleClient {
     }
 
     /**
-     * 六个模式的可编辑配置。优先级：服务端 /api/config.modeDefs > 本机缓存/prefs。
+     * 四种模式的可编辑配置。优先级：服务端 /api/config.modeDefs > 本机缓存/prefs。
      * 服务端是跨端唯一权威——Web 端改了模式名/开关，启动器下一轮轮询即可看到。
      * 首次读取会把旧 customCfg / injectMode 迁移进来，避免升级后丢失自定义。
      */
@@ -860,7 +870,8 @@ object AiConsoleClient {
 
     /** 与 Web 端 modeLabel() 一致：取当前可编辑的模式名 */
     fun modeLabel(mode: String): String =
-        modeDefs()[mode]?.name?.ifBlank { null } ?: MODE_DEFAULTS[mode]?.name ?: mode
+        modeDefs()[mode]?.name?.ifBlank { null } ?: MODE_DEFAULTS[mode]?.name
+        ?: LEGACY_MODE_LABEL[mode] ?: mode
 
     /** 智能模式提醒策略：两端共用 /api/config.suggestMode */
     data class SuggestCfg(val policy: String = "cautious", val preferred: String = "auto")
@@ -1174,7 +1185,7 @@ object AiConsoleClient {
         hadError = false
         recentSends.clear()
         // 跟随该会话自身模式（网页端设置的 chat/full/... 原样沿用）
-        currentMode = if (mode in WORK_MODES_CLIENT) mode!! else "chat"
+        currentMode = if (mode in WORK_MODES_CLIENT || mode in LEGACY_MODES_CLIENT) mode!! else "chat"
         sessionId = sid
         resetSessionUsage()
         resetUsage()
@@ -1663,7 +1674,7 @@ object AiConsoleClient {
         metaApplying = true
         try {
             val wantMode = m.optString("mode", "chat")
-            if (wantMode in WORK_MODES_CLIENT) currentMode = wantMode
+            if (wantMode in WORK_MODES_CLIENT || wantMode in LEGACY_MODES_CLIENT) currentMode = wantMode
             quickThink = if (m.has("think") && !m.isNull("think")) m.optBoolean("think") else null
             quickSearch = if (m.has("search") && !m.isNull("search")) m.optBoolean("search") else null
             notifyListeners()
@@ -1768,6 +1779,7 @@ object AiConsoleClient {
         val injections = JSONArray()
         var out = text
         val isPlain = currentMode == "chat" || currentMode == "device" || currentMode == "secretary"
+                || (currentMode == "custom" && cfg.direct)
         val thinkText = "请进行充分、逐步的深入分析，展示你的思考过程与依据。"
         val searchText = "请尽可能利用可用工具联网检索最新信息并注明来源，再作答。"
         fun audit(kind: String, detail: String) {
@@ -1800,6 +1812,10 @@ object AiConsoleClient {
             .put("injections", injections)
             .put("think", cfg.think)
             .put("search", cfg.search)
+            // v106: custom 模式能力开关，对齐 Web 端 payload
+            .put("memory", cfg.memory)
+            .put("ctx_managed", cfg.ctx)
+            .put("direct", cfg.direct)
             .put("record", contextRecord)
         attachmentsJson()?.let { payload.put("attachments", it) }
         return payload.toString()

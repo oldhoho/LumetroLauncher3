@@ -1148,9 +1148,9 @@ fun promptsPage(ctx: Context, toast: ToastFn): View {
     var remoteConfigListener: (() -> Unit)? = null
     var flushNamesHook: (() -> Unit)? = null
     val page = root(ctx) {
-    title("提示词与工作模式", "六个模式全部可自定义；系统词由模式自己携带")
+    title("提示词与工作模式", "四种模式全部可自定义；系统词由模式自己携带")
 
-    // 对齐 Web 端 renderMode()：选中哪个模式就编辑哪个，六个模式的名称/说明/
+    // 对齐 Web 端 renderMode()：选中哪个模式就编辑哪个，四种模式的名称/说明/
     // 推理强度/开关/携带系统词都可改，改动立即生效并保存在本机。
     val cfgBox = TextView(ctx).apply { textSize = 11f; setTextColor(CodexUi.color("#FF9EFFB0")) }
     val cfgArea = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
@@ -1261,10 +1261,28 @@ fun promptsPage(ctx: Context, toast: ToastFn): View {
                 refreshCfgText()
             }
         }
+        // v106: 自定义模式专属——会话管理/助手记忆/直连API 三项能力开关
+        if (mode == "custom") {
+            cfgArea.label("能力开关（自定义模式专属）")
+            cfgArea.row {
+                toggleButton("会话管理", c.ctx) {
+                    val cur = AiConsoleClient.modeCfg(mode)
+                    AiConsoleClient.saveModeCfg(mode, cur.copy(ctx = !cur.ctx)); refreshCfgText()
+                }
+                toggleButton("助手记忆", c.memory) {
+                    val cur = AiConsoleClient.modeCfg(mode)
+                    AiConsoleClient.saveModeCfg(mode, cur.copy(memory = !cur.memory)); refreshCfgText()
+                }
+                toggleButton("直连 API", c.direct) {
+                    val cur = AiConsoleClient.modeCfg(mode)
+                    AiConsoleClient.saveModeCfg(mode, cur.copy(direct = !cur.direct)); refreshCfgText()
+                }
+            }
+        }
         cfgArea.row {
             button("恢复默认模式") {
                 CodexUi.confirm(ctx, "恢复默认模式？",
-                    "六个模式的名称、说明、推理强度、开关与系统词绑定都会还原为出厂默认；提示词预设不受影响。") {
+                    "四种模式的名称、说明、推理强度、开关与系统词绑定都会还原为出厂默认；提示词预设不受影响。") {
                     // 先断开旧输入框引用，避免 rebuild 时把旧值重新写回服务端
                     modeNameEdit = null
                     modeDescEdit = null

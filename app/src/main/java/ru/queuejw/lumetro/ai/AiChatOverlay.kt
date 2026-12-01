@@ -583,7 +583,7 @@ class AiChatOverlay(
         }
         inputRow.addView(sendBtn)
 
-        // ---- 工作模式条：对齐 Web 端 .modeSeg，六个模式等宽平分可视宽度 ----
+        // ---- 工作模式条：对齐 Web 端 .modeSeg，四种模式等宽平分可视宽度 ----
         // 不再横滑：每个按钮 weight=1f 平分整行，字号/内边距压小以容纳 4 字模式名 + 选中点
         modeStrip = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
