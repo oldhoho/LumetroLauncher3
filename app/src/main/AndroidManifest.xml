@@ -18,6 +18,10 @@
     <uses-permission android:name="android.permission.REORDER_TASKS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- CodexWeb 内置运行时（WebView 版）：后台 proot 服务所需权限 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
     android:allowBackup="true"
@@ -69,7 +73,7 @@
 
         <activity
             android:name=".ai.AiConsoleActivity"
-            android:theme="@style/Theme.AppCompat.NoActionBar"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             android:exported="true"
             android:windowSoftInputMode="adjustResize" />
 
@@ -77,6 +81,25 @@
             android:name=".ai.CodexHubActivity"
             android:theme="@style/Theme.AppCompat.NoActionBar"
             android:exported="false" />
+
+        <!-- WebView 版 CodexWeb 运行时：内置 proot 后端的页面壳 -->
+        <activity
+            android:name="ru.queuejw.lumetro.web.WebConsoleActivity"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+            android:launchMode="singleTask"
+            android:exported="false" />
+
+        <service
+            android:name="ru.queuejw.lumetro.web.BackendService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <provider
+            android:name="ru.queuejw.lumetro.web.ExportFileProvider"
+            android:authorities="${applicationId}.web.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <activity
             android:name=".settings.SettingsActivity"

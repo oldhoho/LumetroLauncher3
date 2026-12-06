@@ -65,6 +65,9 @@ class AiChatOverlay(
     /** 顶栏右上角的快速开关图标：联网搜索 / 深度思考 */
     private lateinit var quickSearchBtn: TextView
     private lateinit var quickThinkBtn: TextView
+    /** v100: 运行中的紧急停止按钮，仅在 AiConsoleClient.running 时显示。
+     *  后端 /api/chat/stop 会同时停 codex 进程与设备动作队列，这里只负责入口。 */
+    private lateinit var stopBtn: TextView
     private val settingsPanel: LinearLayout
 
     /** 侧边抽屉：对齐 Web 端窄屏的 off-canvas 侧栏，入口全部从这里进入 */
@@ -387,6 +390,21 @@ class AiChatOverlay(
         header.addView(quickSearchBtn)
         quickThinkBtn = headerChip("🧠", "#FF9AA5A0") { toggleQuick("think") }
         header.addView(quickThinkBtn)
+
+        // v100: 紧急停止。运行中才显示，点一下同时停对话进程与设备动作链。
+        stopBtn = headerChip("■ 停止", "#FFFF9B9B") {}.apply {
+            visibility = GONE
+            setOnClickListener {
+                dismissKeyboard()
+                isEnabled = false // 防连点；后端 stop 是幂等的，但 UI 先锁定更清楚
+                AiConsoleClient.stopJob { ok, msg ->
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    isEnabled = true
+                    refreshFeatures()
+                }
+            }
+        }
+        header.addView(stopBtn)
 
         closeBtn = headerChip("收起 ⌄", "#FFCCCCCC") {
             if (onClose != null) onClose.invoke() else hide()
@@ -1136,7 +1154,16 @@ class AiChatOverlay(
     }
 
     /** 根据客户端当前模式/快速开关/待发附件刷新功能面板 */
+    /** v100: 停止按钮只在任务运行中可见；非运行态强制复原可点状态。 */
+    private fun updateStopButton() {
+        if (!::stopBtn.isInitialized) return
+        val running = AiConsoleClient.running
+        stopBtn.visibility = if (running) View.VISIBLE else View.GONE
+        if (!running) stopBtn.isEnabled = true
+    }
+
     private fun refreshFeatures() {
+        updateStopButton()
         val cfg = AiConsoleClient.effectiveCfg()
         val modeLabel = AiConsoleClient.modeLabel(AiConsoleClient.currentMode())
         featAuto.text = if (autoSpeak) "🔊 自动朗读\n开" else "🔊 自动朗读\n关"
@@ -1926,43 +1953,75 @@ class AiChatOverlay(
      * 模式自定义后（例如纯对话开了联网、轻量关了联网），这里会立即跟着变，
      * 不再写死「chat 没工具 / lite 有工具」这类过时假设。
      */
+    // v98(Lumetro): 对齐 Web 端 v112 的识别与分流。此前这套 Kotlin 正则停留在
+    // 旧版：不认"调用工具/跑一下/新闻/查一下/没法/查不了"，也不看 quick 开关，
+    // 导致 Web 端弹「开启联网搜索」而 AI 窗只弹「切到全能」——两端行为不一致。
     private val cliIntentRe = Regex(
-        "运行一下|执行一下|帮我(执行|运行|编译|打包|改文件|写文件|读文件)|" +
-            "写入文件|保存到文件|读取文件|修改文件|创建文件|删除文件|" +
-            "编译|打包|抓包|反编译|git\\s+(commit|push|clone)"
+        "运行|执行|跑一下|跑个|帮我跑|调用工具|用工具|调工具|用命令行|开终端|进终端|" +
+            "写文件|写个文件|写入文件|保存到文件|建文件|建个文件|创建文件|" +
+            "删文件|删掉文件|删除文件|改文件|改下文件|修改文件|读文件|读下文件|读取文件|" +
+            "看日志|装个包|编译|打包|抓包|反编译|git\\s+(commit|push|clone|pull|status)",
+        RegexOption.IGNORE_CASE
     )
-    private val searchIntentRe = Regex("联网搜|搜索一下|查一下最新|最新消息|实时数据|打开(网页|链接|网站)")
+    private val searchIntentRe = Regex(
+        "联网搜|搜索|搜一下|搜搜|查一下|查查|上网|网上查|最新消息|实时数据|新闻|资讯|热点|今天发生|今日发生|打开(网页|链接|网站)",
+        RegexOption.IGNORE_CASE
+    )
     private val explainOnlyRe = Regex("解释|什么是|为什么|区别|原理|什么意思|讲讲|翻译|润色|举个例子|这段代码")
     private val capLimitRe = Regex(
-        "无法|不能|没有(工具|权限|能力)|不支持|仅能|只能|受限|建议切换|需要切换|请切换|改用|换成"
+        "无法|不能|没法|没办法|做不到|跑不了|执行不了|弄不了|查不了|搜不了|读不了|写不了|改不了|看不了|开不了|" +
+            "没有[^。！？\\n]{0,20}(工具|权限|能力|命令行|终端)|不支持|仅能|只能|受限|" +
+            "搜不到|查不到|拉不到|读写不了|建议切换|需要切换|请切换|改用|换成"
     )
 
-    private fun suggestedModes(text: String): List<String> {
+    /** AI 窗的能力建议：就地开联网（search）或切模式（cli / 模式名）。 */
+    private data class ModeSuggest(val kind: String, val modeKey: String = "")
+
+    /**
+     * 对齐 Web 端 v112：意图看【用户最新一轮】，能力边界看【助手这一轮】，两者分开。
+     * 旧实现只传助手气泡文本，用它同时判意图和边界——用户问"联网搜索一下吧"、
+     * 助手答"好的"时意图整段漏判，是"Web 准、AI 窗不准"的机制根因。
+     * 真实开关已开联网/深度思考就不打扰；只缺联网给就地开启，缺工具才提示切模式。
+     */
+    private fun suggestedModes(userText: String, assistantText: String): List<ModeSuggest> {
         // 流式输出期间不插按钮：否则关键词刚出现时 structKey 变化会整表重建，造成跳动。
         // 运行结束后状态刷新会自然触发一次重建，按钮随最终文本出现。
-        if (AiConsoleClient.running || text.isBlank()) return emptyList()
+        if (AiConsoleClient.running || assistantText.isBlank()) return emptyList()
         val cfg = AiConsoleClient.suggestCfg()
-        if (cfg.policy == "off" || explainOnlyRe.containsMatchIn(text)) return emptyList()
-        val need = mutableListOf<String>()
-        if (cliIntentRe.containsMatchIn(text)) need += "cli"
-        if (searchIntentRe.containsMatchIn(text)) need += "search"
-        if (need.isEmpty()) return emptyList()
+        if (cfg.policy == "off" || explainOnlyRe.containsMatchIn(userText)) return emptyList()
         val current = AiConsoleClient.currentMode()
-        // 当前模式已具备所需能力 —— 用户正在合适的模式做合适的事，不打扰。
+        // v112: 真实开关状态——已开联网/深度说明用户在自行管理，不要乱弹。
+        val eff = AiConsoleClient.effectiveCfg()
+        if (eff.search || eff.think) return emptyList()
+        val need = mutableListOf<String>()
+        if (cliIntentRe.containsMatchIn(userText)) need += "cli"
+        if (searchIntentRe.containsMatchIn(userText)) need += "search"
+        if (need.isEmpty()) return emptyList()
+        // 当前模式已具备的工具能力不用提示；联网已由上面的 eff.search 挡掉。
         val miss = need.filter { !AiConsoleClient.modeCan(current, it) }
         if (miss.isEmpty()) return emptyList()
-        // 保守档仍需助手明确说做不到；主动档识别到意图即可。
-        if (cfg.policy == "cautious" && !capLimitRe.containsMatchIn(text)) return emptyList()
+        // 保守档仍需助手明说做不到；主动档识别到用户意图即可。
+        if (cfg.policy == "cautious" && !capLimitRe.containsMatchIn(assistantText)) return emptyList()
+        // 只缺联网：就地开启，不切模式（对齐 Web 端「开启联网搜索」卡）。
+        if (miss.size == 1 && miss[0] == "search") return listOf(ModeSuggest("search"))
+        // 其余（含 cli）：找能覆盖全部缺口的模式切过去。
         val order = AiConsoleClient.MODE_DEFAULTS.keys.toList()
-        return order.filter { key ->
+        val targets = order.filter { key ->
             key != current && miss.all { c -> AiConsoleClient.modeCan(key, c) }
         }.sortedWith(compareBy({ it != cfg.preferred }, { order.indexOf(it) })).take(2)
+        return targets.map { ModeSuggest("mode", it) }
     }
 
+    /** 取这条助手消息对应的用户原话（紧邻上一条 user），供 suggestedModes 判意图。 */
+    private fun userTextBefore(index: Int): String =
+        AiConsoleClient.messages.getOrNull(index - 1)
+            ?.takeIf { it.role == "user" }?.text?.trim() ?: ""
+
     /** 决定气泡 View 结构是否需要新建的签名：正文/过程文本的变化不在此列 */
-    private fun structKeyOf(m: ChatMessage): String =
+    private fun structKeyOf(index: Int, m: ChatMessage): String =
         "${m.role}|${m.failed}|${m.process.isNotBlank()}|${m.reasoning.isNotBlank()}|" +
-            "${m.sources.isNotEmpty()}|" + suggestedModes(m.text).joinToString(",")
+            "${m.sources.isNotEmpty()}|" +
+            suggestedModes(userTextBefore(index), m.text).joinToString(",") { it.kind + ":" + it.modeKey }
 
     private fun render() {
         messagesSnapshot = AiConsoleClient.messages
@@ -1970,6 +2029,9 @@ class AiChatOverlay(
         headerSub.text = AiConsoleClient.usageHeaderText()
         headerSubTotal.text = AiConsoleClient.sessionUsageHeaderText()
         refreshFeatures()
+        // v100: 停止按钮随运行状态显示。放在 render/refreshFeatures 双入口，
+        // 保证 send 后立即出现、stop/流式结束后立即消失。
+        updateStopButton()
         val sidRaw = AiConsoleClient.currentSessionId()
         // 运行结束时后端 auto_title 会总结并改写会话标题，强制重拉一次让标题跟上
         val runningNow = AiConsoleClient.running
@@ -1978,7 +2040,8 @@ class AiChatOverlay(
         // 朗读不在这里触发：render() 会被历史轮询、切会话、回前台、开关切换等频繁调用，
         // 任何"读末尾正文"的兜底都会造成重复。朗读唯一入口是本端提问完成时的回调。
         // 运行结束后才生成模式按钮；这里主动重建一次让最终文本上的按钮出现。
-        if (justFinished && messagesSnapshot.any { suggestedModes(it.text).isNotEmpty() }) {
+        if (justFinished && messagesSnapshot.indices.any {
+                suggestedModes(userTextBefore(it), messagesSnapshot[it].text).isNotEmpty() }) {
             forceRebuildNext = true
         }
         refreshSessionTitle(sidRaw, force = justFinished)
@@ -2003,7 +2066,7 @@ class AiChatOverlay(
         // 重建会让 ScrollView 内容高度瞬间归零、滚动位置被 clamp，表现为窗口来回乱跳。
         val needRebuild = rebuildFromResume || forceNow || sid != renderedSid ||
             messagesSnapshot.size != bubbleRefs.size ||
-            messagesSnapshot.indices.any { structKeyOf(messagesSnapshot[it]) != bubbleRefs[it].structKey }
+            messagesSnapshot.indices.any { structKeyOf(it, messagesSnapshot[it]) != bubbleRefs[it].structKey }
 
         if (needRebuild) {
             // 新会话或刚发送时旧操作卡属于上一次上下文，直接收掉，避免按旧 index 插到新消息里
@@ -2023,7 +2086,7 @@ class AiChatOverlay(
                     proc = v.findViewWithTag("ai_proc_body") as? TextView,
                     reasonDet = v.findViewWithTag("ai_reason_det") as? TextView,
                     reasonBody = v.findViewWithTag("ai_reason_body") as? TextView,
-                    structKey = structKeyOf(msg),
+                    structKey = structKeyOf(idx, msg),
                     text = msg.text,
                     process = msg.process,
                     reasoning = msg.reasoning,
@@ -2352,17 +2415,31 @@ class AiChatOverlay(
             wrap.addView(srcBody)
         }
 
-        // 助手建议切模式时，把对应模式按钮放进对话气泡下方，一次点击即切换。
-        val suggestions = if (!isUser) suggestedModes(msg.text) else emptyList()
+        // 能力建议按钮：缺联网给「开启联网搜索」就地开关，缺工具给「切到X」。
+        // v98(Lumetro): 对齐 Web 端——联网缺口的正确动作是开本会话开关，而非切模式。
+        val suggestions = if (!isUser) suggestedModes(userTextBefore(index), msg.text) else emptyList()
         if (suggestions.isNotEmpty()) {
             val modeRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(dp(4), dp(3), dp(4), dp(2))
             }
-            suggestions.forEach { key ->
-                val short = AiConsoleClient.modeLabel(key)
+            // 行动成功后回填触发这条回复的用户原话，方便在新能力下直接重试。
+            fun afterSuggestApplied() {
+                val prompt = userTextBefore(index)
+                if (prompt.isNotBlank()) {
+                    inputBox.setText(prompt)
+                    inputBox.setSelection(prompt.length)
+                    focusInputBox()
+                }
+                forceRebuildNext = true
+                refreshFeatures()
+                render()
+            }
+            suggestions.forEach { sug ->
+                val label = if (sug.kind == "search") "🌐 开启联网搜索"
+                            else "⇄ 切到" + AiConsoleClient.modeLabel(sug.modeKey)
                 val chip = TextView(context).apply {
-                    text = "⇄ 切到$short"
+                    text = label
                     textSize = 11f
                     setTextColor(Color.parseColor("#FFBBE0CC"))
                     setPadding(dp(9), dp(6), dp(9), dp(6))
@@ -2377,22 +2454,18 @@ class AiChatOverlay(
                     ).apply { rightMargin = dp(6) }
                     setOnClickListener {
                         dismissKeyboard()
-                        AiConsoleClient.setMode(key) { ok, result ->
-                            Toast.makeText(
-                                context, if (ok) "已切换：$result" else result, Toast.LENGTH_SHORT
-                            ).show()
-                            if (ok) {
-                                // 把触发这条回复的用户原话回填，方便在新模式里直接重试
-                                val prompt = AiConsoleClient.messages.getOrNull(index - 1)
-                                    ?.takeIf { it.role == "user" }?.text?.trim()
-                                if (!prompt.isNullOrBlank()) {
-                                    inputBox.setText(prompt)
-                                    inputBox.setSelection(prompt.length)
-                                    focusInputBox()
-                                }
-                                forceRebuildNext = true
-                                refreshFeatures()
-                                render()
+                        if (sug.kind == "search") {
+                            // 就地开联网：不切模式、不碰请求前缀，缓存不受影响。
+                            AiConsoleClient.toggleQuick("search") { ok, result ->
+                                Toast.makeText(context, result, Toast.LENGTH_SHORT).show()
+                                if (ok) afterSuggestApplied()
+                            }
+                        } else {
+                            AiConsoleClient.setMode(sug.modeKey) { ok, result ->
+                                Toast.makeText(
+                                    context, if (ok) "已切换：$result" else result, Toast.LENGTH_SHORT
+                                ).show()
+                                if (ok) afterSuggestApplied()
                             }
                         }
                     }

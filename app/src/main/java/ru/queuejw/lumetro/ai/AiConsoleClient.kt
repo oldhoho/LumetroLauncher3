@@ -1799,7 +1799,10 @@ object AiConsoleClient {
         } else {
             if (cfg.think) { out = "[推理要求] $thinkText\n\n$out"; audit("深度思考指令", thinkText) }
             if (cfg.search) { out = "[联网要求] $searchText\n\n$out"; audit("联网检索指令", searchText) }
-            val deviceHint = "【本机能力说明】本会话不能直接控制手机：不要调用 cxdevice，也不要用 adb/input/am/pm 探测安卓系统。手机操作请使用「手机控制」模式。"
+            // v99: align with Web DEVICE_HINT + backend AGENTS_MD. The old
+            // "do not call cxdevice" hint overrode AGENTS_MD every turn and made
+            // full-mode refuse device-state queries (e.g. installed app list).
+            val deviceHint = "【本机能力说明】你可以用 `cxdevice shell <命令>` 经 Shizuku 在宿主 Android 以 shell 权限执行，读取已安装应用列表、系统设置、进程等真实状态（例：`cxdevice shell pm list packages -3`）。权限是 shell 用户非 root（写不了 /system、读不到别 app 私有数据），单命令 ≤4000 字符、45 秒超时、输出 ≤64KB、有审计；沙箱里直接敲 am/pm/input/adb 无效。连续交互点击优先用「手机控制」模式（用户审核过的模块 + 白名单 + 可停止），raw shell 用于只读查询与排查。"
             out = "[设备能力边界] $deviceHint\n\n$out"
             audit("设备能力边界", deviceHint)
         }
