@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 6
-        versionName = "2.3-thin-webview"
+        versionCode = 7
+        versionName = "2.4-landscape-swipe"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

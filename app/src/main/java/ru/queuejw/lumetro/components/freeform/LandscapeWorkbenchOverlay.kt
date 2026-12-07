@@ -15,6 +15,7 @@ import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -32,6 +33,12 @@ class LandscapeWorkbenchOverlay(
     
     companion object {
         private const val TAG = "LandscapeWorkbench"
+        // 底部上滑手势条：触摸区尽量小但可稳定命中，视觉细条更窄。
+        private const val STRIP_TOUCH_W_DP = 96      // 触摸区宽度
+        private const val STRIP_TOUCH_H_DP = 18      // 触摸区高度（贴底）
+        private const val STRIP_VISUAL_W_DP = 56     // 可见细条宽度
+        private const val STRIP_VISUAL_H_DP = 3      // 可见细条高度
+        private const val SWIPE_UP_THRESHOLD_DP = 36 // 上滑触发阈值
     }
     
     private val context: Context = service.applicationContext
@@ -41,6 +48,7 @@ class LandscapeWorkbenchOverlay(
     private val iconCache: MutableMap<String, Bitmap> = manager.getIconCache()
     private val style = WorkbenchStyle(context)
     private val handler = Handler(Looper.getMainLooper())
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     
     private var isShowing = false
     private var isAppListShowing = false
@@ -48,6 +56,11 @@ class LandscapeWorkbenchOverlay(
     
     private var buttonViewRef: View? = null
     private var buttonParams: WindowManager.LayoutParams? = null
+
+    // 上滑手势状态
+    private var stripDownX = 0f
+    private var stripDownY = 0f
+    private var stripDragging = false
     
     private var appListViewRef: View? = null
     private var appListParams: WindowManager.LayoutParams? = null
@@ -96,16 +109,17 @@ class LandscapeWorkbenchOverlay(
     
     fun show() {
         if (isShowing) return
-        
+
         val dm = context.resources.displayMetrics
-        val buttonSize = (40 * dm.density).toInt()
-        
-        val button = createTriggerButton(buttonSize)
-        buttonViewRef = button
-        
+        val touchW = (STRIP_TOUCH_W_DP * dm.density).toInt()
+        val touchH = (STRIP_TOUCH_H_DP * dm.density).toInt()
+
+        val strip = createSwipeStrip(touchW, touchH)
+        buttonViewRef = strip
+
         buttonParams = WindowManager.LayoutParams(
-            buttonSize,
-            buttonSize,
+            touchW,
+            touchH,
             getWindowType(),
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
@@ -114,42 +128,82 @@ class LandscapeWorkbenchOverlay(
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            x = (16 * dm.density).toInt()
-            y = (16 * dm.density).toInt()
+            // 底部居中，尽量贴底；触摸区很窄，不遮挡正常桌面操作
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = 0
         }
-        
+
         try {
-            windowManager.addView(button, buttonParams)
+            windowManager.addView(strip, buttonParams)
             isShowing = true
         } catch (e: Exception) {
             Log.e(TAG, "show failed", e)
         }
     }
-    
-    private fun createTriggerButton(size: Int): View {
-        val button = FrameLayout(context).apply {
-            setBackgroundColor(Color.parseColor("#CC1A1A1A"))
+
+    /**
+     * 底部上滑手势条：外层是较窄的透明触摸区，内部只画一条极细的可见横条。
+     * 上滑超过阈值即呼出九键面板；点击不做任何事，避免误触。
+     */
+    private fun createSwipeStrip(touchW: Int, touchH: Int): View {
+        val dm = context.resources.displayMetrics
+        val visualW = (STRIP_VISUAL_W_DP * dm.density).toInt()
+        val visualH = (STRIP_VISUAL_H_DP * dm.density).toInt().coerceAtLeast(1)
+
+        val strip = FrameLayout(context).apply {
+            setBackgroundColor(Color.TRANSPARENT)
             isClickable = true
-            
-            setOnClickListener {
-                showAppList()
+            setOnTouchListener { _, event -> handleStripTouch(event) }
+        }
+
+        // 可见细条：半透明白色圆角横条，贴在触摸区底部
+        val visual = View(context).apply {
+            setBackgroundColor(Color.parseColor("#80FFFFFF"))
+            alpha = 0.55f
+        }
+        strip.addView(visual, FrameLayout.LayoutParams(visualW, visualH).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            bottomMargin = (2 * dm.density).toInt()
+        })
+
+        return strip
+    }
+
+    private fun handleStripTouch(event: MotionEvent): Boolean {
+        when (event.action) {
+            MotionEvent.ACTION_DOWN -> {
+                stripDownX = event.x
+                stripDownY = event.y
+                stripDragging = false
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = event.x - stripDownX
+                val dy = stripDownY - event.y  // 向上为正
+                if (!stripDragging && kotlin.math.abs(dy) > touchSlop && kotlin.math.abs(dy) > kotlin.math.abs(dx)) {
+                    stripDragging = true
+                }
+                if (stripDragging && dy > (SWIPE_UP_THRESHOLD_DP * context.resources.displayMetrics.density)) {
+                    // 上滑到达阈值：呼出九键面板，消费事件
+                    stripDragging = false
+                    showAppList()
+                    return true
+                }
+                return stripDragging
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val dx = event.x - stripDownX
+                val dy = stripDownY - event.y
+                if (dy > (SWIPE_UP_THRESHOLD_DP * context.resources.displayMetrics.density)
+                        && kotlin.math.abs(dy) > kotlin.math.abs(dx)) {
+                    showAppList()
+                }
+                stripDragging = false
+                return true
             }
         }
-        
-        val iconView = TextView(context).apply {
-            text = "⌕"
-            textSize = 20f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-        button.addView(iconView)
-        
-        return button
+        return false
     }
     
     fun hide() {
