@@ -294,7 +294,9 @@ class LandscapeWorkbenchOverlay(
                     hideLockOverlay()
                     show()
                 },
-                onKeyLongPress = { digit -> manager.showDigitBindingDialog(digit) }
+                onKeyLongPress = { digit -> manager.showDigitBindingDialog(digit) },
+                // v2.5: 横屏九键面板不显示 AI 栏（竖屏工作台保持不变）
+                showAiBar = false
             )
         }
         

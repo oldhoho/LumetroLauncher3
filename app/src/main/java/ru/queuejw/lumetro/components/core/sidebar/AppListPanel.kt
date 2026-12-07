@@ -69,7 +69,9 @@ class AppListPanel(
     private val onKeyLongPress: ((String) -> Unit)? = null,
     private val overlayContext: Context? = null,
     private val onHideWorkbench: (() -> Unit)? = null,
-    private val onPowerSaveRequested: (() -> Unit)? = null
+    private val onPowerSaveRequested: (() -> Unit)? = null,
+    // 横屏工作台不显示 AI 栏（竖屏默认 true 保持原样）
+    private val showAiBar: Boolean = true
 ) {
 
     private val perfLogEnabled = false
@@ -513,7 +515,7 @@ class AppListPanel(
             onExpand = { expandAiChat() },
             onSendText = { sendAiText(it) },
         )
-        if (workbenchStyle.aiBarVisible) {
+        if (showAiBar && workbenchStyle.aiBarVisible) {
             rootContainer.addView(
                 aiTaskBar,
                 LinearLayout.LayoutParams(

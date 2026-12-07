@@ -55,11 +55,6 @@ public class WebConsoleActivity extends Activity {
     // console iframe. Only these (plus our own backend) may navigate in-frame.
     private final Set<String> boxOrigins = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private WebView web;
-    private View consoleView;
-    private ProgressBar progress;
-    private TextView logView;
-    private TextView statusView;
-    private TextView launchView;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     // Android WebView file chooser. We deliberately cancel WebView's own
@@ -99,114 +94,14 @@ public class WebConsoleActivity extends Activity {
         openConfiguredBackend();
     }
 
-    private LinearLayout buildUi() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setPadding(dp(8), dp(6), dp(8), dp(6));
-        statusView = new TextView(this);
-        statusView.setTextSize(12);
-        statusView.setLayoutParams(new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        bar.addView(statusView);
-        Button console = new Button(this);
-        console.setText("控制台");
-        console.setOnClickListener(v -> showConsole());
-        bar.addView(console);
-        root.addView(bar);
-
-        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        progress.setMax(100);
-        root.addView(progress, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
-
+    /**
+     * v2.5: AI 窗只承载全屏 WebView —— 顶部的状态/控制台按钮、进度条与原生
+     * 控制台页全部移除。所有设置仍由 Web 前端侧边栏完成，不再有原生控件。
+     */
+    private View buildUi() {
         web = new WebView(this);
         configureWeb(web);
-        root.addView(web, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        consoleView = buildConsole();
-        consoleView.setVisibility(View.GONE);
-        root.addView(consoleView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        refreshStatus();
-        ui.postDelayed(this::refreshStatus, 8000);
-        return root;
-    }
-
-    private LinearLayout buildConsole() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(16);
-        root.setPadding(pad, pad, pad, pad);
-
-        TextView title = new TextView(this);
-        title.setText("Codex Web · 控制台");
-        title.setTextSize(20);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        root.addView(title);
-
-        LinearLayout row = new LinearLayout(this);
-        Button open = new Button(this);
-        open.setText("打开");
-        open.setOnClickListener(v -> openBackend());
-        row.addView(open);
-        Button back = new Button(this);
-        back.setText("返回页面");
-        back.setOnClickListener(v -> showWeb());
-        row.addView(back);
-        Button restart = new Button(this);
-        restart.setText("刷新");
-        restart.setOnClickListener(v -> openConfiguredBackend());
-        row.addView(restart);
-        root.addView(row);
-
-        LinearLayout row2 = new LinearLayout(this);
-        Button lan = new Button(this);
-        lan.setText("后端信息");
-        lan.setOnClickListener(v -> showLan());
-        row2.addView(lan);
-        Button stop = new Button(this);
-        stop.setText("停止后台");
-        stop.setOnClickListener(v -> Toast.makeText(this,
-                "瘦壳版不启动后台，请到 CodexWeb 端停止服务", Toast.LENGTH_SHORT).show());
-        row2.addView(stop);
-        Button copyLaunch = new Button(this);
-        copyLaunch.setText("复制地址");
-        copyLaunch.setOnClickListener(v -> {
-            String url = configuredUrl();
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            cm.setPrimaryClip(ClipData.newPlainText("CodexWeb URL", url));
-            Toast.makeText(this, "已复制后端地址", Toast.LENGTH_SHORT).show();
-        });
-        row2.addView(copyLaunch);
-        root.addView(row2);
-
-        LinearLayout row3 = new LinearLayout(this);
-        Button setUrl = new Button(this);
-        setUrl.setText("设置后端地址");
-        setUrl.setOnClickListener(v -> showUrlDialog());
-        row3.addView(setUrl);
-        root.addView(row3);
-
-        launchView = new TextView(this);
-        launchView.setTextSize(11);
-        launchView.setTypeface(Typeface.MONOSPACE);
-        launchView.setText("后端地址：" + safeUrl(configuredUrl()));
-        root.addView(launchView);
-
-        ScrollView scroll = new ScrollView(this);
-        logView = new TextView(this);
-        logView.setTextSize(11);
-        logView.setTypeface(Typeface.MONOSPACE);
-        scroll.addView(logView);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        lp.topMargin = dp(10);
-        root.addView(scroll, lp);
-        return root;
+        return web;
     }
 
     private void configureWeb(WebView w) {
@@ -265,8 +160,7 @@ public class WebConsoleActivity extends Activity {
         w.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onProgressChanged(WebView view, int p) {
-                progress.setProgress(p);
-                progress.setVisibility(p >= 100 ? View.GONE : View.VISIBLE);
+                // v2.5: 全屏 WebView，无原生进度条
             }
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
@@ -550,15 +444,8 @@ public class WebConsoleActivity extends Activity {
         }
     }
 
-    private void showWeb() {
-        web.setVisibility(View.VISIBLE);
-        consoleView.setVisibility(View.GONE);
-    }
-
-    private void showConsole() {
-        web.setVisibility(View.GONE);
-        consoleView.setVisibility(View.VISIBLE);
-    }
+    // v2.5: 全屏 WebView，控制台切换方法保留为空操作兼容旧调用点。
+    private void showWeb() { }
 
     /** 旧 AI 窗的 server_url 配置；没有则用本机 CodexWeb。 */
     private String configuredUrl() {
@@ -584,7 +471,6 @@ public class WebConsoleActivity extends Activity {
         backendHost = u.getHost();
         backendPort = effectivePort(u);
         getSharedPreferences(PREFS_AI, MODE_PRIVATE).edit().putString(KEY_SERVER, url).apply();
-        if (launchView != null) launchView.setText("后端地址：" + safeUrl(url));
         openConfiguredBackend();
     }
 
@@ -616,10 +502,7 @@ public class WebConsoleActivity extends Activity {
             backendHost = u.getHost();
             backendPort = effectivePort(u);
         }
-        showWeb();
         web.loadUrl(url);
-        refreshStatus();
-        appendLog("加载 " + safeUrl(url));
     }
 
     /** 把启动器入口带来的文本注入前端输入框；最多重试若干次等待 #prompt 就绪。 */
@@ -664,18 +547,8 @@ public class WebConsoleActivity extends Activity {
         return b.append('"').toString();
     }
 
-    private void refreshStatus() {
-        statusView.setText("AI WebView · " + backendHost + ":" + backendPort);
-        if (launchView != null) {
-            launchView.setText("后端地址：" + safeUrl(configuredUrl())
-                    + "\n（瘦壳版不内置后端；地址可在「设置后端地址」修改）");
-        }
-    }
-
-    private void showLan() {
-        showConsole();
-        appendLog("后端地址：" + safeUrl(configuredUrl()));
-    }
+    // v2.5: 全屏 WebView，以下原生状态/控制台/日志方法保留为空操作兼容旧调用点。
+    private void showLan() { }
 
     private void openBackend() {
         openConfiguredBackend();
@@ -683,24 +556,11 @@ public class WebConsoleActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (web.getVisibility() == View.VISIBLE && web.canGoBack()) {
-            web.goBack();
-        } else if (consoleView.getVisibility() == View.VISIBLE) {
-            showWeb();
-        } else {
-            super.onBackPressed();
-        }
+        if (web.canGoBack()) web.goBack();
+        else super.onBackPressed();
     }
 
-    void appendLog(String line) {
-        ui.post(() -> {
-            if (logView == null) return;
-            logView.append(line + "\n");
-            android.text.Editable text = logView.getEditableText();
-            int cut = text.length() - 60000;
-            if (cut > 0) text.delete(0, cut);
-        });
-    }
+    void appendLog(String line) { }
 
     @Override
     protected void onNewIntent(Intent intent) {
