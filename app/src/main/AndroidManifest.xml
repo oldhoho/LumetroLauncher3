@@ -233,6 +233,17 @@
         <receiver
             android:name=".pin.PinPoolReminderReceiver"
             android:exported="false" />
+
+        <!-- v144: 识屏能力开放给独立 CodexWeb「手机控制」模式调用。
+             exported 但由共享 token + 显式组件 + ResultReceiver 点对点回传保护;
+             两个 App 签名不同,无法用 signature 权限,故采用 token 校验。 -->
+        <receiver
+            android:name=".ai.OcrBridgeReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.aishell.codexweb.action.OCR_REQUEST" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

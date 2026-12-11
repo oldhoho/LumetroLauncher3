@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 8
-        versionName = "2.5-fullscreen-webview"
+        versionCode = 10
+        versionName = "2.7-launcher-ocr-bridge"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -6,6 +6,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
+import ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService
+import ru.queuejw.lumetro.inspire.ManagedBitmap
+import ru.queuejw.lumetro.utils.MlKitOcr
 import java.net.URLEncoder
 
 /**
@@ -59,7 +62,8 @@ object PhoneControl {
         "key" to "按键", "openapp" to "打开应用", "appsearch" to "应用内搜索",
         "openurl" to "打开网址", "dial" to "拨号盘", "wifi" to "Wi-Fi", "bluetooth" to "蓝牙",
         "airplane" to "飞行模式", "brightness" to "亮度",
-        "timeout" to "熄屏时间", "screenshot" to "截图"
+        "timeout" to "熄屏时间", "screenshot" to "截图",
+        "ocr" to "识屏(返回屏幕文字)"
     )
 
     /**
@@ -68,6 +72,12 @@ object PhoneControl {
      */
     suspend fun execute(action: String, arg: String): JSONObject = withContext(Dispatchers.IO) {
         val o = JSONObject()
+        // v141: 识屏不走 Shizuku shell，而是无障碍截屏 + 内置 OCR。
+        // 结果以纯文本回传 AI；"重要信息"的筛选/格式化集中在 formatOcrText，
+        // 后续要调整给 AI 的信息密度只改那一处。
+        if (action == "ocr") {
+            return@withContext executeOcr()
+        }
         val cmd = validate(action, arg)
         if (cmd == null) {
             o.put("ok", false); o.put("error", "动作或参数不合法：$action $arg")
@@ -198,6 +208,62 @@ object PhoneControl {
         "timeout" -> if (a == "never") "settings put system screen_off_timeout 2147483647"
                      else if (isInt(a)) "settings put system screen_off_timeout $a" else null
         "screenshot" -> "screencap -p /sdcard/Pictures/cxweb-shot-${System.currentTimeMillis()}.png"
+        // ocr 不是 shell 命令，在 execute() 里单独处理，这里只放行校验。
+        "ocr" -> ""
         else -> null
+    }
+
+    /**
+     * v141 识屏：无障碍截屏 -> 内置 PaddleOCR -> 文本回传。
+     * 与灵感识屏共用同一套引擎(MlKitOcr)和截屏(SidebarAccessibilityService)，
+     * 但不需要用户手势/浮窗会话，供 AI 主动调用。
+     */
+    private suspend fun executeOcr(): JSONObject {
+        val o = JSONObject()
+        val svc = SidebarAccessibilityService.getInstance()
+        if (svc == null) {
+            o.put("ok", false)
+            o.put("error", "无障碍服务未开启：请到系统设置启用本启动器的无障碍服务后重试")
+            return o
+        }
+        var shot: ManagedBitmap? = null
+        try {
+            shot = svc.takeManagedScreenshot()
+            if (shot == null) {
+                o.put("ok", false)
+                o.put("error", "截屏失败：系统未授予截屏权限，或当前界面不允许截屏")
+                return o
+            }
+            val bitmap = shot.requireBitmap()
+            val nodes = MlKitOcr.detect(bitmap)
+            val text = formatOcrText(nodes)
+            o.put("ok", true)
+            o.put("cmd", "ocr")
+            o.put("exit", 0)
+            o.put("out", text)
+            o.put("count", nodes.size)
+        } catch (t: Throwable) {
+            o.put("ok", false)
+            o.put("error", "识屏失败：${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+            runCatching { shot?.close() }
+        }
+        return o
+    }
+
+    /**
+     * 把 OCR 节点格式化成给 AI 的文本。当前按屏幕从上到下、从左到右读取顺序输出；
+     * 这是"重要信息"定义的唯一入口，后续要去掉状态栏噪音/按语义聚合只改这里。
+     */
+    private fun formatOcrText(nodes: ArrayList<ru.queuejw.lumetro.inspire.ScreenContentNode>): String {
+        val lines = nodes.mapNotNull { node ->
+            val content = node.content?.trim()?.replace('\n', ' ')?.replace('\r', ' ')
+            if (content.isNullOrEmpty()) null else content
+        }
+        if (lines.isEmpty()) return "（屏幕上未识别到文字）"
+        return buildString {
+            append("屏幕文字识别结果：\n")
+            lines.forEachIndexed { i, s -> append("${i + 1}. ").append(s).append('\n') }
+        }.trim()
     }
 }
