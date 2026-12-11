@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * v144: 把启动器现成的识屏能力(无障碍截屏 + PP-OCRv5)开放成一个受控的
@@ -30,15 +31,29 @@ class OcrBridgeReceiver : BroadcastReceiver() {
         @Suppress("DEPRECATION")
         val reply = intent.getParcelableExtra<ResultReceiver>(EXTRA_RECEIVER) ?: return
 
-        val pending = goAsync()
+        // v2.8 修复：不使用 goAsync()。
+        // goAsync() 的 PendingResult 有约 10s 的系统超时窗口，而首次 PP-OCRv5 引擎
+        // 加载 + 全屏 CPU 推理很容易超过它，超时会被系统判为广播无响应，进而杀掉
+        // 启动器进程（表现为「调用时启动器崩溃」）。改用应用级长生命周期协程执行，
+        // 不受广播超时约束；并用 withTimeoutOrNull 在 18s（< CodexWeb 20s 超时）
+        // 主动回传错误，避免调用方干等到超时降级。
         scope.launch {
             val bundle = Bundle()
             try {
-                val result = PhoneControl.execute("ocr", "")
-                bundle.putBoolean(KEY_OK, result.optBoolean("ok", false))
-                bundle.putString(KEY_OUT, result.optString("out", ""))
-                bundle.putString(KEY_ERR, result.optString("error", ""))
-                bundle.putInt(KEY_COUNT, result.optInt("count", 0))
+                val result = withTimeoutOrNull(REPLY_TIMEOUT_MS) {
+                    PhoneControl.execute("ocr", "")
+                }
+                if (result == null) {
+                    bundle.putBoolean(KEY_OK, false)
+                    bundle.putString(KEY_OUT, "")
+                    bundle.putString(KEY_ERR, "识屏超时：${REPLY_TIMEOUT_MS / 1000}s 内未完成，引擎首次加载较慢请重试")
+                    bundle.putInt(KEY_COUNT, 0)
+                } else {
+                    bundle.putBoolean(KEY_OK, result.optBoolean("ok", false))
+                    bundle.putString(KEY_OUT, result.optString("out", ""))
+                    bundle.putString(KEY_ERR, result.optString("error", ""))
+                    bundle.putInt(KEY_COUNT, result.optInt("count", 0))
+                }
             } catch (t: Throwable) {
                 bundle.putBoolean(KEY_OK, false)
                 bundle.putString(KEY_OUT, "")
@@ -49,7 +64,6 @@ class OcrBridgeReceiver : BroadcastReceiver() {
                     reply.send(0, bundle)
                 } catch (ignored: Throwable) {
                 }
-                pending.finish()
             }
         }
     }
@@ -66,6 +80,9 @@ class OcrBridgeReceiver : BroadcastReceiver() {
 
         // 与 CodexWeb PhoneControlBridge.OCR_TOKEN 保持一致。
         const val TOKEN = "cx-ocr-bridge-2026"
+
+        // 必须小于 CodexWeb 侧 OCR_TIMEOUT_MS(20000)，以便主动回传、不触发其降级。
+        private const val REPLY_TIMEOUT_MS = 18_000L
 
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }

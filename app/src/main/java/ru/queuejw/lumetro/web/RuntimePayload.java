@@ -52,7 +52,7 @@ final class RuntimePayload {
     // Bump when payload assets change: it invalidates files/payload and the
     // extracted rootfs stamp so old copies are never reused.
     // Keep in sync with src/version (the build copies that file into the APK).
-    static final String VERSION = "132";
+    static final String VERSION = "145";
     static String flat(String name) {
         return name.replace('/', '_');
     }
@@ -61,7 +61,8 @@ final class RuntimePayload {
             "VERSION", "rootfs.gztar", "bin/proot", "bin/loader", "bin/loader-m32",
             "bin/proot-loader", "codexweb/codexd.py", "codexweb/launch.sh",
             "codexweb/ui/index.html",
-            "codexweb/tools/apktool.jar", "codexweb/tools/jadx.jar",
+            // apktool/jadx are optional reverse-tool jars; the merged payload
+            // omits them (Boot.copyOptional skips gracefully).
     };
 
     /** Files copied straight out of assets/payload/ (flat, no nesting). */

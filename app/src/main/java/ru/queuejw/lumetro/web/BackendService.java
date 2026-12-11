@@ -11,6 +11,8 @@ import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
 
+import ru.queuejw.lumetro.components.freeform.util.ExternalLogger;
+
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -65,6 +67,21 @@ public class BackendService extends Service {
         }
     }
 
+    /** 供 UI 诊断：把后端内存日志 tail dump 到外部日志（无需 root）。 */
+    static void dumpTailToExternal() {
+        String snapshot;
+        synchronized (tail) {
+            snapshot = tail.toString();
+        }
+        if (snapshot == null || snapshot.isEmpty()) {
+            ExternalLogger.INSTANCE.log("CodexWebTail", "(empty)");
+            return;
+        }
+        // 只取最后 4000 字符，避免刷屏
+        String s = snapshot.length() > 4000 ? snapshot.substring(snapshot.length() - 4000) : snapshot;
+        ExternalLogger.INSTANCE.log("CodexWebTail", s);
+    }
+
     static void log(String msg) {
         String line = redact(msg);
         synchronized (tail) {
@@ -75,6 +92,7 @@ public class BackendService extends Service {
         Sink s = sink;
         if (s != null) s.log(line);
         android.util.Log.i("CodexWeb", line);
+        try { ExternalLogger.INSTANCE.log("CodexWeb", line); } catch (Throwable ignored) {}
     }
 
     private static final java.util.regex.Pattern SECRET = java.util.regex.Pattern.compile(
@@ -126,8 +144,16 @@ public class BackendService extends Service {
     static void start(Context ctx) {
         userStopped = false;
         Intent i = new Intent(ctx, BackendService.class);
-        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
-        else ctx.startService(i);
+        // 实测 vivo A16 (API36)：startForegroundService() 后服务实例复用时会抛
+        // ForegroundServiceDidNotStartInTimeException 杀掉整个进程。改用普通
+        // startService —— 它没有 5 秒强约束；本服务在 onCreate/onStartCommand
+        // 里主动 startForeground 提升为前台。从前台 Activity 调用 startService
+        // 不受 Android 8+ 后台启动限制约束。
+        try {
+            ctx.startService(i);
+        } catch (Throwable t) {
+            log("[start] startService failed: " + t);
+        }
     }
 
     static void stop(Context ctx) {
@@ -138,9 +164,58 @@ public class BackendService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.createNotificationChannel(new NotificationChannel(CH, "Codex Web", NotificationManager.IMPORTANCE_LOW));
-        startForeground(NOTE_ID, notification("正在启动"));
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            nm.createNotificationChannel(new NotificationChannel(CH, "Codex Web", NotificationManager.IMPORTANCE_LOW));
+        } catch (Throwable t) {
+            log("[fg] createChannel failed: " + t);
+        }
+        ensureForeground();
+        // 双保险：即使 startForeground 失败导致服务随后被系统终止、onStartCommand
+        // 不再执行，也要在这里把后端 boot 拉起。
+        maybeStartBoot();
+    }
+
+    /**
+     * 必须在每个 startForegroundService() 之后、5 秒内调用一次 startForeground，
+     * 否则系统抛 ForegroundServiceDidNotStartInTimeException 直接杀进程。
+     * 服务实例被复用时（START_STICKY 重建对象仍在 / 第二次 start 命中已存在服务）
+     * 只会走 onStartCommand、不会再走 onCreate，所以这里也要保底调用。
+     * 任何异常都吞掉，绝不让 startForeground 崩掉与 Activity 共享的进程。
+     */
+    private void ensureForeground() {
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                // Android 16 (API36) 上 dataSync 被禁止（targetSdk34 未实现 onTimeout）。
+                // Manifest 声明 specialUse，这里必须用 SPECIAL_USE 常量，否则类型不匹配。
+                try {
+                    startForeground(NOTE_ID, notification("正在启动"),
+                            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                    log("[fg] started (specialUse)");
+                } catch (Throwable t1) {
+                    log("[fg] specialUse failed: " + t1);
+                }
+            } else if (Build.VERSION.SDK_INT >= 29) {
+                try {
+                    startForeground(NOTE_ID, notification("正在启动"),
+                            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                    log("[fg] started (dataSync)");
+                } catch (Throwable t1) {
+                    log("[fg] dataSync failed: " + t1);
+                    try {
+                        startForeground(NOTE_ID, notification("正在启动"));
+                        log("[fg] started (plain fallback)");
+                    } catch (Throwable t2) {
+                        log("[fg] plain failed: " + t2);
+                    }
+                }
+            } else {
+                startForeground(NOTE_ID, notification("正在启动"));
+                log("[fg] started (plain)");
+            }
+        } catch (Throwable t) {
+            log("[fg] startForeground failed (swallowed): " + t);
+        }
     }
 
     private Notification notification(String text) {
@@ -157,18 +232,39 @@ public class BackendService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        // 关键：每次 startForegroundService() 都必须在 5 秒内 startForeground。
+        // 服务实例复用时不会重走 onCreate，这里保底调用，防止
+        // ForegroundServiceDidNotStartInTimeException 杀进程。
+        ensureForeground();
         // A foreground service that returns NOT_STICKY is gone for good once
         // the OS reclaims it. STICKY asks the system to recreate us; the guard
         // below covers the case where the service survives but codexd dies.
         // A null intent means an OS-initiated restart: honour an explicit stop.
         if (intent == null && userStopped) return START_STICKY;
+        maybeStartBoot();
+        startGuard();
+        return START_STICKY;
+    }
+
+    /**
+     * 启动后端 boot 线程（starting 标志去重）。onCreate 与 onStartCommand 都会调用：
+     * 实测 Android 16 上 startForeground 类型不匹配会导致服务在 onCreate 后被系统
+     * 终止、onStartCommand 不再执行，此时必须靠 onCreate 里的这次调用把 boot 拉起。
+     */
+    private void maybeStartBoot() {
+        log("[svc] maybeStartBoot called proc=" + (proc != null && proc.isAlive()) + " starting=" + starting);
         if (proc != null && proc.isAlive()) {
-            startGuard();
-            return START_STICKY;
+            log("[svc] skip: proc alive");
+            return;
         }
-        if (!starting) {
-            starting = true;
-            lastBootStart = System.currentTimeMillis();
+        if (starting) {
+            log("[svc] skip: already starting");
+            return;
+        }
+        starting = true;
+        lastBootStart = System.currentTimeMillis();
+        log("[svc] maybeStartBoot → launching cx-boot");
+        try {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
             if (wake == null) {
                 wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "codexweb:backend");
@@ -176,9 +272,10 @@ public class BackendService extends Service {
             }
             wake.acquire(10 * 60 * 1000L);
             new Thread(this::boot, "cx-boot").start();
+        } catch (Throwable t) {
+            starting = false;
+            log("[svc] maybeStartBoot failed: " + t);
         }
-        startGuard();
-        return START_STICKY;
     }
 
     /** Keep codexd alive even when the service itself is not recreated. */
@@ -268,14 +365,17 @@ public class BackendService extends Service {
         String pin;
         String launchKey;
         Process mine = null;
+        log("[boot] thread started");
         try {
             long bootStart = System.currentTimeMillis();
             File files = getFilesDir();
             // The UI and codexd.py are small and independent of the rootfs, so
             // they are copied fresh on every start. That lets a payload pushed
             // through the dev channel take effect after a plain restart.
+            log("[boot] payload ensure begin (first launch may take 1-3 min)");
             File ro = new File(RuntimePayload.ensure(this));
             long ensureMs = System.currentTimeMillis() - bootStart;
+            log("[boot] payload ensure done " + ensureMs + "ms");
             BackendService.log("[boot] ensure " + ensureMs + "ms ro=" + ro.getAbsolutePath()
                     + " list=" + java.util.Arrays.toString(ro.listFiles()));
             File web = new File(files, "codexweb");
@@ -289,13 +389,14 @@ public class BackendService extends Service {
             // read the real build number (diagnostics export showed blank).
             copyText(RuntimePayload.member(this, "VERSION"), new File(web, ".payload-version"));
             copyText(RuntimePayload.member(this, "codexweb/ui/index.html"), new File(ui, "index.html"));
-            // Offline tool jars (apktool / jadx): shipped inside the APK because
-            // the guest often cannot reach GitHub at runtime. Staged into
-            // files/codexweb/tools, which proot binds at /codexweb/tools.
+            // Offline tool jars (apktool / jadx): optional. When the merged
+            // payload omits them, skip quietly so a missing jar never aborts
+            // backend boot -- jars are only used by on-demand reverse-tooling
+            // steps, not by codexd startup.
             File tools = new File(web, "tools");
             tools.mkdirs();
-            copyText(RuntimePayload.member(this, "codexweb/tools/apktool.jar"), new File(tools, "apktool.jar"));
-            copyText(RuntimePayload.member(this, "codexweb/tools/jadx.jar"), new File(tools, "jadx.jar"));
+            copyOptional("codexweb/tools/apktool.jar", new File(tools, "apktool.jar"));
+            copyOptional("codexweb/tools/jadx.jar", new File(tools, "jadx.jar"));
             File rootfs = new File(files, RuntimePayload.ROOTFS_DIR);
             File home = new File(files, "home");
             File data = new File(files, "data");
@@ -305,11 +406,30 @@ public class BackendService extends Service {
             data.mkdirs();
             run.mkdirs();
             tmp.mkdirs();
-            // the loader is written next to proot's temp files and must be
-            // executable, which the app-private dir allows unprivileged
-            File loader = new File(run, "loader");
-            copyIfMissing(RuntimePayload.member(this, "bin/loader"), loader);
-            copyIfMissing(RuntimePayload.member(this, "bin/proot"), new File(run, "proot"));
+            // Android 10+ (W^X) 禁止 exec app 私有目录里“app 自己写入”的 ELF：
+            // canExecute() 仍为 true，但内核 execve 返回 EACCES（vivo A16 实测）。
+            // nativeLibraryDir 是系统安装期提取的、被 SELinux 豁免，可正常 exec。
+            // 因此优先用 jniLibs 打进来的 libproot.so/libcxloader.so，回退到私有目录。
+            String nativeDir = getApplicationInfo().nativeLibraryDir;
+            File nativeProot = new File(nativeDir, "libproot.so");
+            File nativeLoader = new File(nativeDir, "libcxloader.so");
+            File prootExe = (nativeProot.exists() && nativeProot.length() > 0)
+                    ? nativeProot : new File(run, "proot");
+            File loader = (nativeLoader.exists() && nativeLoader.length() > 0)
+                    ? nativeLoader : new File(run, "loader");
+            // 只有回退到私有目录时才需要 copy 并 chmod；native 路径由系统装好。
+            if (prootExe.getParentFile().equals(run)) {
+                copyIfMissing(RuntimePayload.member(this, "bin/proot"), prootExe);
+            }
+            if (loader.getParentFile().equals(run)) {
+                copyIfMissing(RuntimePayload.member(this, "bin/loader"), loader);
+            }
+            log("[boot] proot=" + prootExe.getAbsolutePath()
+                    + " native=" + prootExe.getParentFile().equals(nativeDir)
+                    + " canExec=" + prootExe.canExecute() + " len=" + prootExe.length());
+            log("[boot] loader=" + loader.getAbsolutePath()
+                    + " native=" + loader.getParentFile().equals(nativeDir)
+                    + " canExec=" + loader.canExecute() + " len=" + loader.length());
             if (!loader.canRead() || loader.length() == 0) {
                 throw new IOException("loader 不可读 " + loader);
             }
@@ -338,7 +458,7 @@ public class BackendService extends Service {
             }
             writeCreds(this, token, pin, launchKey);
             List<String> argv = new ArrayList<>();
-            argv.add(new File(run, "proot").getAbsolutePath());
+            argv.add(prootExe.getAbsolutePath());
             // v122 (port from Cinder/Airplane Mode Code): SELinux denies hard links inside
             // app-private storage. proot emulates them with symlinks instead, like Termux's
             // proot-distro. Without this, `apk add` fails when committing its database
@@ -410,6 +530,18 @@ public class BackendService extends Service {
      * for the 15M/77M tool jars, whose contents don't change between builds.
      */
     private static final long CONTENT_CMP_LIMIT = 4L * 1024 * 1024;
+    /** Copy a payload asset only when present; optional reverse-tool jars may
+     *  be absent from a merged payload and must never abort backend boot. */
+    private void copyOptional(String asset, File dst) {
+        try {
+            File src = RuntimePayload.member(this, asset);
+            if (src != null && src.isFile()) copyText(src, dst);
+            else log("[boot] optional payload missing: " + asset);
+        } catch (Throwable t) {
+            log("[boot] optional payload skipped: " + asset + " (" + t.getMessage() + ")");
+        }
+    }
+
     private static void copyText(File src, File dst) throws IOException {
         if (dst.isFile()) {
             if (src.length() != dst.length()) {
@@ -442,12 +574,26 @@ public class BackendService extends Service {
     }
 
     private static void copyIfMissing(File src, File dst) throws IOException {
-        if (dst.isFile() && dst.length() == src.length() && dst.canRead()) {
-            dst.setExecutable(true, false);
-            return;
+        if (!(dst.isFile() && dst.length() == src.length() && dst.canRead())) {
+            RuntimePayload.copyFile(src, dst);
         }
-        RuntimePayload.copyFile(src, dst);
-        dst.setExecutable(true, false);
+        // 必须确保可执行位真正生效：实测 vivo A16 上 setExecutable 可能静默失败，
+        // 导致 exec 报 error=13 Permission denied。多级兜底 + 诊断日志。
+        boolean ok = dst.setExecutable(true, false);
+        if (!ok || !dst.canExecute()) {
+            log("[perm] setExecutable failed for " + dst.getName()
+                    + " ok=" + ok + " canExecute=" + dst.canExecute());
+            try {
+                Process p = new ProcessBuilder("/system/bin/chmod", "0755", dst.getAbsolutePath())
+                        .redirectErrorStream(true).start();
+                int code = p.waitFor();
+                log("[perm] chmod " + dst.getName() + " exit=" + code);
+            } catch (Throwable t) {
+                log("[perm] chmod failed: " + t);
+            }
+        }
+        log("[perm] " + dst.getName() + " len=" + dst.length()
+                + " canExecute=" + dst.canExecute() + " path=" + dst.getAbsolutePath());
     }
 
     private void pump(InputStream in, String token, String pin, String launchKey) throws IOException {

@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 10
-        versionName = "2.7-launcher-ocr-bridge"
+        versionCode = 18
+        versionName = "3.0.6-native-proot-singlelog"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -103,6 +103,13 @@ android {
     }
 
     packaging {
+        // proot/loader 作为可执行文件放进 jniLibs，必须解压到 nativeLibraryDir
+        // 才能 exec（Android 10+ 禁止 exec app 私有目录里 app 自己写入的 ELF，
+        // nativeLibraryDir 是系统安装的、被豁免）。useLegacyPackaging=true 等价
+        // 于 extractNativeLibs=true，确保 .so 落到文件系统而非直接从 APK 映射。
+        jniLibs.useLegacyPackaging = true
+        jniLibs.keepDebugSymbols.add("**/libproot.so")
+        jniLibs.keepDebugSymbols.add("**/libcxloader.so")
         jniLibs.keepDebugSymbols.add("**/libc++_shared.so")
     }
 }

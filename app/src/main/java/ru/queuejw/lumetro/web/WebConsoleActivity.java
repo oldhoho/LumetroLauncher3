@@ -1,5 +1,7 @@
 package ru.queuejw.lumetro.web;
 
+import ru.queuejw.lumetro.components.freeform.util.ExternalLogger;
+
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
@@ -74,24 +76,105 @@ public class WebConsoleActivity extends Activity {
     private String pendingPrefill = null;
     private boolean prefillAutoSend = true;
 
-    // 瘦壳版：本 Activity 不再启动内置 proot 后端，只加载外部 CodexWeb 服务。
-    // 后端地址沿用旧 AI 窗的设置项，默认指向本机 CodexWeb。
+    // 整合版：本 Activity 启动内置的 proot 后端（CodexWeb 已并入启动器），
+    // 加载 127.0.0.1:8123。若内置后端启动失败，回退到用户配置的外部地址。
     private static final String PREFS_AI = "ai_console";
     private static final String KEY_SERVER = "server_url";
+    private static final String KEY_LOCAL_BACKEND = "use_local_backend";
     private static final String DEFAULT_BACKEND = "http://127.0.0.1:8123/";
     private String backendHost = "127.0.0.1";
     private int backendPort = 8123;
+    private boolean backendWaitStarted = false;
+    private static final int LOCAL_BOOT_MAX_ATTEMPTS = 140; // 70s @ 500ms
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        logD("WebConsole", "onCreate enter");
         pendingPrefill = getIntent().getStringExtra(EXTRA_PREFILL);
         prefillAutoSend = !getIntent().getBooleanExtra(EXTRA_PREFILL_ONLY, false);
-        setContentView(buildUi());
-        handleIntent(getIntent());
-        // 瘦壳版：不启动 / 不等待 proot 后端，直接加载已配置的 CodexWeb 页面。
-        // autostart 仅为旧 SharedPreferences 兼容字段，这里不再使用。
-        openConfiguredBackend();
+        try {
+            setContentView(buildUi());
+            logD("WebConsole", "setContentView done");
+            handleIntent(getIntent());
+            logD("WebConsole", "handleIntent done");
+        } catch (Throwable t) {
+            logD("WebConsole", "FATAL ui setup: " + android.util.Log.getStackTraceString(t));
+            throw t;
+        }
+        // 整合版：默认启动内置 proot 后端并等待其就绪；若用户在设置里关闭了
+        // 内置后端，则沿用旧的“加载外部 CodexWeb 地址”路径。
+        boolean local = useLocalBackend();
+        logD("WebConsole", "useLocalBackend=" + local);
+        if (local) {
+            try {
+                startLocalBackendAndOpen(0);
+            } catch (Throwable t) {
+                // 内置后端启动的任何意外都不得导致 AI 窗崩溃：回退到外部地址。
+                logD("WebConsole", "FATAL startLocal: " + android.util.Log.getStackTraceString(t));
+                openConfiguredBackend();
+            }
+        } else {
+            logD("WebConsole", "fallback openConfiguredBackend (local disabled)");
+            openConfiguredBackend();
+        }
+    }
+
+    private static void logD(String tag, String msg) {
+        try { ExternalLogger.INSTANCE.log(tag, msg); } catch (Throwable ignored) {}
+    }
+
+    /** 是否使用内置后端：默认开，仅当用户显式关闭时走外部地址。 */
+    private boolean useLocalBackend() {
+        return getSharedPreferences(PREFS_AI, MODE_PRIVATE).getBoolean(KEY_LOCAL_BACKEND, true);
+    }
+
+    /**
+     * 启动内置后端 → 轮询 state.json 拿 token → 加载 127.0.0.1:8123。
+     * 超时则回退到用户配置的外部地址，避免卡死在空白页。
+     */
+    private void startLocalBackendAndOpen(final int attempt) {
+        logD("WebConsole", "startLocal attempt=" + attempt + " waitStarted=" + backendWaitStarted);
+        if (!backendWaitStarted) {
+            backendWaitStarted = true;
+            try {
+                BackendService.start(getApplicationContext());
+                logD("WebConsole", "BackendService.start() returned OK");
+            } catch (Throwable t) {
+                // 内置后端无法启动（payload 缺失等），直接走外部地址。
+                logD("WebConsole", "FATAL BackendService.start: " + android.util.Log.getStackTraceString(t));
+                openConfiguredBackend();
+                return;
+            }
+        }
+        try {
+            BackendService.readState(BackendService.stateFile(this), state -> {
+                String token = BackendService.extract(state, "token");
+                logD("WebConsole", "state[" + attempt + "] len=" + (state == null ? -1 : state.length())
+                        + " token=" + (token == null ? "null" : "present"));
+                // 每 20 次轮询把后端内存日志 dump 到外部，便于无 root 诊断 boot 进度
+                if (attempt % 20 == 0) {
+                    try { BackendService.dumpTailToExternal(); } catch (Throwable ignored) {}
+                }
+                if (token != null && !token.isEmpty()) {
+                    String url = "http://127.0.0.1:8123/?token=" + token;
+                    backendHost = "127.0.0.1";
+                    backendPort = 8123;
+                    logD("WebConsole", "loadUrl local backend");
+                    web.loadUrl(url);
+                } else if (attempt < LOCAL_BOOT_MAX_ATTEMPTS) {
+                    ui.postDelayed(() -> startLocalBackendAndOpen(attempt + 1), 500);
+                } else {
+                    // 启动超时：回退外部地址（若与默认本机地址相同则给出提示）。
+                    logD("WebConsole", "local boot TIMEOUT, fallback external");
+                    try { BackendService.dumpTailToExternal(); } catch (Throwable ignored) {}
+                    openConfiguredBackend();
+                }
+            });
+        } catch (Throwable t) {
+            logD("WebConsole", "FATAL readState: " + android.util.Log.getStackTraceString(t));
+            openConfiguredBackend();
+        }
     }
 
     /**

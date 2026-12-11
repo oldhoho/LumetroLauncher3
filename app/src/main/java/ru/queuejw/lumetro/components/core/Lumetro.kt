@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.util.Log
 import rikka.shizuku.Shizuku
 import ru.queuejw.lumetro.components.freeform.util.CrashLogger
+import ru.queuejw.lumetro.components.freeform.util.ExternalLogger
 
 class Lumetro : Application() {
 
@@ -18,7 +19,12 @@ class Lumetro : Application() {
         super.onCreate()
         instance = this
 
-        // ========== 安装崩溃日志捕获 ==========
+        // ========== 安装日志捕获（外部存储优先，尽早安装）==========
+        try {
+            ExternalLogger.install(this)
+        } catch (e: Exception) {
+            Log.e(TAG, "ExternalLogger install failed", e)
+        }
         try {
             CrashLogger.install(this)
         } catch (e: Exception) {
