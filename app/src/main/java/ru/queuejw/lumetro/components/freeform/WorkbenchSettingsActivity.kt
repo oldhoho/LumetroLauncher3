@@ -20,6 +20,7 @@ import ru.queuejw.lumetro.components.freeform.gesture.LeftGestureStripManager
 import ru.queuejw.lumetro.gesture.TriggerSide
 import ru.queuejw.lumetro.pin.PinPoolFloating
 import ru.queuejw.lumetro.settings.AppearanceSettingsActivity
+import ru.queuejw.lumetro.settings.CodexConsoleSettingsActivity
 import ru.queuejw.lumetro.settings.InspireSettingsActivity
 import ru.queuejw.lumetro.settings.SearchEngineSettingsActivity
 
@@ -112,6 +113,14 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
                     "打开") { open(SearchEngineSettingsActivity::class.java) }
                 settingsActionCard("外观", "屏幕内容与 Pin 池的窗口模糊",
                     "打开") { open(AppearanceSettingsActivity::class.java) }
+                settingsActionCard("CodexWeb 控制台", "重启/停止服务、进入手机或远程 Web 前端、查看运行状态与日志",
+                    "打开") {
+                    startActivity(Intent(this@WorkbenchSettingsActivity,
+                        ru.queuejw.lumetro.web.WebConsoleActivity::class.java)
+                        .putExtra(ru.queuejw.lumetro.web.WebConsoleActivity.EXTRA_OPEN_CONSOLE, true))
+                }
+                settingsActionCard("CodexWeb 设置", "模型 / API / 能力 / 模式 / 提示词 / 助手 / 诊断，全部原生设置，与网页端共享配置",
+                    "打开") { open(CodexConsoleSettingsActivity::class.java) }
                 settingsActionCard("AI 会话", "打开 CodexWeb 对话窗口",
                     "打开") { open(AiConsoleActivity::class.java) }
             }

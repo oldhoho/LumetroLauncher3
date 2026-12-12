@@ -2333,6 +2333,108 @@ object AiConsoleClient {
         listeners.forEach { it() }
     }
 
+    // v160: WebView 运行态日志。真实场景里 AI 任务是在内置 WebView 里靠前端
+    // 自己消费 SSE 执行的，根本不走本客户端的 sendTask()，导致 running 永远
+    // false、日志层 listener 永不触发（外部日志只有 "listener registered"）。
+    // 这里新增纯状态推送入口：WebView 前端把 SSE 事件经 JS 桥喂进来，只更新
+    // 下面三个字段并 notifyListeners，不碰会话/计费/token，缓存命中率不受影响。
+    @Volatile
+    private var webRunning = false
+    @Volatile
+    private var webStep = ""
+    @Volatile
+    private var webJobId = ""          // v164: WebView 当前任务的 job id（前端电流推送）
+    private val webLogLock = Any()
+    private val webLog = StringBuilder()
+
+    /**
+     * 由 WebView 的 SSE 事件经 JS 桥调用。phase: start/step/message/end/error。
+     * 只驱动日志悬浮层，不改变 running/statusText 等原生 AI 窗的状态语义。
+     */
+    fun pushWebLog(phase: String, label: String, detail: String) {
+        synchronized(webLogLock) {
+            when (phase) {
+                "start" -> { webLog.setLength(0); webRunning = true; webStep = "" }
+                "end", "error" -> { webRunning = false }
+            }
+            if (label.isNotBlank()) webStep = flatLog(label).take(40)
+            // v162: 每行="步骤 → 输出"，单行的规整日志；源头抹平换行/emoji，
+            // 避免 46dp 高的悬浮层里出现半行被裁、参数串乱堆的观感。
+            val d = flatLog(detail)
+            val l = flatLog(label)
+            if (l.isNotBlank() || d.isNotBlank()) {
+                val line = if (d.isNotBlank()) l + " › " + d else l
+                webLog.append(line.take(160)).append('\n')
+                // 只保留尾部，防止长任务无限增长（日志层本地渲染，零 token）
+                if (webLog.length > 4000) webLog.delete(0, webLog.length - 4000)
+            }
+        }
+        notifyListeners()
+    }
+
+    /**
+     * v164: WebView 前端在 send() 拿到新 job 后推送 job id；收到即视为新一轮运行开始。
+     * 前端是运行态唯一真相源，这里只记 id 供悬浮层"紧急刹车"使用。
+     */
+    fun setWebJob(job: String) {
+        synchronized(webLogLock) {
+            webJobId = job.orEmpty()
+            if (webJobId.isNotBlank()) { webRunning = true; webLog.setLength(0) }
+        }
+        notifyListeners()
+    }
+
+    /**
+     * v164: 点击悬浮层的紧急刹车。与前端 doStop() 完全同链路：
+     * 同时停 codex 进程(chat/stop) 与设备动作(device/cancel)，不依赖 activeJob
+     * （WebView 任务根本不走原生 sendTask，activeJob 恒为空）。
+     */
+    fun stopWebJob(cb: ((Boolean, String) -> Unit)? = null) {
+        val jid = synchronized(webLogLock) { webJobId }
+        val body = JSONObject().apply { if (jid.isNotBlank()) put("job", jid) }.toString()
+        api("POST", "/api/chat/stop", body) {
+            api("POST", "/api/device/cancel", "{}") { _ ->
+                synchronized(webLogLock) { webRunning = false }
+                notifyListeners()
+                cb?.invoke(true, "已紧急停止任务")
+            }
+        }
+        // 立即清前端运行态并收起悬浮层，不等 HTTP 回包
+        synchronized(webLogLock) { webRunning = false }
+        notifyListeners()
+    }
+
+    /** v162: 把任意 SSE 文本压成单行日志：去 emoji/控制字符、合并空白。 */
+    private fun flatLog(s: String): String {
+        val b = StringBuilder()
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (Character.isHighSurrogate(c) || Character.isLowSurrogate(c)) { i++; continue }
+            if (c == '\n' || c == '\r' || c == '\t') { b.append(' '); i++; continue }
+            if (c.code < 0x20) { i++; continue }
+            b.append(c); i++
+        }
+        return b.toString().replace(Regex("\\s+"), " ").trim()
+    }
+
+    // v158: 供同进程的无障碍服务日志悬浮层直接读取的快照（不再走广播）。
+    // 服务与主进程同为默认进程，addListener 回调里直接读这些 public 字段即可。
+    // v160: WebView 运行态优先；原生 AI 窗 running 时让位给原生数据。
+    fun logSnapshot(): String {
+        val useWeb = webRunning || (webLog.isNotEmpty() && !running)
+        if (useWeb) {
+            val s = if (webRunning) "AI 运行中" else "AI 已结束"
+            val body = synchronized(webLogLock) { webLog.toString() }
+            return webRunning.toString() + "\u0001" + s + "\u0001" + webStep + "\u0001" + body.takeLast(4000)
+        }
+        val proc = synchronized(_messages) {
+            _messages.lastOrNull { it.role == "assistant" }?.process.orEmpty()
+        }
+        val body = if (proc.isNotBlank()) proc else logText
+        return running.toString() + "\u0001" + statusText + "\u0001" + step + "\u0001" + body.takeLast(4000)
+    }
+
     // ------------------------------------------------------------------ http
 
     private suspend fun request(

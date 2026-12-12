@@ -1,6 +1,7 @@
 package ru.queuejw.lumetro.web;
 
 import ru.queuejw.lumetro.components.freeform.util.ExternalLogger;
+import ru.queuejw.lumetro.ai.AiConsoleClient;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -42,6 +43,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.io.RandomAccessFile;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -59,6 +61,43 @@ public class WebConsoleActivity extends Activity {
     private WebView web;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
+    // v165: 悬浮日志层"点击=紧急刹车"用。同进程静态弱引用持有当前 WebView，
+    // 让原生侧能直接 evaluateJavascript("doStop()") —— 走前端已验证可用的
+    // 停止链路（带 token+launchKey+cookie），彻底绕开原生 HTTP 无凭证被 401 的问题。
+    private static WeakReference<WebView> sLiveWeb = new WeakReference<>(null);
+
+    /** 悬浮层点击时调用：让前端执行 doStop()（停 chat + 取消设备 + 关 SSE + 更新 UI）。 */
+    public static void emergencyStop() {
+        WebView w = sLiveWeb.get();
+        if (w == null) {
+            ExternalLogger.INSTANCE.log("EmergencyStop", "no live WebView, fallback to native stopWebJob");
+            AiConsoleClient.INSTANCE.stopWebJob(null);
+            return;
+        }
+        try {
+            w.post(() -> {
+                try {
+                    w.evaluateJavascript(
+                        "(typeof doStop==='function') ? (doStop(),'doStop-ok') : 'no-doStop'", null);
+                    ExternalLogger.INSTANCE.log("EmergencyStop", "evaluateJavascript doStop dispatched");
+                } catch (Throwable t) {
+                    ExternalLogger.INSTANCE.log("EmergencyStop", "eval failed: " + t.getMessage());
+                    AiConsoleClient.INSTANCE.stopWebJob(null);
+                }
+            });
+        } catch (Throwable t) {
+            ExternalLogger.INSTANCE.log("EmergencyStop", "post failed: " + t.getMessage());
+            AiConsoleClient.INSTANCE.stopWebJob(null);
+        }
+    }
+
+    // 原生服务控制台（对齐 CodexWeb 独立版 MainActivity 的“退出到控制台”页）
+    private View consoleView;
+    private TextView consoleStatus;
+    private TextView consolePin;
+    private TextView consoleLog;
+    private boolean showingConsole = false;
+
     // Android WebView file chooser. We deliberately cancel WebView's own
     // FileList and stage the picked content under filesDir, then expose it to
     // the page in base64 chunks via CXFileBridge. This works on Android 7+
@@ -73,6 +112,8 @@ public class WebConsoleActivity extends Activity {
     // 启动器 AI 入口透传：填入输入框 / 是否自动发送（与 Lumetro AiConsoleActivity 契约一致）
     public static final String EXTRA_PREFILL = "ai_prefill";
     public static final String EXTRA_PREFILL_ONLY = "ai_prefill_only";
+    /** 设置页传入：打开即停留在原生服务控制台（重启/停止/远程WEB），不直接进对话。 */
+    public static final String EXTRA_OPEN_CONSOLE = "cx_open_console";
     private String pendingPrefill = null;
     private boolean prefillAutoSend = true;
 
@@ -101,6 +142,19 @@ public class WebConsoleActivity extends Activity {
         } catch (Throwable t) {
             logD("WebConsole", "FATAL ui setup: " + android.util.Log.getStackTraceString(t));
             throw t;
+        }
+        // 从设置页进入：停留在原生服务控制台，只启动/刷新后端状态，不自动进 WebView。
+        boolean openConsole = getIntent() != null
+                && getIntent().getBooleanExtra(EXTRA_OPEN_CONSOLE, false);
+        if (openConsole) {
+            logD("WebConsole", "openConsole requested, show service console");
+            showConsole();
+            if (useLocalBackend()) {
+                try { BackendService.start(getApplicationContext()); } catch (Throwable ignored) {}
+            }
+            refreshConsoleStatus();
+            ui.postDelayed(this::refreshConsoleStatus, 5000);
+            return;
         }
         // 整合版：默认启动内置 proot 后端并等待其就绪；若用户在设置里关闭了
         // 内置后端，则沿用旧的“加载外部 CodexWeb 地址”路径。
@@ -178,13 +232,206 @@ public class WebConsoleActivity extends Activity {
     }
 
     /**
-     * v2.5: AI 窗只承载全屏 WebView —— 顶部的状态/控制台按钮、进度条与原生
-     * 控制台页全部移除。所有设置仍由 Web 前端侧边栏完成，不再有原生控件。
+     * 全屏 WebView + 叠加的原生服务控制台。控制台默认隐藏，正常从 AI 栏进入时
+     * 只看到 WebView；侧边栏「退出到控制台」或设置页入口会把控制台显示出来。
      */
     private View buildUi() {
+        android.widget.FrameLayout root = new android.widget.FrameLayout(this);
         web = new WebView(this);
+        sLiveWeb = new WeakReference<>(web);   // v165: 供悬浮层紧急刹车直连前端 doStop
         configureWeb(web);
-        return web;
+        root.addView(web, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        consoleView = buildConsole();
+        consoleView.setVisibility(View.GONE);
+        root.addView(consoleView, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        return root;
+    }
+
+    /** 原生服务控制台：两个终端入口 + 服务控制 + 状态 + 运行日志。 */
+    private View buildConsole() {
+        ScrollView outer = new ScrollView(this);
+        outer.setBackgroundColor(0xFF1A1A1A);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(20);
+        root.setPadding(pad, dp(28), pad, dp(24));
+        outer.addView(root, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView brand = new TextView(this);
+        brand.setText("Codex Web 控制台");
+        brand.setTextSize(23);
+        brand.setTypeface(Typeface.DEFAULT_BOLD);
+        brand.setTextColor(0xFFF2F4F8);
+        root.addView(brand);
+        TextView sub = new TextView(this);
+        sub.setText("本地 AI 工作台 · 选择终端或管理服务");
+        sub.setTextSize(13);
+        sub.setTextColor(0xFF8A93A6);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(2);
+        root.addView(sub, subLp);
+
+        LinearLayout statusCard = consoleCard(0xFF262626);
+        consoleStatus = new TextView(this);
+        consoleStatus.setTextSize(15);
+        consoleStatus.setTextColor(0xFFE6EAF2);
+        statusCard.addView(consoleStatus);
+        consolePin = new TextView(this);
+        consolePin.setTextSize(12);
+        consolePin.setTextColor(0xFF9EFFB0);
+        LinearLayout.LayoutParams pinLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pinLp.topMargin = dp(4);
+        statusCard.addView(consolePin, pinLp);
+        root.addView(statusCard, cardLp(dp(18)));
+
+        root.addView(consoleSection("进入终端"), cardLp(dp(20)));
+        LinearLayout phoneCard = consoleEntry("📱", "手机 Web 端",
+                "本机 proot 运行 · 对话 / 终端 / 文件 / 手机控制");
+        phoneCard.setOnClickListener(v -> openBackend());
+        root.addView(phoneCard, cardLp(0));
+        LinearLayout boxCard = consoleEntry("📺", "远程 Web 前端",
+                "电视盒自托管 · 盒子 AI / root / UI 动作（需 BoxAgent v135+）");
+        boxCard.setOnClickListener(v -> openRemote());
+        root.addView(boxCard, cardLp(dp(10)));
+
+        root.addView(consoleSection("服务"), cardLp(dp(20)));
+        LinearLayout svc = new LinearLayout(this);
+        svc.setOrientation(LinearLayout.HORIZONTAL);
+        Button restart = consoleButton("重启服务");
+        restart.setOnClickListener(v -> {
+            BackendService.stop(getApplicationContext());
+            appendLog("后端已停止，正在重启…");
+            ui.postDelayed(() -> {
+                BackendService.start(getApplicationContext());
+                waitBackendAndOpen(0);
+            }, 500);
+        });
+        Button stop = consoleButton("停止服务");
+        stop.setOnClickListener(v -> {
+            BackendService.stop(getApplicationContext());
+            appendLog("后端已停止");
+            ui.postDelayed(this::refreshConsoleStatus, 600);
+        });
+        svc.addView(restart, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        stopLp.leftMargin = dp(8);
+        svc.addView(stop, stopLp);
+        root.addView(svc, cardLp(0));
+
+        root.addView(consoleSection("运行日志"), cardLp(dp(20)));
+        LinearLayout logCard = consoleCard(0xFF161A22);
+        consoleLog = new TextView(this);
+        consoleLog.setTextSize(11);
+        consoleLog.setTypeface(Typeface.MONOSPACE);
+        consoleLog.setTextColor(0xFF9AA6BB);
+        logCard.addView(consoleLog);
+        root.addView(logCard, cardLp(0));
+
+        TextView back = new TextView(this);
+        back.setText("‹ 返回对话");
+        back.setTextSize(13);
+        back.setTextColor(0xFF88CCFF);
+        back.setPadding(0, dp(18), 0, dp(6));
+        back.setOnClickListener(v -> showWeb());
+        root.addView(back);
+
+        refreshConsoleStatus();
+        return outer;
+    }
+
+    private LinearLayout consoleCard(int color) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackgroundColor(color);
+        c.setPadding(dp(16), dp(14), dp(16), dp(14));
+        return c;
+    }
+
+    private LinearLayout.LayoutParams cardLp(int topMargin) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = topMargin;
+        return lp;
+    }
+
+    private TextView consoleSection(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(12);
+        t.setTextColor(0xFF9AA5A0);
+        return t;
+    }
+
+    private Button consoleButton(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(13);
+        b.setBackgroundColor(0xFF2E4A42);
+        b.setTextColor(0xFFE8E8E8);
+        b.setAllCaps(false);
+        return b;
+    }
+
+    private LinearLayout consoleEntry(String icon, String title, String desc) {
+        LinearLayout c = consoleCard(0xFF262626);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView ic = new TextView(this);
+        ic.setText(icon);
+        ic.setTextSize(24);
+        LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        icLp.rightMargin = dp(14);
+        row.addView(ic, icLp);
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(16);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextColor(0xFFF2F4F8);
+        texts.addView(t);
+        TextView d = new TextView(this);
+        d.setText(desc);
+        d.setTextSize(11);
+        d.setTextColor(0xFF8A93A6);
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dLp.topMargin = dp(3);
+        texts.addView(d, dLp);
+        row.addView(texts);
+        TextView arrow = new TextView(this);
+        arrow.setText("›");
+        arrow.setTextSize(28);
+        arrow.setTextColor(0xFF6F7A90);
+        row.addView(arrow);
+        c.addView(row);
+        return c;
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private void refreshConsoleStatus() {
+        BackendService.readState(BackendService.stateFile(this), state -> ui.post(() -> {
+            String token = BackendService.extract(state, "token");
+            String pin = BackendService.extract(state, "pin");
+            if (consoleStatus != null) consoleStatus.setText(token == null
+                    ? "后端未运行" : "运行中 · 端口 8123");
+            if (consolePin != null) consolePin.setText(token == null
+                    ? "点「重启服务」启动内置后端" : ("PIN " + pin));
+        }));
     }
 
     private void configureWeb(WebView w) {
@@ -362,6 +609,39 @@ public class WebConsoleActivity extends Activity {
     /** Lets the settings page check / request exemption from Doze on ROMs
      *  that otherwise freeze the background service. */
     public class NativeBridge {
+        /**
+         * v160: WebView 前端把 /api/chat/stream 的 SSE 事件推给原生日志悬浮层。
+         * 纯状态转发（running/step/log），不碰会话/计费；驱动 AiConsoleClient
+         * 的 listener，进而让 SidebarAccessibilityService 持有的 AiLogOverlay
+         * 显示/更新/收起。前端是运行态的唯一真相来源，原生侧此前无感知。
+         */
+        @JavascriptInterface
+        public void aiLog(String phase, String label, String detail) {
+            try {
+                AiConsoleClient.INSTANCE.pushWebLog(
+                        phase == null ? "" : phase,
+                        label == null ? "" : label,
+                        detail == null ? "" : detail);
+            } catch (Throwable t) {
+                try { ExternalLogger.INSTANCE.log("AiLogBridge", "push failed: " + t.getMessage()); }
+                catch (Throwable ignored) {}
+            }
+        }
+
+        /**
+         * v164: WebView 前端在 send() 拿到新 job id 后推送，供悬浮层紧急刹车使用。
+         * WebView 任务不走原生 sendTask/activeJob，这是原生侧获知当前 job 的唯一通道。
+         */
+        @JavascriptInterface
+        public void aiJob(String job) {
+            try {
+                AiConsoleClient.INSTANCE.setWebJob(job == null ? "" : job);
+            } catch (Throwable t) {
+                try { ExternalLogger.INSTANCE.log("AiLogBridge", "aiJob failed: " + t.getMessage()); }
+                catch (Throwable ignored) {}
+            }
+        }
+
         /** v131: register the box bridge origin so its hosted console iframe can
          *  navigate inside the WebView instead of being sent to the browser. */
         @JavascriptInterface
@@ -400,6 +680,18 @@ public class WebConsoleActivity extends Activity {
                 if (web.canGoBack()) web.goBack();
                 else openConfiguredBackend();
             });
+        }
+
+        /** 侧边栏「退出到控制台」：回到原生服务控制台（重启/停止/远程WEB）。 */
+        @JavascriptInterface
+        public void exitWeb() {
+            ui.post(WebConsoleActivity.this::showConsole);
+        }
+
+        /** 控制台「远程 Web 前端」卡片由页面 JS 也可触发。 */
+        @JavascriptInterface
+        public void openRemote() {
+            ui.post(WebConsoleActivity.this::openRemote);
         }
 
         @JavascriptInterface
@@ -527,9 +819,6 @@ public class WebConsoleActivity extends Activity {
         }
     }
 
-    // v2.5: 全屏 WebView，控制台切换方法保留为空操作兼容旧调用点。
-    private void showWeb() { }
-
     /** 旧 AI 窗的 server_url 配置；没有则用本机 CodexWeb。 */
     private String configuredUrl() {
         String u = getSharedPreferences(PREFS_AI, MODE_PRIVATE).getString(KEY_SERVER, null);
@@ -630,20 +919,98 @@ public class WebConsoleActivity extends Activity {
         return b.append('"').toString();
     }
 
-    // v2.5: 全屏 WebView，以下原生状态/控制台/日志方法保留为空操作兼容旧调用点。
+    // 兼容旧调用点
     private void showLan() { }
 
+    private void showConsole() {
+        showingConsole = true;
+        if (consoleView != null) consoleView.setVisibility(View.VISIBLE);
+        if (web != null) web.setVisibility(View.GONE);
+        refreshConsoleStatus();
+    }
+
+    private void showWeb() {
+        showingConsole = false;
+        if (consoleView != null) consoleView.setVisibility(View.GONE);
+        if (web != null) web.setVisibility(View.VISIBLE);
+    }
+
+    /** 从控制台「手机 Web 端」进入：确保后端起来后加载本机 Web UI。 */
     private void openBackend() {
-        openConfiguredBackend();
+        if (useLocalBackend()) {
+            showWeb();
+            startLocalBackendAndOpen(0);
+        } else {
+            showWeb();
+            openConfiguredBackend();
+        }
+    }
+
+    /**
+     * 只轮询后端 state 等待就绪并打开页面，不负责启动服务。
+     * 供控制台「重启服务」用：它已自行 stop + start，这里只等 token。
+     */
+    private void waitBackendAndOpen(final int attempt) {
+        BackendService.readState(BackendService.stateFile(this), state -> {
+            String token = BackendService.extract(state, "token");
+            if (token != null && !token.isEmpty()) {
+                ui.post(() -> {
+                    showWeb();
+                    web.loadUrl("http://127.0.0.1:8123/?token=" + token);
+                });
+            } else if (attempt < LOCAL_BOOT_MAX_ATTEMPTS) {
+                ui.postDelayed(() -> waitBackendAndOpen(attempt + 1), 500);
+            } else {
+                ui.post(() -> appendLog("后端启动超时，请查看日志"));
+            }
+        });
+    }
+
+    /** 从控制台「远程 Web 前端」进入：goto=boxweb，与 CodexWeb 独立版一致。 */
+    private void openRemote() {
+        if (useLocalBackend()) {
+            BackendService.readState(BackendService.stateFile(this), state -> {
+                String token = BackendService.extract(state, "token");
+                if (token == null || token.isEmpty()) {
+                    ui.post(() -> appendLog("后端尚未就绪，请先重启服务"));
+                    return;
+                }
+                ui.post(() -> {
+                    showWeb();
+                    web.loadUrl("http://127.0.0.1:8123/?token=" + token + "&goto=boxweb");
+                });
+            });
+        } else {
+            showWeb();
+            openConfiguredBackend();
+        }
     }
 
     @Override
     public void onBackPressed() {
+        // 控制台可见时：返回先回对话（WebView 已加载过），否则退出。
+        if (showingConsole) {
+            if (web != null && web.getUrl() != null && !web.getUrl().equals("about:blank")) {
+                showWeb();
+            } else {
+                super.onBackPressed();
+            }
+            return;
+        }
         if (web.canGoBack()) web.goBack();
         else super.onBackPressed();
     }
 
-    void appendLog(String line) { }
+    void appendLog(String line) {
+        logD("WebConsole", line);
+        ui.post(() -> {
+            if (consoleLog == null || line == null) return;
+            consoleLog.append(line + "\n");
+            android.text.Editable text = consoleLog.getEditableText();
+            int cut = text.length() - 60000;
+            if (cut > 0) text.delete(0, cut);
+        });
+    }
 
     @Override
     protected void onNewIntent(Intent intent) {
@@ -751,9 +1118,5 @@ public class WebConsoleActivity extends Activity {
         name = name.substring(name.lastIndexOf('/') + 1);
         if (name.isEmpty() || name.equals(".") || name.equals("..")) throw new IOException("bad name");
         return name;
-    }
-
-    int dp(int v) {
-        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
     }
 }

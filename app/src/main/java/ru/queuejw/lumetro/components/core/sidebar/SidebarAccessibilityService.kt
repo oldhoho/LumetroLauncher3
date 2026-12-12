@@ -20,7 +20,10 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import ru.queuejw.lumetro.components.core.ai.AiStatusManager
 import ru.queuejw.lumetro.components.core.ai.AiStatusOverlay
+import ru.queuejw.lumetro.components.core.ai.AiLogOverlay
 import ru.queuejw.lumetro.components.core.receivers.AppReceiver
+import ru.queuejw.lumetro.ai.AiConsoleClient
+import ru.queuejw.lumetro.components.freeform.util.ExternalLogger
 import ru.queuejw.lumetro.components.freeform.WorkbenchManager
 import ru.queuejw.lumetro.components.freeform.WorkbenchSettings
 import ru.queuejw.lumetro.components.freeform.gesture.LeftGestureStripManager
@@ -142,6 +145,22 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
     private val aiStatusListener: (String, String?) -> Unit = { state, text ->
         aiStatusOverlay?.update(state, text)
     }
+    // v158: AI 过程日志悬浮层（独立窗口）。服务与 AiConsoleClient 同为默认进程，
+    // 直接注册 addListener 读快照，不再经广播。
+    private var aiLogOverlay: AiLogOverlay? = null
+    private val aiLogListener: () -> Unit = {
+        try {
+            val snap = AiConsoleClient.logSnapshot().split("\u0001", limit = 5)
+            val running = snap.getOrElse(0) { "false" }.toBoolean()
+            val status = snap.getOrElse(1) { "" }
+            val step = snap.getOrElse(2) { "" }
+            val body = snap.getOrElse(3) { "" }
+            ExternalLogger.log("AiLogLayer", "listener fired running=$running status=$status")
+            aiLogOverlay?.onState(running, status, step, body, "")
+        } catch (e: Exception) {
+            ExternalLogger.log("AiLogLayer", "listener error: ${e.message}")
+        }
+    }
     private var lastPackage = ""
     private var isFullscreen = false
     private var fullscreenCheckHandler = Handler(Looper.getMainLooper())
@@ -228,6 +247,11 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
 
             aiStatusOverlay?.release()
             aiStatusOverlay = AiStatusOverlay(this)
+            // v158: 初始化 AI 日志悬浮层并直接注册状态监听（同进程）
+            aiLogOverlay?.release()
+            aiLogOverlay = AiLogOverlay(this)
+            AiConsoleClient.addListener(aiLogListener)
+            ExternalLogger.log("AiLogLayer", "service connected: overlay inited + listener registered")
             AiStatusManager.init(this)
             AiStatusManager.addListener(aiStatusListener)
             // 工作台重建后若状态还在 10 秒有效期内，立即恢复显示
@@ -243,10 +267,21 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
         }
     }
 
+    /** 系统感知模块读取当前前台包名（sense foreground）。 */
+    fun currentForegroundPackage(): String = lastPackage
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         try {
             if (event == null) return
             when (event.eventType) {
+                AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
+                    // v166: 系统感知——把媒体播放通知喂给 SystemSense，作为 OCR 之外的
+                    // 第二路感知（判断"是否真的在播放"比屏幕文字可靠）。纯本地、零 token。
+                    runCatching {
+                        ru.queuejw.lumetro.ai.SystemSense.onNotification(
+                            event, event.packageName?.toString())
+                    }
+                }
                 AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                     try {
                         val packageName = event.packageName?.toString() ?: return
@@ -415,8 +450,11 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
             receiver?.let { unregisterReceiver(it) }
             appReceiver?.let { unregisterReceiver(it) }
             AiStatusManager.removeListener(aiStatusListener)
+            AiConsoleClient.removeListener(aiLogListener)
             aiStatusOverlay?.release()
             aiStatusOverlay = null
+            aiLogOverlay?.release()
+            aiLogOverlay = null
 
             LeftGestureStripManager.destroyInstance()
             gestureStripManager = null

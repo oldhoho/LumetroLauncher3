@@ -47,6 +47,15 @@ object ExternalLogger {
         installed = true
         appContext = context.applicationContext
         log("ExternalLogger", "===== SESSION START =====")
+        var vname = "?"
+        try {
+            val pi = context.packageManager.getPackageInfo(context.packageName, 0)
+            vname = pi.versionName ?: "?"
+            val vc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else pi.versionCode.toLong()
+            log("ExternalLogger", "APP_VERSION name=$vname code=$vc")
+        } catch (e: Exception) {
+            log("ExternalLogger", "APP_VERSION unknown: ${e.message}")
+        }
         log("ExternalLogger", "device=${Build.MANUFACTURER} ${Build.MODEL} android=${Build.VERSION.RELEASE} api=${Build.VERSION.SDK_INT}")
 
         if (!crashHandlerInstalled) {

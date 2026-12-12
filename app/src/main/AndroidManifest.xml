@@ -111,6 +111,10 @@
             android:exported="true" />
 
         <activity
+            android:name=".settings.CodexConsoleSettingsActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".components.core.error.CriticalErrorActivity"
             android:exported="true" />
 

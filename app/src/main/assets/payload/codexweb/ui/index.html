@@ -244,7 +244,8 @@ svg{display:block;flex-shrink:0}
 .det[open]>summary .caret{transform:rotate(180deg)}
 .det .dbody{padding:0 12px 10px;font-size:12.5px;line-height:21px;white-space:pre-wrap;word-break:break-word;color:var(--label-2)}
 .det .dbody.mono{font-family:var(--mono);font-size:12px;line-height:19px}
-.det .dbody pre{margin:0;font:inherit}
+/* v154: 折叠日志长行（带 @x,y 坐标/长串）在手机窄屏必须折行，否则右侧被裁掉不可读 */
+.det .dbody pre{margin:0;font:inherit;white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere}
 /* Web-search source links: tappable title + host, opens in system browser. */
 .srcDet .dbody{padding:4px 8px 8px}
 .srcLink{display:flex;align-items:center;gap:8px;padding:7px 8px;border-radius:8px;
@@ -2068,11 +2069,25 @@ function setAssistantText(el, text){
 }
 function addDetails(title, iconId, mono){
   const d=document.createElement("details"); d.className="det";
-  d.innerHTML='<summary>'+icon(iconId||"i-chev")+'<span>'+esc(title)+'</span>'+
+  const lead = (iconId===null||iconId==="") ? "" : icon(iconId||"i-chev");
+  d.innerHTML='<summary>'+lead+'<span>'+esc(title)+'</span>'+
     '<svg class="ic caret" style="width:15px;height:15px"><use href="#i-chev"/></svg></summary>'+
     '<div class="dbody'+(mono?" mono":"")+'"><pre></pre></div>';
   $("chatLog").appendChild(d); setEmpty(false); scrollLog();
   return d.querySelector("pre");
+}
+// v146: 终端式执行日志——执行中展开、结束折叠。后端已 emit plan/step/debug_io
+// （含完整发出/收到/每步 out），此前前端 SSE 漏订阅导致对话框看不到详细过程。
+let runDetailBlocks = [];
+function addLiveDetails(title){
+  const pre = addDetails(title, "", true);
+  const box = pre && pre.closest ? pre.closest("details") : null;
+  if (box){ box.setAttribute("open",""); runDetailBlocks.push(box); }
+  return pre;
+}
+function foldRunDetails(){
+  runDetailBlocks.forEach(d=>{ try{ d.removeAttribute("open"); }catch(e){} });
+  runDetailBlocks.length = 0;
 }
 // Render web-search sources as clickable titles. The WebView routes any
 // http/https link outside 127.0.0.1:8123 to the system browser, so a plain
@@ -2107,6 +2122,7 @@ function addSearchSources(items){
 function fmtNum(n){ return (n||0).toLocaleString("zh-CN"); }
 /* ---------- live run meter ---------- */
 function startRunMeter(){
+  foldRunDetails();
   runSteps=0; runTok=0; runStepLimit=24;
   procCount=0; procFold=null; procFoldBody=null;
   const m=$("runMeter"); if(!m) return;
@@ -2263,6 +2279,21 @@ async function refreshBalance(silent){
   }finally{ balanceBusy=false; }
 }
 function handleEvent(name, data){
+  // v160: 把 SSE 运行态实时推给原生日志悬浮层。WebView 里 AI 任务是前端自己
+  // 消费 SSE 执行的，原生 AiConsoleClient 无从感知；这里经 CXNative.aiLog 把
+  // phase/step/log 喂给原生，驱动工作台上方那层日志。零 token、不影响渲染。
+  try{
+    if(window.CXNative && typeof window.CXNative.aiLog==="function"){
+      let _phase="", _label="", _detail="";
+      if(name==="start"){ _phase="start"; _label="任务已提交"; }
+      else if(name==="plan"){ _phase="step"; _label="执行计划"; _detail=(data&&data.reply)||("编排 "+(data.steps||[]).length+" 步"); }
+      else if(name==="step"){ _phase="step"; _label=(data&&(data.label||data.action))||"步骤 "+((data&&data.i)||"?"); _detail=((data&&data.out)||(data&&data.error)||""); }
+      else if(name==="message"){ _phase="step"; _label="回复"; _detail=(data&&data.text)||""; }
+      else if(name==="end"){ _phase="end"; _label="任务结束"; }
+      else if(name==="error"){ _phase="error"; _label="出错"; _detail=(data&&data.message)||""; }
+      if(_phase) window.CXNative.aiLog(_phase, _label, _detail);
+    }
+  }catch(e){}
   // Any real event proves codex is alive: cancel the no-response watchdog.
   clearSendWatch();
   // Keep the spinner until a substantive event arrives (message, error, end).
@@ -2271,13 +2302,17 @@ function handleEvent(name, data){
     case "plan": {
       const steps=data.steps||[];
       runGotMessage = true;
-      const el=addAssistant();
-      let txt=(data.reply?data.reply+"\n\n":"")+"🧩 已编排 "+steps.length+" 步确定性流程：\n";
+      // v149: plan.reply is orchestration narration, not the answer. Keep it
+      // inside the folded plan block so it never leaks into the chat body.
+      let txt="";
+      const planReply = String((data && data.reply) || "").trim();
+      if (planReply) txt += "【编排说明】"+planReply+"\n\n";
+      txt += "🧩 已编排 "+steps.length+" 步确定性流程：\n";
       steps.forEach((s,i)=>{
         const what=s.action==="wait"?("等待 "+s.arg+"ms"):(s.action+(s.arg?(" "+s.arg):""));
         txt+=(i+1)+". "+(s.label||s.action)+"  ·  "+what+"\n";
       });
-      setAssistantText(el, txt.trim());
+      addLiveDetails("🧩 执行计划 · "+steps.length+" 步").textContent=txt.trim();
       break;
     }
     case "step": {
@@ -2292,14 +2327,14 @@ function handleEvent(name, data){
       if(data.exit!=null) recv+=" exit="+data.exit;
       if(data.error) recv+="\n错误："+data.error;
       if(data.out) recv+="\n"+data.out;
-      addDetails(title, "i-chev", true).textContent=sent+"\n"+recv;
+      addLiveDetails(title).textContent=sent+"\n"+recv;
       break;
     }
     case "debug_io": {
       // v143: full orchestrator I/O (system prompt + module catalog + raw
       // reply) in ONE collapsible block, so the model's exact input/output is
       // inspectable while debugging phone-control plans.
-      const pre=addDetails("🔍 编排收发详情（可展开）", "i-chev", true);
+      const pre=addLiveDetails("🔍 编排收发详情（本轮结束后自动折叠）");
       pre.textContent=(data.sent||"")+"\n\n────────────────\n\n"+(data.received||"");
       break;
     }
@@ -2323,7 +2358,15 @@ function handleEvent(name, data){
       if (!last || !last.classList.contains("assistant")) last = addAssistant();
       currentAssistant = last;
       const wait = last.querySelector(".waiting"); if (wait) wait.remove();
-      setAssistantText(last, data.text || "");
+      // v147: device-mode results (OCR etc.) are plain text with numbered lines.
+      // renderMd would turn "1. xxx" into <ol><li> and break out of the code
+      // container. Honour data.plain -> show the exact text, no markdown.
+      if (data && data.plain){
+        const md = last.querySelector(".md");
+        if (md){ md.textContent = data.text || ""; }
+      } else {
+        setAssistantText(last, data.text || "");
+      }
       if (String(data.text||"").trim()) runGotMessage = true;
       break;
     }
@@ -2401,6 +2444,7 @@ function handleEvent(name, data){
       break;
     }
     case "end":
+      foldRunDetails();
       stopRunMeter();
       setBusy(false);
       if (data && data.cap){
@@ -2453,7 +2497,7 @@ function stream(job){
   // Keep only the active job's retry state; drop stale ones on each new turn.
   for (const k in SSE_RETRY) if (k !== job) delete SSE_RETRY[k];
   es = new EventSource("/api/chat/stream?job=" + encodeURIComponent(job));
-  ["start","stream","message","sources","reasoning","command","files","tool","todo","usage","error","log","end"].forEach(n=>{
+  ["start","stream","message","sources","reasoning","command","files","tool","todo","plan","step","debug_io","usage","error","log","end"].forEach(n=>{
     es.addEventListener(n, ev=>{
       let d={}; try{ d=JSON.parse(ev.data); }catch(e){}
       handleEvent(n,d);
@@ -3088,7 +3132,10 @@ async function send(){
   const wait = addAssistant(r.job); currentAssistant = wait; const dots=document.createElement("div");
   dots.className="waiting"; dots.innerHTML="<i></i><i></i><i></i>"; wait.appendChild(dots);
   currentDots = dots;
-  currentJob=r.job; startSendWatch(); stream(currentJob);   // spinner stays until a real event arrives
+  currentJob=r.job;
+  // v164: 把当前 job id 推给原生悬浮层，作为"点击层=紧急刹车"的目标。
+  try{ if(window.CXNative && typeof window.CXNative.aiJob==="function") window.CXNative.aiJob(currentJob); }catch(e){}
+  startSendWatch(); stream(currentJob);   // spinner stays until a real event arrives
 }
 function autoGrow(){ const t=$("prompt"); t.style.height="auto"; t.style.height=Math.min(t.scrollHeight, innerHeight*0.38)+"px"; }
 $("prompt").addEventListener("input", autoGrow);

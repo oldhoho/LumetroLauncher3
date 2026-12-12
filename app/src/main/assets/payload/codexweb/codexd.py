@@ -675,15 +675,18 @@ def device_submit(action, arg):
     return tid
 
 
-def ocr_submit():
+def ocr_submit(with_coord=False):
     """Queue a screen-OCR task; return its task id. Never raises on bad arg.
 
     v141: independent of device_submit (byte-frozen). ocr takes no arg and
     rides the same submit.json wakeup path; the launcher DeviceBridge /
     PhoneControl captures the screen and runs the built-in OCR.
+    v150: with_coord=True asks the native OCR to emit "文字 @x,y" centers so
+    the vision agent can locate on-screen text to tap (default stays frozen).
     """
     global DEVICE_GEN
-    log("DEVICE OCR: screen text recognition requested")
+    action = "ocr_xy" if with_coord else "ocr"
+    log("DEVICE OCR: screen text recognition requested" + (" (with coords)" if with_coord else ""))
     tid = secrets.token_hex(8)
     now = time.time()
     with DEVICE_LOCK:
@@ -691,7 +694,7 @@ def ocr_submit():
             DEVICE_Q.popleft()
         for k in [k for k, v in DEVICE_RESULTS.items() if v.get("ts", 0) + DEVICE_TTL < now]:
             DEVICE_RESULTS.pop(k, None)
-        DEVICE_Q.append({"id": tid, "action": "ocr", "arg": "",
+        DEVICE_Q.append({"id": tid, "action": action, "arg": "",
                          "deadline": now + DEVICE_TTL, "ts": now,
                          "gen": DEVICE_GEN})
     try:
@@ -699,11 +702,262 @@ def ocr_submit():
         req = os.path.join(DEVICE_DIR, "submit.json")
         tmp = req + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"id": tid, "action": "ocr", "arg": "", "ts": now}, f)
+            json.dump({"id": tid, "action": action, "arg": "", "ts": now}, f)
         os.replace(tmp, req)
     except OSError:
         pass
     return tid
+
+
+def sense_submit(arg):
+    """v166: queue a runtime 'read system state' action (media/time/brightness/...).
+
+    Mirrors ocr_submit/tap_text_submit: independent of device_submit so the
+    byte-frozen device_validate/DEVICE_ACTIONS stay untouched (cache red line).
+    Native PhoneControl.execute('sense') reads system APIs + cached media
+    notification and returns a text snapshot; no shell, no model, zero token.
+    """
+    global DEVICE_GEN
+    arg = (arg or "").strip()[:120]
+    log("DEVICE SENSE: " + arg[:80])
+    tid = secrets.token_hex(8)
+    now = time.time()
+    with DEVICE_LOCK:
+        while DEVICE_Q and DEVICE_Q[0]["deadline"] < now:
+            DEVICE_Q.popleft()
+        for k in [k for k, v in DEVICE_RESULTS.items() if v.get("ts", 0) + DEVICE_TTL < now]:
+            DEVICE_RESULTS.pop(k, None)
+        DEVICE_Q.append({"id": tid, "action": "sense", "arg": arg,
+                         "deadline": now + DEVICE_TTL, "ts": now,
+                         "gen": DEVICE_GEN})
+    try:
+        os.makedirs(DEVICE_DIR, exist_ok=True)
+        req = os.path.join(DEVICE_DIR, "submit.json")
+        tmp = req + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"id": tid, "action": "sense", "arg": arg, "ts": now}, f)
+        os.replace(tmp, req)
+    except OSError:
+        pass
+    return tid
+
+
+def tap_text_submit(target):
+    """v150: queue a runtime 'find text on screen and tap its center' action.
+
+    Never raises on bad arg. The native side (PhoneControl.executeTapText)
+    OCRs the screen, locates `target`, and taps the matched box center.
+    Routing mirrors ocr_submit (submit.json) to keep the frozen validator
+    untouched; 'tap_text' is deliberately NOT in DEVICE_ACTIONS.
+    """
+    global DEVICE_GEN
+    target = (target or "").strip()[:200]
+    log("DEVICE TAP_TEXT: " + target[:80])
+    tid = secrets.token_hex(8)
+    now = time.time()
+    with DEVICE_LOCK:
+        while DEVICE_Q and DEVICE_Q[0]["deadline"] < now:
+            DEVICE_Q.popleft()
+        for k in [k for k, v in DEVICE_RESULTS.items() if v.get("ts", 0) + DEVICE_TTL < now]:
+            DEVICE_RESULTS.pop(k, None)
+        DEVICE_Q.append({"id": tid, "action": "tap_text", "arg": target,
+                         "deadline": now + DEVICE_TTL, "ts": now,
+                         "gen": DEVICE_GEN})
+    try:
+        os.makedirs(DEVICE_DIR, exist_ok=True)
+        req = os.path.join(DEVICE_DIR, "submit.json")
+        tmp = req + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"id": tid, "action": "tap_text", "arg": target, "ts": now}, f)
+        os.replace(tmp, req)
+    except OSError:
+        pass
+    return tid
+
+
+# v148: de-noise raw screen OCR before feeding it to the model as visual
+# reference. The RAW text still goes to the step log for debugging; only the
+# cleaned version is billed to the model, so tokens buy signal, not status-bar
+# telemetry / launcher dock / this app's own UI echo / glyph garbage.
+_OCR_STATUS_RE = re.compile(
+    r"^(?:\d{1,2}:\d{2}(?::\d{2})?"
+    r"|(?:\d+(?:\.\d+)?\s*)?[KMGT]B\s*/\s*s"
+    r"|\d+(?:\.\d+)?\s*[%℃]?"
+    r"|WIFI|LTE|5G|4G|HD|VPN)$", re.I)
+_OCR_ECHO_WORDS = (
+    "编排器", "确定性流程", "基础模块清单", "前置流程", "安全检查",
+    "steps", "reply", "params", "id=***", "【用户指令】", "【基础模块",
+    "编排器原始返回", "已编排", "执行计划", "现场组装", "已执行",
+    "屏幕文字识别结果", "识别当前屏幕", "识别当前屏募",
+)
+_OCR_JUNK_CHARS = set("口●•🌈＝~^`\\|<>「」『』【】")
+# v154: launcher dock 常驻应用名（真实日志里出现在屏幕最底部一排 y≈2376）。
+# 只有「坐标在底部 + 名称命中」双条件才过滤，绝不误删页面主体里的同名文字
+# （例如 B站搜索页顶部的"搜索 @984,194"必须保留）。换机 dock 不同不影响安全，
+# 顶多少了去噪——保守优先。
+_OCR_DOCK_NAMES = frozenset((
+    "搜索", "哔哩哔哩", "微信", "设置", "文件管理", "WorkBuddy", "vivo办公套件",
+    "电话", "短信", "相机", "浏览器", "应用商店", "QQ", "钉钉", "停止",
+))
+# v155: 搜索槽位在 AI 运行时会顶替成状态文案（"AI 运行中"/"已停止"/"运行结束"…）。
+# 这些动态文案在 dock 区域出现时同样过滤，避免指示器自造新噪音喂给 AI。
+_OCR_DOCK_AI_PREFIXES = ("AI ", "AI运行", "已停止", "运行结束", "发送失败", "出错")
+
+def clean_ocr_screen(text, limit=6000):
+    """Return a de-noised, model-friendly view of raw screen OCR text.
+
+    Conservative by design: keep anything that looks like real on-screen
+    content; drop only status-bar telemetry, launcher dock, our own debug-UI
+    echo, JSON fragments and glyph garbage. Raw text stays in the step log.
+
+    v154: handles BOTH line formats --
+      * numbered (no coord):  "1. 07:54"
+      * coord-tagged:         "11:23 @112,59"  /  "搜索 @76,2376"
+    The coord format used to slip past every regex because the trailing
+    "@x,y" defeated end-anchored matching, so clock / network speed / the
+    bottom dock were all billed to the model. Now each line is split into
+    (content, y): content feeds the content filters, y feeds top-status and
+    bottom-dock zone filters. Coord-tagged lines keep their @x,y so the
+    model's spatial sense is preserved.
+    """
+    if not text:
+        return ""
+    lines = str(text).splitlines()
+    # coord format's first line carries screen size: "屏幕尺寸 1080x2400（…）"
+    H = 0
+    for ln in lines[:3]:
+        m = re.search(r"屏幕尺寸\s*\d+\s*[x×]\s*(\d+)", ln)
+        if m:
+            H = int(m.group(1))
+            break
+    status_y = H * 0.05 if H else 0    # 顶部 5%：状态栏时钟/网速/信号图标误读
+    dock_y = H * 0.94 if H else 0      # 底部 6%：launcher dock 常驻应用
+    kept, seen = [], set()
+    for raw in lines:
+        # raw OCR is a numbered list ("1. 07:54"); strip the ordinal first
+        s = re.sub(r"^\s*\d{1,3}\s*[.、)]\s*", "", raw.strip()).strip()
+        if not s or s in seen:
+            continue
+        # v154: split coord suffix -> content + y. Content filters must see the
+        # text WITHOUT "@x,y", else end-anchored regexes never match.
+        cm = re.match(r"^(.*?)\s+@(\d+)\s*,\s*(\d+)\s*$", s)
+        content = cm.group(1).strip() if cm else s
+        y = int(cm.group(3)) if cm else None
+        if not content:
+            continue
+        # zone filters (coord format only). Dock filtered only on name hit AND
+        # true bottom position -> page-body text with the same word is kept.
+        if y is not None and status_y and y < status_y:
+            continue
+        if (y is not None and dock_y and y >= dock_y and (
+                content in _OCR_DOCK_NAMES
+                or content.startswith(_OCR_DOCK_AI_PREFIXES))):
+            continue
+        if _OCR_STATUS_RE.match(content):
+            continue
+        # status-bar / OCR glyph garbage: single ASCII letter/digit fragments
+        # (Q, M, V, 0) and "口X"-style icon misreads.
+        if re.match(r"^[A-Za-z0-9]{1,3}$", content) or re.match(r"^口[A-Za-z0-9=]", content):
+            continue
+        if any(w in content for w in _OCR_ECHO_WORDS):
+            continue
+        if content[0:1] in ("{", "}", "["):
+            continue
+        nonjunk = sum(1 for ch in content if ch not in _OCR_JUNK_CHARS and not ch.isspace())
+        if nonjunk == 0:
+            continue
+        seen.add(s)
+        kept.append(s)
+    return "\n".join(kept)[:limit]
+
+
+# v148: system prompt for the vision re-feed call. The model is given the
+# filtered screen text + the user's instruction and must answer what the user
+# actually asked, in one short Chinese reply -- NOT dump the OCR list back.
+VISION_REPLY_PROMPT = """你是手机控制助手的“眼睛”。用户正在操作一台安卓手机，内置 OCR 读取了当前屏幕文字（已过滤状态栏等噪声）。
+请根据【屏幕文字】回答【用户指令】真正想了解的内容。
+
+规则：
+1. 用中文，直接给结论，简短清楚（通常 1-5 句）；不要说“根据屏幕文字”之类套话。
+2. 屏幕文字是 OCR 结果，可能有错字、断行、乱码；请结合上下文理解，不要逐字复述整段列表。
+3. 用户指令若与屏幕无关或信息不足，就直说看不出来，不要编造。
+4. 只输出回答本身，不要 JSON、代码围栏或工具调用。"""
+
+
+# v150: 视觉闭环决策器。给定用户目标 + 当前屏幕(OCR带坐标) + 执行历史，
+# 让模型决定下一步动作。用结构化 JSON，后端严格白名单校验后执行，绝不把
+# 模型输出当 shell 跑。system 前缀固定 -> 每轮缓存命中，仅屏幕增量计费。
+AGENT_DECIDE_PROMPT = """你是手机控制助手。用户要在安卓手机上完成一个任务，你能"看到"当前屏幕文字（每行末尾 @x,y 是该文字在屏幕上的中心像素坐标，屏幕尺寸见首行）。
+你要一步步推进任务：每轮只决定【下一步一个动作】，我会执行后把新屏幕再给你。
+
+重要——系统会在【每一步之后自动截屏识别】，把最新屏幕文字直接给你。所以不要说"看一眼/确认一下/再看一遍"这类动作，那只会原地打转；拿到屏幕就直接做下一个实质动作。
+
+屏幕坐标：左上角为(0,0)，x 向右增大，y 向下增大。点击屏幕上的按钮/结果，用 tap_text 并给出【屏幕上真实显示的那一段文字】——必须从下面的屏幕文字里原样抄一整段，不要写"第一个搜索结果""某条结果""第一个xxx"这类屏幕上根本看不到的抽象描述（系统按文字包含匹配，找不到就不会点）。只有确实找不到文字时，才用 tap 给精确坐标。
+
+只输出一个 JSON 对象（不要代码围栏、不要解释）：
+{"status":"continue|finish","action":"<动作>","arg":"<参数>","say":"<给用户看的简短中文>"}
+
+status：
+- continue：还要继续操作。
+- finish：任务已完成或确认做不到。
+action（status=finish 时填 "none"）：
+- appsearch：一步打开应用并搜索，arg="应用别名 关键词"（如"bili 音乐"）。别名：bili/B站/抖音/淘宝/知乎/微博/百度/网易云音乐，或包名
+- openapp：按包名打开应用，arg=包名（如 tv.danmaku.bili）。已知别名优先用 appsearch
+- tap_text：点击屏幕上这段文字，arg=屏幕OCR里真实出现的一整段文字，系统自动定位并点其中心
+- tap：点击坐标，arg="x y"（tap_text 找不到时兜底）
+- key：按键，arg=BACK/HOME/ENTER
+- wait：等待页面加载，arg=毫秒(800~2000)
+- text：输入文字，arg=要输入的文字
+- none：结束，什么都不做
+
+规则：
+1. 不要要求"看一眼/确认/再看一下"——系统每步后已自动把新屏幕给你，直接根据它决策。
+2. 要打开应用+搜索，一步用 appsearch，别自己拼"打开→点框→输入"，也别重复搜索同一关键词。
+3. 用户说"第一个/某条搜索结果"，就从屏幕文字里挑出那一条的真实标题，用 tap_text 点它；绝不写"第一个搜索结果"这种抽象词。
+4. 每完成一次点击/输入，系统会自动看一眼新屏幕并给你，直接根据它判断下一步，不要再说"我先确认一下"。
+5. 如果页面与预期相差很大，用 key BACK 返回；系统会自动看屏，最多重试 2 次。
+6. 【最重要】区分"结果列表页"和"内容详情页"：满屏是标题/卡片/分类标签的列表只是入口，还没进入目标内容，此时要点进一条具体条目而不是 finish。判断依据是屏幕实际呈现的状态，不要死记某个应用的固定文案——不同应用的播放/详情界面各不相同。
+7. 只有【真正进入目标状态】才 status=finish：以屏幕实际显示为准（如已进入单个内容并开始呈现、有播放进度/控制栏，或目标内容已打开可正常使用）。仍在列表/搜索结果页时不要 finish，先点进一条。
+8. 点进一条后通常会自动加载或播放，不要重复点同一个标题/封面；按新屏幕的实际文字决定下一步。确实做不到才 finish 并说明卡在哪。
+9. say 永远是人话，不要暴露坐标数字或 JSON。"""
+
+# 分步闭环里允许的动作白名单（与 AGENT_DECIDE_PROMPT 保持一致）。
+# v152: ocr removed -- the loop auto-observes after every step; asking the model
+# to "ocr" only spun in place (4 of 10 steps). System prefix text stays fixed.
+AGENT_ACTIONS = ("appsearch", "openapp", "tap_text", "tap", "key", "wait", "text", "sense", "none")
+
+# v153: 播放成功的强信号。B站播放页会出现"已为您定位至00:19"（带进度时间戳），
+# 比模型自报 status=finish 可靠。用于每一步 observe 后的就地成功检测。
+PLAY_SUCCESS_SIGNALS = ("已为您定位", "已定位至", "正在播放", "播放中",
+                        "开始播放", "正在为您播放")
+
+# v155: 弱信号——有声小说/播客/音乐合集页顶部只有标题+弹幕栏，没有时间进度。
+# 真实日志里 AI 就是在这种页上误判"还没播放"、盲点标题，结果点中浮动投币按钮
+# （"投硬币成功"）。这类页的特征是：弹幕输入栏 + 互动栏(投币/点赞/收藏/正在看)
+# 或合集集数列表，且【不是】搜索结果页。组合判定，宁可保守也不在搜索页误命中。
+_PLAY_WEAK_DANMU = ("发弹幕", "弹幕", "点我发弹")
+_PLAY_WEAK_ENGAGE = ("投币", "投硬币", "点赞", "收藏", "正在看", "人正在看",
+                     "不喜欢", "投币支持")
+_PLAY_SEARCH_HINT = ("综合", "番剧", "直播", "搜索结果", "热门歌曲")
+
+
+def screen_has_playback(text):
+    """纯规则：屏幕文字是否出现播放成功信号。零 token、不调用模型。
+
+    v155: 强信号(时间戳/正在播放)单个即命中；弱信号需弹幕栏 + 互动/集数
+    组合，并排除搜索结果页，避免把"综合/番剧/热门歌曲"搜索页误当播放页。
+    """
+    s = str(text or "")
+    if any(sig in s for sig in PLAY_SUCCESS_SIGNALS):
+        return True
+    # 搜索结果页不参与弱信号判定（它有"综合/番剧/直播/热门歌曲"标签）
+    if any(h in s for h in _PLAY_SEARCH_HINT):
+        return False
+    has_danmu = any(k in s for k in _PLAY_WEAK_DANMU)
+    has_engage = any(k in s for k in _PLAY_WEAK_ENGAGE)
+    has_episode = (("合集" in s and re.search(r"-\s*\d+\s*@", s) is not None)
+                   or re.search(r"第\s*\d+\s*集", s) is not None)
+    return bool(has_danmu and (has_engage or has_episode))
 
 
 def device_poll():
@@ -928,22 +1182,50 @@ def write_agents_md(ws):
 # built with a whitelisted placeholder action; `_run_device` remaps the OCR
 # placeholder to the real `ocr` action AFTER assemble_flow validation, keeping
 # the frozen DEVICE_ACTIONS/device_validate/assemble_flow block untouched.
-BUILTIN_OCR_ID = "sk-000ocr00"   # matches SKILL_ID_RE (sk- + 8 lowercase alnum)
+BUILTIN_OCR_ID = "sk-000ocr00"      # matches SKILL_ID_RE (sk- + 8 lowercase alnum)
+# v151: 内置常用原子模块，让编排器不再"空手"。全部使用 DEVICE_ACTIONS 白名单动作，
+# 无需改 byte-frozen 的校验块；OCR 仍是唯一的 remap 特例（screenshot -> ocr）。
+BUILTIN_OPENAPP_ID = "sk-000open0"  # openapp  <包名>
+BUILTIN_APPSEARCH_ID = "sk-appsrch0"  # appsearch  <应用别名|包名> <关键词>
+BUILTIN_TEXT_ID = "sk-0000text"     # text  <文字>
+BUILTIN_KEY_ID = "sk-00000key"      # key  <BACK|HOME|ENTER|...>
 
 
 def builtin_modules():
-    """Return built-in atomic modules available in phone-control mode."""
-    return [{
-        "id": BUILTIN_OCR_ID,
-        "name": "识别当前屏幕",
-        "desc": "截取当前屏幕并识别其中的文字，把文字内容返回（需要 Shizuku 授权）",
-        "kind": "module",
-        "steps": [{"type": "action", "action": "screenshot", "arg": "",
-                   "label": "识别当前屏幕文字"}],
-        "params": [], "scope": "", "requires": [],
-        "builtin": True, "enabled": True, "legacy": False,
-        "ts": 0,
-    }]
+    """Return built-in atomic modules available in phone-control mode.
+
+    v151: from OCR-only to a small starter toolbox covering the deterministic
+    half of phone control (open app, in-app search, type, key). Coordinate
+    tapping stays out on purpose -- that is the vision loop's job (tap_text),
+    decided at runtime from the screen, never guessed by the planner.
+    """
+    def mod(mid, name, desc, action, arg, params):
+        return {
+            "id": mid, "name": name, "desc": desc, "kind": "module",
+            "steps": [{"type": "action", "action": action, "arg": arg,
+                       "label": name}],
+            "params": params, "scope": "", "requires": [],
+            "builtin": True, "enabled": True, "legacy": False, "ts": 0,
+        }
+
+    return [
+        mod(BUILTIN_OCR_ID, "识别当前屏幕",
+            "截取当前屏幕并识别其中的文字（含位置），把结果返回；需要看屏幕结果/验证时用",
+            "screenshot", "", []),
+        mod(BUILTIN_OPENAPP_ID, "打开应用",
+            "按包名打开/拉起一个应用，如 tv.danmaku.bili（B站）、com.tencent.mm（微信）",
+            "openapp", "{包名}", ["包名"]),
+        mod(BUILTIN_APPSEARCH_ID, "应用内搜索",
+            "一步直达：打开应用并搜索关键词。应用可用别名 bili/B站/抖音/淘宝/知乎/微博/百度/网易云音乐 或包名，"
+            "如：bili 音乐。搜索类优先用它",
+            "appsearch", "{应用} {关键词}", ["应用", "关键词"]),
+        mod(BUILTIN_TEXT_ID, "输入文字",
+            "在当前输入框键入文字（需先点好输入框）",
+            "text", "{文字}", ["文字"]),
+        mod(BUILTIN_KEY_ID, "按键",
+            "发送系统按键：BACK（返回）、HOME（主页）、ENTER（回车/搜索）等",
+            "key", "{按键}", ["按键"]),
+    ]
 
 
 # ------------------------------------------------------------------- skills
@@ -2730,7 +3012,7 @@ DEVICE_PLAN_PROMPT = """你是本机手机控制的“流程编排器”。
 1. steps 里只能放两类元素：
    - 模块引用：{"id":"<清单里的模块id>","params":{"<参数名>":"<值>"}}
    - 等待：{"type":"wait","ms":1500,"label":"等待结果页加载"}
-2. 绝不能编造模块 id，绝不能自己写点击/输入/打开应用等动作，不能截图或做视觉判断。
+2. 绝不能编造模块 id。只能用清单里的内置/自建模块；输入、打开应用、应用内搜索各有对应模块，直接用它们，不要写自由动作。
 3. 只能填写模块声明过的参数，且每个必填参数都要给值；没有合适模块就说做不到，并提示去「模块 DIY」新建。
 4. 下一步依赖上一页结果时，必须在两步之间插入 wait：搜索后等结果页通常 1200–2000ms，
    打开应用后等启动 800–1500ms；ms 取 50–15000。不要把等待写进模块，也不要省略。
@@ -2741,6 +3023,10 @@ DEVICE_PLAN_PROMPT = """你是本机手机控制的“流程编排器”。
 8. 清单里「所属流程」不是「通用」的模块只在对应流程里有效：标了「依赖前置流程」的模块
    （典型是坐标点击/滑动）必须先安排能提供该流程的模块（如先启动B站、先进入搜索页），
    否则整条流程会被安全检查拒绝。不要把坐标模块用在不相关的任务里。
+9. 搜索类直接用「应用内搜索」模块一步到位（如「bili 音乐」），它已经打开应用并输入关键词回车。
+10. 关键——凡是需要"看结果/点某条结果/确认是否成功"的任务（如听歌、看视频、点第一条搜索结果），
+    在搜索和等待之后，最后编排一个「识别当前屏幕」模块。系统会在执行后用"眼睛"看屏幕、自动决定
+    点哪条、并验证结果，直到完成。所以这类任务你只需编排到"看一眼"为止，不要凭空猜点击坐标。
 
 【基础模块清单】
 """
@@ -3467,7 +3753,13 @@ class Runner:
             for st in assemble_flow(picks, by_id):
                 label = st.get("label") or ""
                 prefix = st.get("from") or "现场组装"
-                full = prefix + ((" · " + label) if label else "")
+                # v149: avoid "识别当前屏幕 · 识别当前屏幕文字" duplication in the
+                # step title. Keep one label that still carries the keyword used
+                # by the OCR-vision detection below (prefix-only drop).
+                if label and prefix and label != prefix and prefix not in label and label not in prefix:
+                    full = prefix + " · " + label
+                else:
+                    full = label or prefix
                 if "wait" in st:
                     resolved.append((full, "wait", str(st["wait"])))
                 else:
@@ -3495,6 +3787,7 @@ class Runner:
                                           for a, b, c in resolved],
                                 "reply": reply, "total": len(resolved)})
         done, failed = 0, 0
+        step_results = []  # v147: collect each step's real output for the assistant reply
         for i, (label, action, arg) in enumerate(resolved, 1):
             if job["stop"].is_set():
                 break
@@ -3544,27 +3837,283 @@ class Runner:
             r = result or {}
             ok = bool(r.get("ok")) and not r.get("cancelled")
             err = str(r.get("error") or r.get("err") or "")
+            out = str(r.get("out") or "")[:8000] if ok else ""
             self.emit(job, "step", {"i": i, "total": len(resolved), "label": label,
                                     "action": action, "arg": arg, "ok": ok,
-                                    "out": str(r.get("out") or "")[:8000] if ok else "",
+                                    "out": out,
                                     "engine": str(r.get("engine") or ""),
                                     "exit": r.get("exit"),
                                     "error": scrub(err)[:300] if err else ""})
+            if ok and out:
+                step_results.append((label, out))
             if ok:
                 done += 1
             else:
                 failed += 1
                 break  # fail-fast: do not keep tapping after a failed step
-        summary = (reply + "\n\n" if reply else "")
-        summary += "已执行 %d/%d 步%s。" % (done, len(resolved),
-                                          ("，第 %d 步失败后停止" % (done + 1)) if failed else "")
-        self.emit(job, "message", {"text": summary})
+        # v150: 分步视觉闭环。主编排/确定性执行逐字未动（缓存前缀零影响）。
+        # 有 OCR 结果时进入闭环：看一步 -> 决策一步 -> 执行一步 -> 再看，直到
+        # AI 报 finish 或触顶。只有真正用了眼睛的任务多付调用；普通控制不变。
+        summary = None
+        if step_results and not job["stop"].is_set():
+            ocr_chunks = [out for (lbl, out) in step_results
+                          if ("识别当前屏幕" in lbl or "ocr" in lbl.lower())]
+            screen = clean_ocr_screen("\n".join(ocr_chunks)) if ocr_chunks else ""
+            if screen:
+                # v152: 把主编排已执行的步骤喂给闭环，避免它"忘记已搜过"而重复 appsearch。
+                prior = []
+                for lbl, act, arg in resolved:
+                    if act == "wait":
+                        prior.append("已等待 " + str(arg) + "ms")
+                    else:
+                        prior.append("已执行 " + str(lbl) +
+                                     ("（" + str(act) + " " + str(arg) + "）" if arg else ""))
+                summary = self._vision_agent_loop(job, screen, _in, _cached, _out, prior)
+                # 把循环里累计的 usage 差值接回来
+                _in, _cached, _out = self._va_usage
+        if summary is None:
+            summary = reply or ("已执行 %d/%d 步。" % (done, len(resolved)))
+        ctx = job.get("ctx")
+        if isinstance(ctx, dict):
+            ctx["assistant_msg"] = {"content": summary}
+        # plain=True: device replies are plain text (no raw OCR list -> no
+        # markdown <ol> overflow out of the collapsed log block).
+        self.emit(job, "message", {"text": summary, "plain": True})
         self.emit(job, "usage", {"input_tokens": _in, "output_tokens": _out,
                                  "cached_input_tokens": _cached})
-        self.diag = {"status": "已完成（技能模块 %d 步）" % len(resolved), "phase": "finished",
+        self.diag = {"status": "已完成（技能模块 %d 步 + 视觉闭环）" % len(resolved),
+                     "phase": "finished",
                      "id": job["id"], "time": int(time.time()),
                      "elapsed": int(time.time() - t0), "exit": 0 if not failed else 1}
         self._finish(job, 0 if not failed else 1, "")
+
+    def _vision_agent_loop(self, job, first_screen, _in, _cached, _out, prior_lines=None):
+        """v152 视觉闭环：看一步->决策一步->执行一步->再看。
+
+        返回给用户的最终中文结论。每一步动作都经白名单校验，模型输出绝不
+        当 shell 跑。损害控制：MAX_STEPS 硬上限、back 重试计数、stop 信号。
+        每轮 direct_chat 的 system 前缀固定 -> 缓存命中，只有屏幕增量计费。
+        v152: 注入主编排已完成步骤；ocr 空转动作移除；触顶前做零成本成功检测。
+        """
+        MAX_STEPS = 10          # 最多 10 个决策动作，防 runaway
+        MAX_BACK = 2            # 返回重试最多 2 次
+        STEP_TIMEOUT = 35       # 单个设备动作最长等待秒数
+        goal = str(job.get("prompt") or "")[:4000]
+        screen = first_screen
+        back_count = 0
+        history_lines = list(prior_lines or [])   # v152: 带上主编排已做过的步骤
+        say = ""
+        vstep_no = [0]                            # 独立步数计数，不与 history 行数耦合
+        finish_rejected = [0]                     # v159: 搜索页误判 finish 的驳回次数
+        media_playing = [False]                   # v166: sense media 捕获的"系统正在播放"强信号
+        self._va_usage = (_in, _cached, _out)
+
+        def vstep_icon(a):
+            # v167: 步骤图标随动作变化（此前一律 👁）。label 属 SSE 输出，
+            # 不在 system 前缀缓存区，改动不影响缓存命中率。
+            s = str(a).lower()
+            if s.startswith("finish") or s in ("end", "done"): return "✅"
+            if "observe" in s or "ocr" in s: return "👁"
+            if "sense" in s: return "📡"
+            if "search" in s or "appsearch" in s: return "🔍"
+            if "tap_text" in s or "do_tap" in s or s == "tap": return "👆"
+            if "key" in s: return "⌨️"
+            if "wait" in s: return "⏳"
+            if "text" in s: return "💬"
+            return "⚪"  # decide/运行中：白色圆点
+
+        def emit_vstep(action, arg, ok, out="", err=""):
+            vstep_no[0] += 1
+            self.emit(job, "step", {"i": vstep_no[0], "total": MAX_STEPS,
+                                    "label": vstep_icon(action) + " " + action + (" · " + str(arg)[:24] if arg else ""),
+                                    "action": "agent_" + action, "arg": str(arg)[:80],
+                                    "ok": bool(ok), "out": str(out)[:1500],
+                                    "error": scrub(str(err))[:200] if err else ""})
+
+        # v153: 进来就已处于播放页（主编排 OCR 拍到），无需再逐步操作。
+        if screen_has_playback(first_screen):
+            emit_vstep("finish", "", True, "进入时屏幕已在播放状态")
+            return "已完成：已进入播放页并开始播放。"
+
+        def wait_result(tid):
+            deadline = time.time() + STEP_TIMEOUT
+            while time.time() < deadline:
+                if job["stop"].is_set():
+                    return None
+                r = device_result(tid)
+                if r:
+                    return r
+                time.sleep(0.25)
+            return None
+
+        def observe():
+            """OCR 当前屏幕（带坐标），返回清洗后的文字；失败返回空串。"""
+            try:
+                tid = ocr_submit(with_coord=True)
+            except Exception:
+                return ""
+            r = wait_result(tid)
+            if not r or not (bool(r.get("ok")) and not r.get("cancelled")):
+                return ""
+            out = str(r.get("out") or "")[:8000]
+            return clean_ocr_screen(out)
+
+        for step_no in range(1, MAX_STEPS + 1):
+            if job["stop"].is_set():
+                emit_vstep("stop", "", True, "用户已停止")
+                break
+            user_msg = ("【用户目标】\n" + goal +
+                        "\n\n【屏幕尺寸 / 当前屏幕文字（@x,y=中心像素坐标）】\n" + screen[:4500] +
+                        "\n\n【已执行历史】\n" +
+                        ("\n".join(history_lines[-8:]) if history_lines else "（无）") +
+                        "\n\n【系统感知模块 sense（可选）】\n" +
+                        "当屏幕文字不足以判断真实状态时（例如是否真的在播放/暂停、当前前台应用、"
+                        "时间、亮度、电量、音量、Wi-Fi），可输出 action=sense 主动读取系统参数，"
+                        "arg 填需要的项（media/time/brightness/battery/volume/wifi/foreground，逗号分隔，或 all）。"
+                        "判断播放状态时尤其推荐先 sense media：系统媒体通知能可靠区分"
+                        "\"正在播放\"与\"停在搜索/详情页\"，比屏幕文字准。读取结果会出现在下一步的历史里。" +
+                        "\n\n现在只决定下一步一个动作，输出指定 JSON。")
+            try:
+                text, usage = direct_chat([
+                    {"role": "system", "content": AGENT_DECIDE_PROMPT},
+                    {"role": "user", "content": user_msg},
+                ], timeout=60)
+            except Exception as dex:
+                log("vision agent decide failed: " + scrub(str(dex))[:160])
+                emit_vstep("decide", "", False, "", scrub(str(dex)))
+                break
+            vi, vc, vo = normalise_usage(usage)
+            _in += vi; _cached += vc; _out += vo
+            self._va_usage = (_in, _cached, _out)
+            # 严格解析结构化决策
+            try:
+                s = str(text or "").strip()
+                if "```" in s:
+                    s = re.sub(r"^.*?```(?:json)?\s*", "", s, flags=re.S)
+                    s = re.sub(r"\s*```.*$", "", s, flags=re.S)
+                a, b = s.find("{"), s.rfind("}")
+                dec = json.loads(s[a:b + 1]) if a >= 0 and b > a else {}
+                if not isinstance(dec, dict):
+                    dec = {}
+            except Exception:
+                dec = {}
+            status = str(dec.get("status") or "continue").lower()
+            raw_action = str(dec.get("action") or "none").lower()
+            action = raw_action
+            arg = str(dec.get("arg") or "").strip()[:200]
+            say = str(dec.get("say") or "").strip()[:500]
+            illegal = action not in AGENT_ACTIONS
+            if illegal:
+                action = "none"
+            # v152: 只有模型"明确输出 none"才算结束；被白名单降级（如残留 ocr）
+            # 不能当结束，否则没做完就报"任务已结束"。给一次纠错机会再触顶。
+            wants_finish = status == "finish" or (action == "none" and not illegal)
+            if wants_finish:
+                # v161: 护栏保守化——只拦"明确还在搜索结果/列表页就报完成"这一种错误。
+                # v160 曾泛化到所有播放目标，但音频/播客/小说的播放页往往没有弹幕/进度
+                # 字样，screen_has_playback 漏检 -> 驳回 -> AI 被提示"点进一首歌" ->
+                # 重新搜索点击，反而把已经播放的状态点掉。现在：只要不在搜索页就相信
+                # AI 的 finish；仅在搜索页特征明显且无播放证据时驳回一次，逼它点进一条。
+                looks_search = any(h in screen for h in _PLAY_SEARCH_HINT)
+                if (looks_search and not screen_has_playback(screen)
+                        and finish_rejected[0] < 1):
+                    finish_rejected[0] += 1
+                    emit_vstep("finish-reject", "", False,
+                               "当前仍在搜索结果页，尚未进入具体内容；"
+                               "请 tap_text 点进一条具体结果")
+                    history_lines.append("   -> 驳回提前结束：仍在搜索结果页"
+                                         "（第%d次）" % finish_rejected[0])
+                    # 驳回后本地刷新一次屏幕（零 token），给 AI 加载后的完整页面。
+                    refreshed = observe()
+                    if refreshed:
+                        screen = refreshed
+                    continue
+                emit_vstep("finish", "", True, say or "任务结束")
+                return say or "任务已结束。"
+            if illegal:
+                emit_vstep("skip", raw_action[:24], False, "动作不在白名单，已忽略；系统已自动看屏")
+                history_lines.append("   -> 忽略非法动作 " + raw_action[:16])
+                continue
+            # 执行动作
+            emit_vstep("decide", action, True, say)
+            history_lines.append("%d) 决定 %s %s" % (step_no, action, arg))
+            if action == "key" and arg.upper() == "BACK":
+                back_count += 1
+                if back_count > MAX_BACK:
+                    emit_vstep("back-limit", "", True, "重试已达上限，停止重试")
+                    return "重试 %d 次后仍与预期不符，已停止：" % MAX_BACK + (say or "任务未完成。")
+            tid = None
+            ok = False
+            try:
+                if action == "appsearch":
+                    tid = device_submit("appsearch", arg)
+                elif action == "openapp":
+                    tid = device_submit("openapp", arg)
+                elif action == "tap_text":
+                    tid = tap_text_submit(arg)
+                elif action == "tap":
+                    tid = device_submit("tap", arg)
+                elif action == "key":
+                    tid = device_submit("key", arg)
+                elif action == "wait":
+                    ms = max(800, min(2000, int(arg or 1200))) if str(arg).isdigit() else 1200
+                    deadline = time.time() + ms / 1000.0
+                    while time.time() < deadline and not job["stop"].is_set():
+                        time.sleep(0.1)
+                elif action == "text":
+                    tid = device_submit("text", arg)
+                elif action == "sense":
+                    # 系统感知模块：读媒体播放态/时间/亮度/电量/音量/Wi-Fi/前台应用。
+                    # 走独立 submit 路径（不碰冻结的 device_validate 缓存红线区）。
+                    tid = sense_submit(arg)
+            except Bad as bex:
+                emit_vstep(action, arg, False, "", scrub(str(bex)))
+                history_lines.append("   -> 失败：" + scrub(str(bex))[:120])
+                continue
+            if tid is not None:
+                r = wait_result(tid)
+                ok = bool(r and r.get("ok") and not r.get("cancelled"))
+                out = str((r or {}).get("out") or "")[:1500]
+                err = str((r or {}).get("error") or (r or {}).get("err") or "")
+                emit_vstep("do_" + action, arg, ok, out, err)
+                history_lines.append("   -> " + ("成功" if ok else "失败:" + scrub(err)[:80]))
+                # v166: sense media 回传里"系统媒体状态：正在播放"是最可靠的播放证据。
+                # 记下来供就地成功检测使用——比 OCR 文字猜"是否在播"准得多。
+                if action == "sense" and ok and "正在播放" in out:
+                    media_playing[0] = True
+            # v160: 导航/点击类动作后先给页面 ~1.2s 渲染再 observe。
+            # 真机日志里点进歌单标题后立刻 OCR 只拿到"简介/评论/binbi/o●"4 行，
+            # 页面尚未加载完 -> 误判成无播放信号。等待不进历史、不额外计 vstep、
+            # 零 token，也不改 AGENT_DECIDE_PROMPT 的 system 前缀（缓存命中红线）。
+            if ok and action in ("tap_text", "tap", "appsearch", "openapp"):
+                settle = time.time() + 1.2
+                while time.time() < settle and not job["stop"].is_set():
+                    time.sleep(0.1)
+            # 每步之后重新看一眼屏幕，形成"做一步->反馈一步"闭环
+            new_screen = observe()
+            if new_screen:
+                screen = new_screen
+                emit_vstep("observe", "", True, screen[:1200])
+                history_lines.append("   -> 屏幕已更新（%d 字）" % len(screen))
+            else:
+                history_lines.append("   -> 屏幕无新文字")
+            # v153 核心修复：就地成功检测。play_signals 只在循环末尾检查一次，
+            # 若 AI 在播放成功后又乱点、离开播放页，末尾那一屏就没有信号了——
+            # 真实日志里 i=17 已"已为您定位至00:19"，AI 继续点歌单/返回，触顶时
+            # 停在加载页，于是误报"未能确认完成"。这里每步看到播放页就立即收尾，
+            # 不让模型再多走一步把成功状态点掉。纯规则、零 token、不改变缓存前缀。
+            if screen_has_playback(screen) or media_playing[0]:
+                tail = ("（" + say + "）") if say else ""
+                why = "系统媒体确认正在播放" if media_playing[0] else "屏幕已进入播放状态"
+                emit_vstep("finish", "", True, why + "，就地确认完成")
+                return "已完成：已进入播放页并开始播放。" + tail
+        # v153: 触顶兜底仍保留（覆盖 first_screen 初始即播放页等边界），统一走 helper。
+        if screen_has_playback(screen) or media_playing[0]:
+            tail = ("（" + say + "）") if say else ""
+            emit_vstep("finish", "", True, "已确认进入播放状态")
+            return "已完成：已进入播放页并开始播放。" + tail
+        return "已执行最多 %d 步视觉操作，未能确认完成：" % MAX_STEPS + \
+               str(say or "请查看上面的执行日志。")
 
     def _run(self, job):
         """Top-level safety net for every execution path.
