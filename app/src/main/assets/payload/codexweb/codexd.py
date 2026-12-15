@@ -808,15 +808,26 @@ _SET_TIMER_INTENT_RE = re.compile(
 # 查询/疑问特征：命中任一个就不当"设置意图"，交给 AI 正常处理。
 _INTENT_QUERY_RE = re.compile(
     r"哪些|几个|有没有|哪里|在哪|怎么|如何|查询|查看|看看|删|取消|关闭|关掉|列表|记录")
+# v6.7.6: 代理/表达操作排除——"打开X发送/在X输入/告诉X"这类指令的真实意图是
+# 操作某个 App 或把一句话送去某处，"设闹钟"只是那句话的内容，不是要直接改系统闹钟。
+# 命中即交 AI 视觉闭环，避免入口硬匹配劫持（如"打开蓝心小V发送设置一个下午4点的闹钟"
+# 曾被误判为 SET_ALARM 直达）。纯闹钟指令（设个闹钟/设置一个下午4点的闹钟）不含这些词，
+# 照常直达。
+_INTENT_PROXY_RE = re.compile(
+    r"打开|开启|启动|进入|切到|切换到|"
+    r"发送|发给|发到|发出|输入|键入|填写|回复|"
+    r"告诉|转发|分享|消息|短信|[“\"']")
 
 
 def detect_system_intent(prompt):
     """v6.4: 返回 ('alarm'|'timer', arg) 若指令是明确的设闹钟/计时意图，否则 None。
     arg 传完整原话给 native 层复用 parseClockTime/parseDurationSeconds 解析时间。
     保守优先：宁可漏（交给 AI 正常编排）也不误伤普通指令。
+    v6.7.6: 增加代理/表达操作排除——凡含"打开/发送/输入/告诉/引号"等词，说明
+    "设闹钟"只是要发送的内容而非真实意图，交 AI 视觉闭环，杜绝硬匹配劫持。
     """
     s = str(prompt or "").strip()
-    if not s or len(s) > 120 or _INTENT_QUERY_RE.search(s):
+    if not s or len(s) > 120 or _INTENT_QUERY_RE.search(s) or _INTENT_PROXY_RE.search(s):
         return None
     if _SET_ALARM_INTENT_RE.search(s):
         return ("alarm", s[:120])
