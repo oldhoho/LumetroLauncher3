@@ -790,7 +790,13 @@ public class BackendService extends Service {
                     // backend not up yet / transient: back off quietly
                 }
                 try {
-                    Thread.sleep(700);
+                    // v6.7.5: 设备桥空闲轮询间隔 700ms -> 250ms。
+                    // 视觉闭环是严格串行的"动作->OCR->决策"，每步拾取 2 次任务，
+                    // 原 700ms 间隔让每次拾取平均空等 350ms（纯浪费）。后端
+                    // device_poll 是内存队列无延迟、HTTP 为 ThreadingHTTPServer，
+                    // 缩短间隔不阻塞正常请求；有任务时 continue 立即连查逻辑不变。
+                    // 仅影响拾取延迟，不碰后端提示词/缓存前缀/设备白名单/index.html。
+                    Thread.sleep(250);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     break;
