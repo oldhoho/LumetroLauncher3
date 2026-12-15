@@ -55,6 +55,9 @@ public final class SlotPanels {
         void executeTaskFlow(String id);
         /** v5.2: 流程审查——展示并手动调整任务的步骤（原生可编辑列表，零 token） */
         void reviewTaskFlow(String id);
+        /** v6.8: 快捷任务专属微调——直接编辑快捷自身烘焙的步骤（删/改等待/排序），零 token。
+         *  key=数字键"0".."9" 或自由快捷 id；free 区分两类绑定。 */
+        void tuneShortcutFlow(String key, boolean free);
         /** v5.2: 重命名一个任务/快捷的标题 */
         void renameTask(String id, String newTitle);
         /** v5.2: 重命名一个快捷（数字键或自由快捷），key 形如 "0".."9" 或自由 id */
@@ -358,6 +361,9 @@ public final class SlotPanels {
                             .getInstance(c).clearBinding(digit);
                     renderShortcuts(filter);
                 };
+                // v6.8: 快捷任务专属微调——数字键绑定的 AI_TASK 直接编辑自身烘焙的步骤。
+                if (b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK)
+                    it.review = () -> host.tuneShortcutFlow(digit, false);
                 items.add(it);
             }
             // 自由快捷（无限）
@@ -388,6 +394,9 @@ public final class SlotPanels {
                             .getInstance(c).removeFree(fid);
                     renderShortcuts(filter);
                 };
+                // v6.8: 快捷任务专属微调——自由快捷的 AI_TASK 直接编辑自身烘焙的步骤。
+                if (b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK)
+                    it.review = () -> host.tuneShortcutFlow(fid, true);
                 items.add(it);
             }
 
@@ -444,7 +453,7 @@ public final class SlotPanels {
                     final boolean isTask = "任务".equals(it.kind);
                     java.util.List<String> acts = new java.util.ArrayList<>();
                     java.util.List<Runnable> runs = new java.util.ArrayList<>();
-                    if (isTask && it.review != null) { acts.add("🔍 流程审查（手动调整步骤）"); runs.add(it.review); }
+                    if (isTask && it.review != null) { acts.add("⚡ 微调流程（删步骤/减等待/加速）"); runs.add(it.review); }
                     if (it.rename != null) { acts.add("✏ 重命名"); runs.add(it.rename); }
                     if (it.edit != null) { acts.add("🛠 编辑"); runs.add(it.edit); }
                     if (it.del != null) { acts.add("🗑 删除"); runs.add(it.del); }

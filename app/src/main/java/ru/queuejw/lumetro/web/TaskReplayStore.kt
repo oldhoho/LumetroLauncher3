@@ -68,6 +68,14 @@ class TaskReplayStore(context: Context) {
             val unpacked = unpackShortcut(value)
             return unpacked?.id?.takeIf { it.isNotEmpty() } ?: value
         }
+
+        /** v6.8: 用微调后的步骤重新烘焙自包含快捷 value（保留 id/title/turns）。
+         *  解不出（旧纯 id）返回 null，调用方回退按 id 查库。纯本地、零 token。 */
+        @JvmStatic
+        fun repackSteps(value: String?, newStepsJson: String): String? {
+            val tr = unpackShortcut(value) ?: return null
+            return packForShortcut(tr.copy(stepsJson = newStepsJson))
+        }
     }
 
     private val prefs = context.getSharedPreferences("task_replays", Context.MODE_PRIVATE)

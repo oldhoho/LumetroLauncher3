@@ -152,6 +152,9 @@ public class WebConsoleActivity extends Activity {
         @Override public void reviewTaskFlow(String id) {
             ui.post(() -> showTaskReview(id));
         }
+        @Override public void tuneShortcutFlow(String key, boolean free) {
+            ui.post(() -> showShortcutTune(key, free));
+        }
         @Override public void renameTask(String id, String newTitle) {
             ui.post(() -> {
                 try {
@@ -2251,7 +2254,8 @@ public class WebConsoleActivity extends Activity {
                 if (s == null) continue;
                 steps.add(new String[]{
                         s.optString("action", ""), s.optString("arg", ""),
-                        s.optString("label", ""), s.optString("type", "")
+                        s.optString("label", ""), s.optString("type", ""),
+                        String.valueOf(s.optLong("wait_ms", 0L))   // v6.8: 等待毫秒（微调/录制两种格式都带）
                 });
             }
         } catch (Throwable e) {
@@ -2268,9 +2272,12 @@ public class WebConsoleActivity extends Activity {
             for (String[] s : steps) {
                 String action = s[0], arg = s[1], type = s[3];
                 try {
-                    if ("wait".equals(type)) {
-                        long ms = 300L;
-                        try { ms = Long.parseLong(arg.trim()); } catch (Throwable ignored) {}
+                    // v6.8: 等待步骤兼容两种格式——录制端写 action="wait"/arg="1500"，
+                    // 微调端写 type="wait"/wait_ms=毫秒。此前只认 type=="wait" 导致
+                    // 录制的等待步骤被当成未知动作发给 DeviceBridge（既不等待又记失败）。
+                    if ("wait".equals(type) || "wait".equals(action)) {
+                        long ms = s.length > 4 ? parseWaitMs(s[4]) : 0L;   // 优先 wait_ms
+                        if (ms <= 0) ms = parseWaitMs(arg);                 // 回退 arg（去 ms 后缀）
                         Thread.sleep(Math.max(0, Math.min(ms, 10000L)));
                         ok++;
                         continue;
@@ -2396,6 +2403,255 @@ public class WebConsoleActivity extends Activity {
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    /** v6.8: 快捷任务专属微调——直接编辑快捷自身烘焙的步骤（删步骤/改等待/排序/一键加速）。
+     *  保存后重新烘焙 SC1 写回 binding，不依赖归档库；旧纯 id 收藏回退写归档库。纯本地零 token。 */
+    private void showShortcutTune(final String key, final boolean free) {
+        ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings kb =
+                ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Companion.getInstance(this);
+        final String value;
+        if (free) {
+            ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding found = null;
+            for (ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b : kb.listFree()) {
+                if (key.equals(b.getId())) { found = b; break; }
+            }
+            if (found == null) { Toast.makeText(this, "快捷已不存在", Toast.LENGTH_SHORT).show(); return; }
+            value = found.getValue();
+        } else {
+            value = kb.getBinding(key).getValue();
+        }
+        // 解包步骤：优先自包含 value（v6.7.9+），回退归档库（旧纯 id 收藏）
+        ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay baked =
+                ru.queuejw.lumetro.web.TaskReplayStore.unpackShortcut(value);
+        String stepsJson;
+        if (baked != null) {
+            stepsJson = baked.getStepsJson();
+        } else {
+            ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr =
+                    ru.queuejw.lumetro.web.TaskReplayStore.getInstance(this).get(value);
+            if (tr == null) { Toast.makeText(this, "任务数据不存在，无法微调", Toast.LENGTH_SHORT).show(); return; }
+            stepsJson = tr.getStepsJson();
+        }
+
+        final ScrollView sv = new ScrollView(this);
+        final LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(16);
+        box.setPadding(pad, pad, pad, pad);
+
+        TextView hint = new TextView(this);
+        hint.setText("⚡ 快捷任务微调 · 纯本地零 token\n"
+                + "• 「wait」步骤的「参数」就是等待毫秒，改小或删掉该步即可加速\n"
+                + "• ✕ 删掉不必要的步骤　↑↓ 调整顺序\n"
+                + "• 保存后点此快捷即按新流程执行（不再依赖归档记录）");
+        hint.setTextColor(0xFF4A7DFF);
+        hint.setTextSize(12f);
+        hint.setPadding(0, 0, 0, dp(8));
+        box.addView(hint);
+
+        final LinearLayout stepsBox = new LinearLayout(this);
+        stepsBox.setOrientation(LinearLayout.VERTICAL);
+        box.addView(stepsBox);
+
+        TextView halveBtn = new TextView(this);
+        halveBtn.setText("⏩ 一键：所有等待时间减半");
+        halveBtn.setTextColor(0xFF00C853);
+        halveBtn.setTextSize(14f);
+        halveBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        halveBtn.setOnClickListener(v -> {
+            int n = 0;
+            for (int i = 0; i < stepsBox.getChildCount(); i++) {
+                View rv = stepsBox.getChildAt(i);
+                if (!(rv instanceof LinearLayout) || !Boolean.TRUE.equals(rv.getTag())) continue;
+                android.widget.EditText a = rv.findViewWithTag("t_action");
+                android.widget.EditText g = rv.findViewWithTag("t_arg");
+                if (a == null || g == null || !"wait".equals(a.getText().toString().trim())) continue;
+                long ms = parseWaitMs(g.getText().toString());
+                if (ms > 0) { g.setText(String.valueOf(Math.max(50L, ms / 2))); n++; }
+            }
+            Toast.makeText(WebConsoleActivity.this, "已将 " + n + " 个等待步骤减半", Toast.LENGTH_SHORT).show();
+        });
+        box.addView(halveBtn);
+
+        TextView addBtn = new TextView(this);
+        addBtn.setText("＋ 添加步骤");
+        addBtn.setTextColor(0xFF4A7DFF);
+        addBtn.setTextSize(14f);
+        addBtn.setPadding(dp(10), dp(12), dp(10), dp(12));
+        addBtn.setOnClickListener(v -> addTuneStepRow(stepsBox, null));
+        box.addView(addBtn);
+
+        try {
+            JSONArray arr = new JSONArray(stepsJson);
+            for (int i = 0; i < arr.length(); i++) addTuneStepRow(stepsBox, arr.optJSONObject(i));
+        } catch (Throwable ignored) {}
+
+        sv.addView(box);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("⚡ 微调流程 · " + (baked != null ? baked.getTitle() : ""))
+                .setView(sv)
+                .setPositiveButton("保存流程", (d, w) -> {
+                    String steps = collectTuneSteps(stepsBox);
+                    if (saveShortcutTuneValue(key, free, steps)) {
+                        int cnt = 0;
+                        try { cnt = new JSONArray(steps).length(); } catch (Throwable ignored) {}
+                        Toast.makeText(WebConsoleActivity.this, "已保存 " + cnt + " 步到快捷", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNeutralButton("▶ 保存并执行", (d, w) -> {
+                    String steps = collectTuneSteps(stepsBox);
+                    if (saveShortcutTuneValue(key, free, steps)) executeReplayFlow(steps, baked != null ? baked.getTitle() : "微调流程");
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** v6.8: 微调编辑器单行——动作/参数/标签可编辑 + ↑↓ 排序 + ✕ 删除。wait 步骤参数=毫秒。 */
+    private void addTuneStepRow(final LinearLayout container, JSONObject step) {
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setBackgroundColor(0xFF1E1E20);
+        row.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, dp(8));
+        row.setLayoutParams(lp);
+        row.setTag(Boolean.TRUE);
+
+        String a = "", g = "", l = "";
+        if (step != null) {
+            a = step.optString("action", "");
+            g = step.optString("arg", "");
+            l = step.optString("label", "");
+            // 兼容录制数据：action=wait 但等待值在 wait_ms，arg 可能是 "1500ms"
+            if ("wait".equals(a)) {
+                long wms = step.optLong("wait_ms", 0);
+                if (wms <= 0) wms = parseWaitMs(g);
+                g = String.valueOf(Math.max(0L, wms));
+            }
+        }
+        String[][] fields = {
+                {"t_action", "动作(wait=等待)", a},
+                {"t_arg", "参数(wait时为毫秒)", g},
+                {"t_label", "标签(显示名)", l}
+        };
+        for (String[] f : fields) {
+            android.widget.EditText et = new android.widget.EditText(this);
+            et.setTag(f[0]);
+            et.setHint(f[1]);
+            et.setText(f[2]);
+            et.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
+            et.setTextColor(0xFFE8E8EC);
+            et.setHintTextColor(0xFF9A9AA2);
+            et.setSingleLine(true);
+            row.addView(et, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        String[][] bs = {{"↑", "上移"}, {"↓", "下移"}, {"✕ 删此步", "删除"}};
+        for (String[] b : bs) {
+            TextView tv = new TextView(this);
+            tv.setText(b[0]);
+            tv.setTextColor("删除".equals(b[1]) ? 0xFFFF6B6B : 0xFF4A7DFF);
+            tv.setTextSize(12f);
+            tv.setPadding(dp(12), dp(8), dp(12), dp(8));
+            tv.setOnClickListener(v -> {
+                if ("上移".equals(b[1])) {
+                    int idx = container.indexOfChild(row);
+                    if (idx > 0) { container.removeView(row); container.addView(row, idx - 1); }
+                } else if ("下移".equals(b[1])) {
+                    int idx = container.indexOfChild(row);
+                    if (idx >= 0 && idx < container.getChildCount() - 1) { container.removeView(row); container.addView(row, idx + 1); }
+                } else {
+                    container.removeView(row);
+                }
+            });
+            btns.addView(tv);
+        }
+        row.addView(btns);
+        container.addView(row);
+    }
+
+    /** v6.8: 从微调列表收集步骤 JSON；wait 步骤统一规整 action/type/arg/wait_ms 四字段。 */
+    private String collectTuneSteps(LinearLayout stepsBox) {
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < stepsBox.getChildCount(); i++) {
+            View rv = stepsBox.getChildAt(i);
+            if (!(rv instanceof LinearLayout) || !Boolean.TRUE.equals(rv.getTag())) continue;
+            android.widget.EditText ae = rv.findViewWithTag("t_action");
+            android.widget.EditText ge = rv.findViewWithTag("t_arg");
+            android.widget.EditText le = rv.findViewWithTag("t_label");
+            if (ae == null || ge == null || le == null) continue;
+            String action = ae.getText().toString().trim();
+            String arg = ge.getText().toString().trim();
+            String label = le.getText().toString().trim();
+            if (action.isEmpty() && arg.isEmpty() && label.isEmpty()) continue;
+            JSONObject s = new JSONObject();
+            try {
+                s.put("action", action);
+                s.put("label", label);
+                if ("wait".equals(action)) {
+                    long ms = parseWaitMs(arg);
+                    s.put("arg", String.valueOf(ms));
+                    s.put("type", "wait");
+                    s.put("wait_ms", ms);
+                } else {
+                    s.put("arg", arg);
+                    s.put("type", "");
+                    s.put("wait_ms", 0);
+                }
+            } catch (Throwable ignored) {}
+            out.put(s);
+        }
+        return out.toString();
+    }
+
+    /** v6.8: 解析等待毫秒——兼容 "1500"、"1500ms"、非数字归零。 */
+    private long parseWaitMs(String raw) {
+        if (raw == null) return 0L;
+        String s = raw.trim().replace("ms", "").replace("MS", "").trim();
+        try { return Math.max(0L, Long.parseLong(s)); } catch (Throwable t) { return 0L; }
+    }
+
+    /** v6.8: 把微调后的步骤写回快捷自身 value（重新烘焙 SC1）；旧纯 id 回退写归档库。 */
+    private boolean saveShortcutTuneValue(String key, boolean free, String stepsJson) {
+        try {
+            ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings kb =
+                    ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Companion.getInstance(this);
+            if (free) {
+                for (ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b : kb.listFree()) {
+                    if (!key.equals(b.getId())) continue;
+                    String nv = ru.queuejw.lumetro.web.TaskReplayStore.repackSteps(b.getValue(), stepsJson);
+                    if (nv != null) {
+                        kb.updateFree(key, new ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding(
+                                ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK,
+                                nv, b.getLabel(), b.getId()));
+                    } else {
+                        ru.queuejw.lumetro.web.TaskReplayStore.getInstance(this)
+                                .updateSteps(ru.queuejw.lumetro.web.TaskReplayStore.shortcutId(b.getValue()), stepsJson);
+                    }
+                    break;
+                }
+            } else {
+                ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b = kb.getBinding(key);
+                String nv = ru.queuejw.lumetro.web.TaskReplayStore.repackSteps(b.getValue(), stepsJson);
+                if (nv != null) {
+                    kb.setBinding(key, new ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding(
+                            ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK,
+                            nv, b.getLabel(), b.getId()));
+                } else {
+                    ru.queuejw.lumetro.web.TaskReplayStore.getInstance(this)
+                            .updateSteps(ru.queuejw.lumetro.web.TaskReplayStore.shortcutId(b.getValue()), stepsJson);
+                }
+            }
+            if (searchPanel != null) searchPanel.renderShortcuts();
+            return true;
+        } catch (Throwable t) {
+            Toast.makeText(this, "保存失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+            return false;
+        }
     }
 
     /** v5.3: 手机控制历史面板——重命名归档任务（原生输入框，回调写库）。 */
