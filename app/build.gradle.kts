@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 128
-        versionName = "6.8.0-shortcut-tune"
+        versionCode = 129
+        versionName = "6.9.0-agent-framework"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

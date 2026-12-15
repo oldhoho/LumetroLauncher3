@@ -2246,58 +2246,40 @@ public class WebConsoleActivity extends Activity {
     /** v5.1: 真实执行回放流程——把编排的确定性步骤经原生白名单执行器逐步执行。
      *  零 token、不联网、不消耗 API；经 Shizuku。与手机控制真机运行同一套执行器。 */
     private void executeReplayFlow(String stepsJson, String title) {
-        final java.util.List<String[]> steps = new java.util.ArrayList<>();
-        try {
-            JSONArray arr = new JSONArray(stepsJson);
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject s = arr.optJSONObject(i);
-                if (s == null) continue;
-                steps.add(new String[]{
-                        s.optString("action", ""), s.optString("arg", ""),
-                        s.optString("label", ""), s.optString("type", ""),
-                        String.valueOf(s.optLong("wait_ms", 0L))   // v6.8: 等待毫秒（微调/录制两种格式都带）
-                });
-            }
-        } catch (Throwable e) {
-            Toast.makeText(this, "动作流程解析失败：" + e.getMessage(), Toast.LENGTH_SHORT).show();
-            return;
-        }
-        if (steps.isEmpty()) {
+        // v6.9: 接入 L3 FlowRunner（参数化/识别驱动/断点/失败策略）。
+        // FlowCodec 是 stepsJson 的超集：老步骤默认 fail_policy=continue，行为与旧回放器一致（全跑完）。
+        final ru.queuejw.lumetro.web.FlowSpec spec =
+                ru.queuejw.lumetro.web.FlowCodec.decode(stepsJson);
+        if (spec.getSteps().isEmpty()) {
             Toast.makeText(this, "无可执行步骤", Toast.LENGTH_SHORT).show();
             return;
         }
-        Toast.makeText(this, "开始真实执行 · " + steps.size() + " 步", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "开始真实执行 · " + spec.getSteps().size() + " 步", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
-            int ok = 0, fail = 0;
-            for (String[] s : steps) {
-                String action = s[0], arg = s[1], type = s[3];
-                try {
-                    // v6.8: 等待步骤兼容两种格式——录制端写 action="wait"/arg="1500"，
-                    // 微调端写 type="wait"/wait_ms=毫秒。此前只认 type=="wait" 导致
-                    // 录制的等待步骤被当成未知动作发给 DeviceBridge（既不等待又记失败）。
-                    if ("wait".equals(type) || "wait".equals(action)) {
-                        long ms = s.length > 4 ? parseWaitMs(s[4]) : 0L;   // 优先 wait_ms
-                        if (ms <= 0) ms = parseWaitMs(arg);                 // 回退 arg（去 ms 后缀）
-                        Thread.sleep(Math.max(0, Math.min(ms, 10000L)));
-                        ok++;
-                        continue;
-                    }
-                    if (action == null || action.isEmpty()) continue;
-                    String result = ru.queuejw.lumetro.web.DeviceBridge.execute(WebConsoleActivity.this, action, arg);
-                    boolean stepOk = true;
-                    try { stepOk = new JSONObject(result).optBoolean("ok", false); } catch (Throwable ignored) {}
-                    if (stepOk) ok++; else fail++;
-                    final String label = (s[2] == null || s[2].isEmpty()) ? (action + " " + arg) : s[2];
-                    final boolean thisOk = stepOk;
-                    ui.post(() -> logD("WebConsole", "replay step " + (thisOk ? "OK" : "FAIL") + ": " + label));
-                } catch (Throwable t) {
-                    fail++;
-                }
-            }
-            final int fOk = ok, fFail = fail;
-            ui.post(() -> Toast.makeText(WebConsoleActivity.this,
-                    "流程执行完成 · 成功 " + fOk + " / 失败 " + fFail,
-                    Toast.LENGTH_LONG).show());
+            ru.queuejw.lumetro.web.FlowRunner runner =
+                    new ru.queuejw.lumetro.web.FlowRunner(WebConsoleActivity.this);
+            ru.queuejw.lumetro.web.RunResult result = runner.run(spec,
+                    new ru.queuejw.lumetro.web.FlowRunner.Listener() {
+                        @Override
+                        public void onStep(int index, int total, String label, String status, String msg) {
+                            final String line = "replay step [" + (index + 1) + "/" + total + "] "
+                                    + status + ": " + label
+                                    + (msg == null || msg.isEmpty() ? "" : " · " + msg);
+                            ui.post(() -> logD("WebConsole", line));
+                        }
+
+                        @Override
+                        public void onDone(ru.queuejw.lumetro.web.RunResult r) {
+                            // 结果统一在下方 toast，避免重复。
+                        }
+                    }, 0);
+            final int fOk = result.getOk(), fFail = result.getFail(), fBreak = result.getBreakAt();
+            ui.post(() -> {
+                String tail = fBreak >= 0 ? " · 断点停在第 " + (fBreak + 1) + " 步（可在微调里改失败策略）" : "";
+                Toast.makeText(WebConsoleActivity.this,
+                        "流程执行完成 · 成功 " + fOk + " / 失败 " + fFail + tail,
+                        Toast.LENGTH_LONG).show();
+            });
         }, "cx-replay-flow").start();
     }
 
@@ -2444,6 +2426,7 @@ public class WebConsoleActivity extends Activity {
         hint.setText("⚡ 快捷任务微调 · 纯本地零 token\n"
                 + "• 「wait」步骤的「参数」就是等待毫秒，改小或删掉该步即可加速\n"
                 + "• ✕ 删掉不必要的步骤　↑↓ 调整顺序\n"
+                + "• ⚙ 高级：识别期望(执行前OCR校验)/失败策略(stop或retry:N)/步内参数\n"
                 + "• 保存后点此快捷即按新流程执行（不再依赖归档记录）");
         hint.setTextColor(0xFF4A7DFF);
         hint.setTextSize(12f);
@@ -2548,6 +2531,56 @@ public class WebConsoleActivity extends Activity {
             row.addView(et, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
+
+        // v6.9 L3 高级字段：识别期望/失败策略/步内参数，默认折叠，留空不写入 JSON（老格式不变）。
+        String ex = "", pol = "", par = "";
+        if (step != null) {
+            JSONObject eo = step.optJSONObject("expect");
+            if (eo != null) ex = eo.optString("text", "");
+            String fp = step.optString("fail_policy", "");
+            if (!fp.isEmpty() && !"continue".equals(fp)) pol = fp;
+            JSONObject po = step.optJSONObject("params");
+            if (po != null) {
+                StringBuilder sb = new StringBuilder();
+                java.util.Iterator<String> it = po.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    if (sb.length() > 0) sb.append(",");
+                    sb.append(k).append("=").append(po.optString(k, ""));
+                }
+                par = sb.toString();
+            }
+        }
+        final LinearLayout advBox = new LinearLayout(this);
+        advBox.setOrientation(LinearLayout.VERTICAL);
+        advBox.setVisibility(View.GONE);
+        String[][] advFields = {
+                {"t_expect", "识别期望(执行前OCR校验,留空跳过)", ex},
+                {"t_policy", "失败策略(stop/retry:2,默认continue)", pol},
+                {"t_params", "步内参数(k=v,k2=v2,供{v}替换)", par}
+        };
+        for (String[] f : advFields) {
+            android.widget.EditText et = new android.widget.EditText(this);
+            et.setTag(f[0]);
+            et.setHint(f[1]);
+            et.setText(f[2]);
+            et.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12);
+            et.setTextColor(0xFFB0B0B8);
+            et.setHintTextColor(0xFF7A7A82);
+            et.setSingleLine(true);
+            advBox.addView(et, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        row.addView(advBox);
+        TextView advToggle = new TextView(this);
+        advToggle.setText("⚙ 高级(识别/策略/参数)");
+        advToggle.setTextColor(0xFF8A90A0);
+        advToggle.setTextSize(11f);
+        advToggle.setPadding(0, dp(2), 0, dp(4));
+        advToggle.setOnClickListener(v -> advBox.setVisibility(
+                advBox.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
+        row.addView(advToggle);
+
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
         String[][] bs = {{"↑", "上移"}, {"↓", "下移"}, {"✕ 删此步", "删除"}};
@@ -2601,6 +2634,28 @@ public class WebConsoleActivity extends Activity {
                     s.put("arg", arg);
                     s.put("type", "");
                     s.put("wait_ms", 0);
+                }
+                // v6.9 L3 高级字段：仅非空时写入，老步骤 JSON 结构零变化。
+                android.widget.EditText xe = rv.findViewWithTag("t_expect");
+                android.widget.EditText pe = rv.findViewWithTag("t_policy");
+                android.widget.EditText pa = rv.findViewWithTag("t_params");
+                if (xe != null && !xe.getText().toString().trim().isEmpty()) {
+                    JSONObject ex = new JSONObject();
+                    ex.put("text", xe.getText().toString().trim());
+                    ex.put("mode", "contains");
+                    ex.put("on_fail", "skip");
+                    s.put("expect", ex);
+                }
+                if (pe != null && !pe.getText().toString().trim().isEmpty()) {
+                    s.put("fail_policy", pe.getText().toString().trim());
+                }
+                if (pa != null && !pa.getText().toString().trim().isEmpty()) {
+                    JSONObject po = new JSONObject();
+                    for (String kv : pa.getText().toString().split(",")) {
+                        int eq = kv.indexOf('=');
+                        if (eq > 0) po.put(kv.substring(0, eq).trim(), kv.substring(eq + 1).trim());
+                    }
+                    if (po.length() > 0) s.put("params", po);
                 }
             } catch (Throwable ignored) {}
             out.put(s);

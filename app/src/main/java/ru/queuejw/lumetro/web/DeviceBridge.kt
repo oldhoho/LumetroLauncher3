@@ -13,6 +13,12 @@ import ru.queuejw.lumetro.ai.PhoneControl
 object DeviceBridge {
     @JvmStatic
     fun execute(ctx: Context, action: String, arg: String): String {
-        return runBlocking { PhoneControl.execute(action, arg).toString() }
+        // v6.9 L2 感知层扩展点：确定性规则前置评估（广告跳过/等待轮本地化等）。
+        // 默认 RuleRegistry 为空 => evaluate 恒 null => 完全走原执行路径，行为零变化。
+        // 规则命中且给出非空 action 时，用规则动作替换本次执行（本地直达、零 token）。
+        val rule = RuleRegistry.evaluate(ScreenCache.peek())
+        val effAction = if (rule != null && rule.action.isNotEmpty()) rule.action else action
+        val effArg = if (rule != null && rule.action.isNotEmpty()) rule.arg else arg
+        return runBlocking { PhoneControl.execute(effAction, effArg).toString() }
     }
 }
