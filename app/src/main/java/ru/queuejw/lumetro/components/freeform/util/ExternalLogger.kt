@@ -40,6 +40,13 @@ object ExternalLogger {
     @Volatile
     private var publicUri: Uri? = null
 
+    // v6.0.2: 公共 Download 那份日志此前只追加、无上限（保底私有文件才有 2MB 截断），
+    // 会随使用单调滚雪球。这里维护进程内字节计数，首次写入时从实际文件大小初始化，
+    // 到 2MB 用 MediaStore "wt"（truncate）清空重写，与保底路径同为有界。
+    @Volatile
+    private var publicBytes = -1L
+    private val publicLock = Any()
+
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.getDefault())
 
     fun install(context: Context) {
@@ -113,9 +120,26 @@ object ExternalLogger {
                     publicUri = uri // 无论成败都缓存：失败时下次不再反复 insert（直写 File 会继续工作）
                 }
                 if (uri != null) {
-                    resolver.openOutputStream(uri, "wa")?.use { os ->
-                        os.write(text.toByteArray(Charsets.UTF_8))
-                        os.flush()
+                    val bytes = text.toByteArray(Charsets.UTF_8)
+                    synchronized(publicLock) {
+                        // 首次写入：从 MediaStore 记录的实际大小初始化计数（进程重启后计数会丢）。
+                        if (publicBytes < 0) publicBytes = queryPublicSize(resolver, uri)
+                        if (publicBytes + bytes.size > MAX_SIZE) {
+                            // "wt" = write+truncate：清空公共日志后写入轮转标记 + 本条，避免滚雪球。
+                            val head = "[${fmt.format(Date())}][ExternalLogger] ===== 公共日志已达上限，已自动清空重写（保留最新）=====\n"
+                            resolver.openOutputStream(uri, "wt")?.use { os ->
+                                os.write(head.toByteArray(Charsets.UTF_8))
+                                os.write(bytes)
+                                os.flush()
+                            }
+                            publicBytes = head.toByteArray(Charsets.UTF_8).size.toLong() + bytes.size
+                        } else {
+                            resolver.openOutputStream(uri, "wa")?.use { os ->
+                                os.write(bytes)
+                                os.flush()
+                            }
+                            publicBytes += bytes.size
+                        }
                     }
                     return
                 }
@@ -150,6 +174,20 @@ object ExternalLogger {
             try { ctx.contentResolver.delete(u, null, null) } catch (_: Exception) {}
         }
         return keep
+    }
+
+    /** 读公共 Download 日志当前字节数；读不到返回 0（保守，不误清空）。 */
+    private fun queryPublicSize(resolver: android.content.ContentResolver, uri: Uri): Long {
+        return try {
+            resolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                    if (idx >= 0) c.getLong(idx) else 0L
+                } else 0L
+            } ?: 0L
+        } catch (e: Exception) {
+            0L
+        }
     }
 
     private fun primaryExternalFile(ctx: Context): File {

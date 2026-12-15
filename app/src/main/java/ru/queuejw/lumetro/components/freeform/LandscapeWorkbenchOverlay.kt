@@ -294,7 +294,8 @@ class LandscapeWorkbenchOverlay(
                     hideLockOverlay()
                     show()
                 },
-                onKeyLongPress = { digit -> manager.showDigitBindingDialog(digit) },
+                // v4.5: 九键长按快捷已移除（能力迁至本地搜索「快捷」栏）。
+                onKeyLongPress = null,
                 // v2.5: 横屏九键面板不显示 AI 栏（竖屏工作台保持不变）
                 showAiBar = false
             )

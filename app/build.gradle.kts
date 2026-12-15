@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 42
-        versionName = "3.2.17-sense-fix"
+        versionCode = 122
+        versionName = "6.7.4-appquery-fix"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -182,4 +182,12 @@ dependencies {
     implementation(libs.skydoves.colorpickerview)
     implementation(libs.coil)
 
+}
+
+// KSP/Kotlin 编译目标与 compileOptions(Java 17) 对齐；本机 JDK 为 20，
+// 缺失此块时 kspReleaseKotlin 默认取 JDK 版本(20)触发 JVM-target 不一致。
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
 }

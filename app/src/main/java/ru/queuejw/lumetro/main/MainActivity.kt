@@ -40,10 +40,26 @@ class MainActivity : AppCompatActivity() {
     private var lastVolumePressTime = 0L
     private var unlockReceiver: BroadcastReceiver? = null
 
+    companion object {
+        /** v6.7.0: 主页=AI窗。HOME 键/开机回到启动器时自动把全屏 AI 控制台拉到前台。
+         *  置 false 可回退为空白桌面（代码级开关，无需改 Manifest）。 */
+        @JvmStatic @Volatile var homeToAi = true
+    }
+    /** 权限齐全后才允许拉 AI 窗，避免和权限设置页跳转打架。 */
+    private var homeAiReady = false
+
     override fun onResume() {
     super.onResume()
     // 每次回到前台，检查权限是否给了
     checkAndReloadApps()
+}
+
+override fun onNewIntent(intent: Intent?) {
+    super.onNewIntent(intent)
+    // v6.7.0: HOME 键回到启动器 → 落到 AI 窗（替代空白主页）。
+    // 只在明确的 HOME intent 时触发；返回键露出桌面走 onResume、不拉，避免"返回键闪回/无法退出"。
+    val isHome = intent?.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)
+    if (isHome) maybeOpenAiHome("home-key")
 }
 
 private fun checkAndReloadApps() {
@@ -175,6 +191,33 @@ private fun checkAndReloadApps() {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
         }, 1000)
+
+        // v6.7.0: 权限齐全后主页落到 AI 窗。延迟避开权限设置页的返回竞态。
+        homeAiReady = true
+        Handler(Looper.getMainLooper()).postDelayed({
+            maybeOpenAiHome("boot")
+        }, 450)
+    }
+
+    /**
+     * v6.7.0 主页=AI窗：把全屏 AI 控制台（四槽 WebView）拉到前台代替空白主页。
+     * WebConsoleActivity 是 singleTask，重复调用只 resume 已在实例，不会叠加任务栈；
+     * 手机控制任务执行 openapp 打开目标 App 时 AI 窗自然退到后台、不遮挡、不被 OCR 读回。
+     * 纯 Kotlin 改动，不触碰 codexd.py 的 system/缓存前缀与任何红线资产。
+     */
+    private fun maybeOpenAiHome(from: String) {
+        if (!homeToAi || !homeAiReady || isFinishing || isDestroyed) return
+        try {
+            val i = Intent(this,
+                ru.queuejw.lumetro.web.WebConsoleActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            startActivity(i)
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "HomeAi", "open AI home from=$from")
+        } catch (t: Throwable) {
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "HomeAi", "open FAILED from=$from err=${t.message}")
+        }
     }
 
     private fun loadWallpaper() {

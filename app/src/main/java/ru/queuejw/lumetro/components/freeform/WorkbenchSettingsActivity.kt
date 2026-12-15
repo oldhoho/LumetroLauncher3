@@ -55,7 +55,7 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
         gestureAlpha = (settings.gestureStripAlpha * 100).toInt()
 
         setContentView(CodexUi.root(this) {
-            title("启动器设置", "工作台 · 手势 · 九键面板，全部与悬浮层实时同步")
+            title("启动器设置", "工作台 · 手势 · AI 窗，全部与悬浮层实时同步")
 
             section("工作台") {
                 settingsSwitch("启用工作台", settings.enabled) {
@@ -77,12 +77,12 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
                 row { button("应用手势设置") { applyGesture() } }
             }
 
-            section("九键面板") {
+            section("AI 窗") {
                 settingsSlider("面板宽度", 50, 100, (settings.appListWidthRatio * 100).toInt(), "%") {
                     settings.appListWidthRatio = it / 100f
                     workbenchManager?.hideAppsList()
                 }
-                settingsSlider("面板高度", 10, 200, (settings.appListHeightRatio * 100).toInt(), "%") {
+                settingsSlider("面板高度", 10, 100, (settings.appListHeightRatio * 100).toInt().coerceIn(10, 100), "%") {
                     settings.appListHeightRatio = it / 100f
                     workbenchManager?.hideAppsList()
                 }
@@ -156,5 +156,11 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
         settings.gestureStripOffset = gestureOffset
         settings.gestureStripAlpha = gestureAlpha / 100f
         Toast.makeText(this, "手势设置已应用", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        // 从浮层跳进来前工作台被挂起，返回时恢复，避免"进设置工作台消失"
+        runCatching { WorkbenchManager.restoreWorkbenchAfterActivity() }
     }
 }

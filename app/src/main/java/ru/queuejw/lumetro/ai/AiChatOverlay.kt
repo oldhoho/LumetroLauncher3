@@ -45,6 +45,10 @@ class AiChatOverlay(
     private val manageWindow: Boolean = true,
     /** 由宿主 Activity 注册文件选择器，避免 View 内部拿不到 onActivityResult */
     private val onPickFile: (() -> Unit)? = null,
+    /** v3.2.18: 独立浮窗的像素尺寸/位置（沿用工作台面板参数）。null 表示全屏。 */
+    private val windowBounds: android.graphics.Rect? = null,
+    /** v3.2.18: 输入框正在拼的拼音串回调（composing/纯 ASCII 字母），用于实时匹配应用 */
+    private val onAppQuery: ((String) -> Unit)? = null,
 ) : FrameLayout(context) {
 
     private val headerTitle: TextView
@@ -571,6 +575,17 @@ class AiChatOverlay(
                         event.keyCode == KeyEvent.KEYCODE_ENTER && !event.isShiftPressed)
                 if (send) { submit(); true } else false
             }
+            // v3.2.18: 输入时把纯字母串（含输入法 composing 拼音中间态）上报给宿主，
+            // 用于实时匹配工作台应用。中文/标点或空串上报 ""，宿主据此清空匹配。
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    val q = s?.toString().orEmpty()
+                    val lettersOnly = q.isNotEmpty() && q.all { it in 'a'..'z' || it in 'A'..'Z' }
+                    onAppQuery?.invoke(if (lettersOnly) q.lowercase() else "")
+                }
+                override fun afterTextChanged(s: android.text.Editable?) {}
+            })
         }
         inputRow.addView(inputBox)
         // 附件入口移到输入行，与 Web 端 .attachBtn 对齐，不必再展开功能面板
@@ -1781,19 +1796,20 @@ class AiChatOverlay(
         //  - 不带 NO_LIMITS 才能通过 getWindowVisibleDisplayFrame 测到键盘高度。
         //  - ADJUST_NOTHING：禁止系统自动 pan/resize，键盘位置由下面的
         //    ImeWatcher 统一压缩窗口高度，避免两套逻辑互相打架。
+        val b = windowBounds
         val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
+            b?.width() ?: WindowManager.LayoutParams.MATCH_PARENT,
+            b?.height() ?: WindowManager.LayoutParams.MATCH_PARENT,
             type,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 0
-            y = 0
+            x = b?.left ?: 0
+            y = b?.top ?: 0
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
         }
-        fullWindowHeight = resources.displayMetrics.heightPixels
+        fullWindowHeight = b?.height() ?: resources.displayMetrics.heightPixels
         runCatching { wm.addView(this, lp) }
         windowAdded = true
         attachImeWatcher()

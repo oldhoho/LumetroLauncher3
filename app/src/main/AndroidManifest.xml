@@ -50,7 +50,6 @@
             android:windowSoftInputMode="adjustPan">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.HOME" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
@@ -83,12 +82,31 @@
             android:theme="@style/Theme.AppCompat.NoActionBar"
             android:exported="false" />
 
-        <!-- WebView 版 CodexWeb 运行时：内置 proot 后端的页面壳 -->
+        <!-- WebView 版 CodexWeb 运行时：内置 proot 后端的页面壳。
+             v6.7.1: HOME 归属从空白 MainActivity 迁到本 AI 窗——按 HOME 键直达 AI 对话，
+             不再经过空白主页中转。MainActivity 保留 LAUNCHER 图标入口做权限引导+初始化。
+             HOME Activity 必须 exported=true，否则系统无法作为默认桌面启动。 -->
         <activity
             android:name="ru.queuejw.lumetro.web.WebConsoleActivity"
-            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:theme="@style/AiWindowTheme"
             android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
             android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- 后端启动中转：透明、瞬间结束，用前台 Activity context 启动内置后端，
+             绕开 Android 8+ 对后台 startService 的限制（供 WebView 浮窗 AI 窗使用） -->
+        <activity
+            android:name=".web.BackendBootActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
             android:exported="false" />
 
         <service

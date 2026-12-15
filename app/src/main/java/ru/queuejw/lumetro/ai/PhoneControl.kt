@@ -8,8 +8,11 @@ import org.json.JSONObject
 import rikka.shizuku.Shizuku
 import ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService
 import ru.queuejw.lumetro.inspire.ManagedBitmap
+import ru.queuejw.lumetro.inspire.collectClickableHints
+import ru.queuejw.lumetro.inspire.findClickableNodeByLabel
 import ru.queuejw.lumetro.utils.MlKitOcr
 import java.net.URLEncoder
+import java.util.Calendar
 
 /**
  * 手机控制页的 Shizuku 状态与本地执行。
@@ -20,6 +23,15 @@ import java.net.URLEncoder
  * /api/device/poll 队列——那条链路在对方 App 没运行时会表现为「点了没反应」。
  */
 object PhoneControl {
+
+    // v6.6: OCR 结果复用缓存——executeOcr(withCoord=true)（视觉闭环每步 observe）
+    // 识别后写入，executeTapText 在缓存新鲜时直接复用节点坐标，省掉一次截屏+全屏识别，
+    // 缩短"决定点击→真正点击"的延迟。纯本地，零 token，不碰任何 system 前缀/缓存。
+    @Volatile
+    private var lastOcrNodes: ArrayList<ru.queuejw.lumetro.inspire.ScreenContentNode>? = null
+    @Volatile
+    private var lastOcrAt = 0L
+    private val OCR_CACHE_TTL_MS = 4000L
 
     fun status(ctx: Context): JSONObject = JSONObject().apply {
         val installed = try {
@@ -65,7 +77,8 @@ object PhoneControl {
         "timeout" to "熄屏时间", "screenshot" to "截图",
         "ocr" to "识屏(返回屏幕文字)",
         "ocr_xy" to "识屏(文字带坐标)", "tap_text" to "点击屏幕上的文字",
-        "sense" to "系统感知(媒体/时间/亮度/电量/音量/Wi-Fi/前台应用)"
+        "sense" to "系统感知(媒体/时间/亮度/电量/音量/Wi-Fi/前台应用)",
+        "alarm" to "设闹钟/计时器(标准intent直达)"
     )
 
     /**
@@ -93,11 +106,32 @@ object PhoneControl {
         if (action == "sense") {
             return@withContext SystemSense.snapshot(arg)
         }
+        // v6.4: 系统意图直达——设闹钟/计时器走 Android 标准 intent，绕开 GUI 盲点滚轮。
+        // 复用 systemIntent 里已验证的 SET_ALARM/SET_TIMER 构造（去掉 SKIP_UI：
+        // vivo ROM 不接受静默 extra 写入，只落到预填好的系统界面，由用户/闭环确认）。
+        // 不经 device_validate 白名单（独立 submit 路径），不改任何 AI/缓存前缀。
+        if (action == "alarm") {
+            return@withContext executeAlarm(arg)
+        }
+        // v6.4 P1-2: 中文输入修复。`input text` 不支持非 ASCII（反馈包 exit=255
+        // NullPointerException）。含中文时改用"App 进程写剪贴板 + Shizuku 发 PASTE 键"，
+        // 只对非 ASCII 生效；纯 ASCII 仍走原来的 input text（不改行为、零风险）。
+        if (action == "text" && arg.any { it.code > 127 }) {
+            return@withContext executeUnicodeText(arg)
+        }
         val cmd = validate(action, arg)
         if (cmd == null) {
             o.put("ok", false); o.put("error", "动作或参数不合法：$action $arg")
+            // v6.1.6: 非法动作也记一条，反馈包能看到 AI 到底下了什么、被拒原因。
+            try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "DeviceCmd", "REJECT action=$action arg=${arg.take(120)}") } catch (ignored: Throwable) {}
             return@withContext o
         }
+        // v6.1.6: 原生实际执行的命令写入公共日志——反馈包能直接看到每个动作
+        // 翻译成什么 shell 命令（如 openapp/appsearch 到底走 monkey 还是 intent），
+        // 彻底消除「只记 step 名不记命令行」的诊断盲区。截断防刷屏。
+        try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+            "DeviceCmd", "$action arg=${arg.take(80)} => ${cmd.take(300)}") } catch (ignored: Throwable) {}
         // v164: 拉起应用前先解冻目标（若被冻结），再跑 monkey/am start。
         ensureUnfrozen(action, arg)
         val granted = runCatching {
@@ -120,11 +154,17 @@ object PhoneControl {
             val out = proc.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
             val err = proc.errorStream.use { it.readBytes().toString(Charsets.UTF_8) }
             val code = proc.waitFor()
-            o.put("ok", true)
+            // v6.2.0: 失败必须如实上报。旧代码只要命令跑起来就 ok=true，
+            // 导致 exit=252(No activities found)/exit=1 被当成功，主编排不 fail-fast、
+            // 闭环也看不到负反馈（"失败后才求助"永远不触发）。现在 exit!=0 即失败。
+            o.put("ok", code == 0)
             o.put("cmd", cmd)
             o.put("exit", code)
             o.put("out", out.trim().take(4000))
             o.put("err", err.trim().take(4000))
+            try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "DeviceCmd", "  -> exit=$code out=${out.trim().take(160).replace("\n", " ")}" +
+                    (if (err.isNotBlank()) " err=${err.trim().take(120).replace("\n", " ")}" else "")) } catch (ignored: Throwable) {}
         } catch (t: Throwable) {
             o.put("ok", false)
             o.put("error", "${t.javaClass.simpleName}: ${t.message}" +
@@ -189,6 +229,262 @@ object PhoneControl {
     private fun q(s: String): String = "'" + s.replace("'", "'\\''") + "'"
 
     /**
+     * v6.1.0 通用能力·系统意图直连层。
+     *
+     * 背景：视觉闭环面对「系统设置类」界面（时钟滚轮、日历、拨号等）时，OCR 只能读到
+     * 零散文字，AI 不知道点哪里，于是退化成反复 openapp/appsearch 空转。这类界面的
+     * 共同点是：Android 早已提供标准 intent 直达，无需靠坐标去点。
+     *
+     * 本函数只识别动作参数里【明确出现的意图词】，命中即返回一条标准 am start 命令；
+     * 不命中返回 null，普通应用打开/应用内搜索逻辑原样不变（缓存前缀零影响）。
+     * 这是一组通用规则，不针对任何单个应用或单条任务。
+     */
+    /** v6.1.6 起停用：此前把 openapp/appsearch 翻译成 SET_ALARM 等标准 intent，
+     *  但 vivo 不接受静默 extra 写入、且改写了 AI 的意图，导致设闹钟空转假成功。
+     *  函数体保留备查，openapp/appsearch 分支已不再调用。 */
+    @Suppress("UNUSED_PRIVATE_MEMBER")
+    private fun systemIntent(a: String): String? {
+        val s = a.trim()
+        if (s.isEmpty()) return null
+
+        // —— 闹钟：SET_ALARM，尽量带上用户说的时间 ——
+        if (Regex("闹钟|闹铃|起床|叫醒|alarm", RegexOption.IGNORE_CASE).containsMatchIn(s)) {
+            val cal = parseClockTime(s)
+            return if (cal != null) {
+                "am start -a android.intent.action.SET_ALARM " +
+                    "--ei android.intent.extra.alarm.HOUR ${cal.first} " +
+                    "--ei android.intent.extra.alarm.MINUTES ${cal.second} " +
+                    "--ez android.intent.extra.alarm.SKIP_UI true"
+            } else {
+                "am start -a android.intent.action.SET_ALARM"
+            }
+        }
+        // —— 计时器/倒计时：SET_TIMER（秒） ——
+        if (Regex("计时器|倒计时|定时器|timer", RegexOption.IGNORE_CASE).containsMatchIn(s)) {
+            val secs = parseDurationSeconds(s)
+            return if (secs != null) {
+                "am start -a android.intent.action.SET_TIMER " +
+                    "--ei android.intent.extra.alarm.LENGTH $secs"
+            } else {
+                "am start -a android.intent.action.SET_TIMER"
+            }
+        }
+        // —— 秒表：STOPWATCH ——
+        if (Regex("秒表|stopwatch", RegexOption.IGNORE_CASE).containsMatchIn(s))
+            return "am start -a android.intent.action.STOPWATCH"
+        // —— 日历/新建日程：INSERT event ——
+        if (Regex("日历|日程|行程|calendar", RegexOption.IGNORE_CASE).containsMatchIn(s))
+            return "am start -a android.intent.action.INSERT -t vnd.android.cursor.item/event"
+        // —— 拨号/打电话：DIAL ——
+        if (Regex("拨号|打电话|拨打电话|dial", RegexOption.IGNORE_CASE).containsMatchIn(s)) {
+            val num = Regex("[0-9+*#\\- ]{3,}").find(s)?.value?.replace(" ", "")
+            return if (num != null) "am start -a android.intent.action.DIAL -d ${q("tel:$num")}"
+                   else "am start -a android.intent.action.DIAL"
+        }
+        // —— 发短信：SENDTO ——
+        if (Regex("短信|发信息|发消息|sms", RegexOption.IGNORE_CASE).containsMatchIn(s)) {
+            val num = Regex("[0-9+*#\\- ]{3,}").find(s)?.value?.replace(" ", "")
+            return if (num != null) "am start -a android.intent.action.SENDTO -d ${q("sms:$num")}"
+                   else "am start -a android.intent.action.SENDTO"
+        }
+        return null
+    }
+
+    /**
+     * v6.4: 系统意图直达执行器。由 codexd.py 入口层正则命中"设闹钟/计时器"后经
+     * 独立 submit 路径下发（不进 device_validate 白名单、不改 AI/缓存前缀）。
+     * 复用 systemIntent()/parseClockTime()/parseDurationSeconds() 的成熟构造，
+     * 唯一区别：不带 SKIP_UI——v6.1.0 实测 vivo 不接受静默 extra 写入，改为落到
+     * 预填好时间的系统闹钟界面，由用户或视觉闭环确认保存。
+     */
+    private suspend fun executeAlarm(arg: String): JSONObject = withContext(Dispatchers.IO) {
+        val o = JSONObject()
+        val s = arg.trim()
+        val isTimer = Regex("倒计时|计时器|定时器|timer", RegexOption.IGNORE_CASE).containsMatchIn(s)
+        val cmd = if (isTimer) {
+            val secs = parseDurationSeconds(s)
+            if (secs != null) "am start -a android.intent.action.SET_TIMER " +
+                    "--ei android.intent.extra.alarm.LENGTH $secs"
+            else "am start -a android.intent.action.SET_TIMER"
+        } else {
+            // 闹钟（默认 SET_ALARM）；带解析出的 HOUR/MINUTES，但不带 SKIP_UI。
+            val cal = parseClockTime(s)
+            if (cal != null) "am start -a android.intent.action.SET_ALARM " +
+                    "--ei android.intent.extra.alarm.HOUR ${cal.first} " +
+                    "--ei android.intent.extra.alarm.MINUTES ${cal.second}"
+            else "am start -a android.intent.action.SET_ALARM"
+        }
+        try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+            "DeviceCmd", "alarm arg=${s.take(80)} => $cmd") } catch (ignored: Throwable) {}
+        val granted = runCatching {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (!granted) {
+            o.put("ok", false)
+            o.put("error", "Shizuku 尚未授权，无法打开系统闹钟界面")
+            return@withContext o
+        }
+        try {
+            val m = Shizuku::class.java.getDeclaredMethod(
+                "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java)
+            m.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val proc = m.invoke(null, arrayOf("/system/bin/sh", "-c", cmd), null, null) as Process
+            runCatching { proc.outputStream?.close() }
+            val out = proc.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+            val err = proc.errorStream.use { it.readBytes().toString(Charsets.UTF_8) }
+            val code = proc.waitFor()
+            o.put("ok", code == 0)
+            o.put("cmd", cmd)
+            o.put("exit", code)
+            o.put("out", out.trim().take(2000))
+            o.put("err", err.trim().take(2000))
+            // v6.6: 闹钟 SET_ALARM 不带 SKIP_UI（vivo 不接受静默写入），只打开预填界面。
+            // 等界面起来后按无障碍标签找"完成/保存/确定"按钮并点击，真正落库；
+            // 找不到按钮就如实记录未点保存（不假装成功）。纯本地读屏，零 token。
+            // 计时器(isTimer)界面行为不同，不做此收尾。
+            if (code == 0 && !isTimer) {
+                kotlinx.coroutines.delay(1200)
+                val svc = SidebarAccessibilityService.getInstance()
+                if (svc != null) {
+                    val saveLabels = listOf("完成", "保存", "确定", "设定", "Done", "Save", "OK")
+                    val pt = runCatching { findClickableNodeByLabel(svc, saveLabels) }.getOrNull()
+                    if (pt != null) {
+                        val tapped = tapAtWithShizuku(pt.first, pt.second)
+                        o.put("saved", tapped)
+                        o.put("save_at", "${pt.first},${pt.second}")
+                        try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                            "DeviceCmd", "alarm auto-save @${pt.first},${pt.second} tapped=$tapped") } catch (ignored: Throwable) {}
+                    } else {
+                        o.put("saved", false)
+                        o.put("save_hint", "未找到可点击的完成/保存按钮，请在弹出的界面手动确认")
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            o.put("ok", false)
+            o.put("error", "${t.javaClass.simpleName}: ${t.message}")
+        }
+        o
+    }
+
+    /**
+     * v6.4 P1-2: 非 ASCII 文本输入。`input text` 对中文会 exit=255（系统 input 命令
+     * 只处理 ASCII）。改为：App 进程写系统剪贴板 → Shizuku 发 KEYCODE_PASTE(279)。
+     * 前提：调用方（视觉闭环）已 tap_text 点到输入框、焦点在其中——反馈包里这正是
+     * AI 的做法（先 tap_text 搜索框再 text 关键词），所以 paste 能落到正确位置。
+     * 纯 ASCII 不进这里，行为完全不变。
+     */
+    private suspend fun executeUnicodeText(text: String): JSONObject = withContext(Dispatchers.IO) {
+        val o = JSONObject()
+        val svc = SidebarAccessibilityService.getInstance()
+        if (svc == null) {
+            o.put("ok", false)
+            o.put("error", "无障碍服务未开启，无法输入中文")
+            return@withContext o
+        }
+        // App 进程写剪贴板（ClipboardManager 内部切主线程，IO 线程调用安全）。
+        val written = runCatching {
+            val cm = svc.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("cx_text", text))
+            true
+        }.getOrDefault(false)
+        if (!written) {
+            o.put("ok", false)
+            o.put("error", "写入剪贴板失败，无法输入中文")
+            return@withContext o
+        }
+        val granted = runCatching {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (!granted) {
+            o.put("ok", false)
+            o.put("error", "Shizuku 尚未授权，无法粘贴中文")
+            return@withContext o
+        }
+        // KEYCODE_PASTE = 279。focus 在输入框时粘贴剪贴板内容。
+        val cmd = "input keyevent 279"
+        try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+            "DeviceCmd", "text(unicode) arg=${text.take(60)} => 剪贴板+input keyevent 279") } catch (ignored: Throwable) {}
+        try {
+            val m = Shizuku::class.java.getDeclaredMethod(
+                "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java)
+            m.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val proc = m.invoke(null, arrayOf("/system/bin/sh", "-c", cmd), null, null) as Process
+            runCatching { proc.outputStream?.close() }
+            val out = proc.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+            val err = proc.errorStream.use { it.readBytes().toString(Charsets.UTF_8) }
+            val code = proc.waitFor()
+            o.put("ok", code == 0)
+            o.put("cmd", cmd)
+            o.put("exit", code)
+            o.put("out", ("已通过剪贴板输入：" + text.take(80) + " | " + out.trim()).take(2000))
+            o.put("err", err.trim().take(1000))
+        } catch (t: Throwable) {
+            o.put("ok", false)
+            o.put("error", "${t.javaClass.simpleName}: ${t.message}")
+        }
+        o
+    }
+
+    /**
+     * 从意图短语里解析时钟时间，返回 (小时, 分钟)。支持：
+     *  - 「10分钟后 / 十分钟后 / 半小时后 / 1小时后」→ 相对当前时间
+     *  - 「7点半 / 早上7:30 / 晚上8点 / 20:15」→ 绝对时间
+     * 解析不到返回 null（直连层仍会打开正确的系统界面）。
+     */
+    private fun parseClockTime(s: String): Pair<Int, Int>? {
+        val now = Calendar.getInstance()
+        // 相对：N 分钟后（含中文数字、半小时）
+        Regex("(半|[一二三四五六七八九十\\d]+)\\s*分钟?后").find(s)?.let { m ->
+            val mins = when (m.groupValues[1]) {
+                "半" -> 30 else -> cnNumToInt(m.groupValues[1])
+            }
+            if (mins in 1..600) {
+                val t = Calendar.getInstance().apply { add(Calendar.MINUTE, mins) }
+                return t.get(Calendar.HOUR_OF_DAY) to t.get(Calendar.MINUTE)
+            }
+        }
+        // 相对：N 小时后
+        Regex("([一二三四五六七八九十\\d]+)\\s*小时后").find(s)?.let { m ->
+            val hrs = cnNumToInt(m.groupValues[1])
+            if (hrs in 1..23) {
+                val t = Calendar.getInstance().apply { add(Calendar.HOUR_OF_DAY, hrs) }
+                return t.get(Calendar.HOUR_OF_DAY) to t.get(Calendar.MINUTE)
+            }
+        }
+        // 绝对：H点M分 / H:M（24h）
+        Regex("(\\d{1,2})\\s*[:：]\\s*(\\d{2})").find(s)?.let { m ->
+            val h = m.groupValues[1].toInt(); val mi = m.groupValues[2].toInt()
+            if (h in 0..23 && mi in 0..59) return h to mi
+        }
+        Regex("(\\d{1,2}|[一二三四五六七八九十]+)\\s*点(半|(\\d{1,2})\\s*分?)?").find(s)?.let { m ->
+            var h = cnNumToInt(m.groupValues[1])
+            if (Regex("晚上|下午|夜里").containsMatchIn(s) && h < 12) h += 12
+            val mi = when (m.groupValues[2]) {
+                "半" -> 30
+                else -> m.groupValues[3].toIntOrNull() ?: 0
+            }
+            if (h in 0..23 && mi in 0..59) return h to mi
+        }
+        return null
+    }
+
+    /** 解析「N分钟/N小时」为秒，供 SET_TIMER 使用。 */
+    private fun parseDurationSeconds(s: String): Int? {
+        Regex("(半|[一二三四五六七八九十\\d]+)\\s*小时").find(s)?.let { m ->
+            val hrs = if (m.groupValues[1] == "半") 0.5 else cnNumToInt(m.groupValues[1]).toDouble()
+            return (hrs * 3600).toInt().takeIf { it in 1..86400 }
+        }
+        Regex("(半|[一二三四五六七八九十\\d]+)\\s*分钟").find(s)?.let { m ->
+            val mins = if (m.groupValues[1] == "半") 30 else cnNumToInt(m.groupValues[1])
+            return (mins * 60).takeIf { it in 1..86400 }
+        }
+        return null
+    }
+
+    /**
      * 与 CodexWeb PhoneControlBridge.build 完全同构的白名单命令。
      * 之前这里用了 `monkey -p pkg`（缺事件数）、`am start url`（缺 -d）、
      * `input keyevent HOME`（缺数字码）等无效命令，表现为「点了执行但手机没反应」。
@@ -200,7 +496,22 @@ object PhoneControl {
         }
         "swipe" -> {
             val v = a.split(Regex("\\s+"))
-            if (v.size in 4..5 && v.all { isInt(it) }) "input swipe " + v.joinToString(" ") else null
+            if (v.size in 4..5 && v.all { isInt(it) }) {
+                // v6.1.3: 未给 duration 时补 700ms 慢速拖动。瞬时 swipe 会触发
+                // 惯性甩动，滚轮/时间选择器一次跳很多格、无法精确对准（用户反馈
+                // 「滑动幅度太大」）；慢速拖动时控件跟随手指位移，可逐格微调。
+                // AI 显式给出第 5 个数时尊重原值，不改其意图；坐标一律原样。
+                if (v.size == 4) "input swipe ${v[0]} ${v[1]} ${v[2]} ${v[3]} 700"
+                else {
+                    // v6.6.6: 原地长按（起点=终点）用于删除列表项，vivo 等机型
+                    // 长按阈值高、AI 给的 1200ms 常不足以触发 onLongClick（实测反馈）。
+                    // 仅对原地长按兜底最小 2000ms；普通滑动（起终点不同）完全尊重 AI 原值。
+                    val dur = v[4].toIntOrNull() ?: 0
+                    val samePoint = v[0] == v[2] && v[1] == v[3]
+                    val safeDur = if (samePoint && dur in 1..1999) 2000 else dur
+                    "input swipe ${v[0]} ${v[1]} ${v[2]} ${v[3]} $safeDur"
+                }
+            } else null
         }
         "text" -> if (a.isNotBlank()) "input text ${q(a)}" else null
         "key" -> {
@@ -211,6 +522,13 @@ object PhoneControl {
             )
             codes[a.uppercase()]?.let { "input keyevent $it" } ?: if (isInt(a)) "input keyevent $a" else null
         }
+        // v6.1.0 通用能力·系统意图直连层：AI 的 openapp/appsearch 若命中「系统设置类意图」，
+        // 直接翻译成 Android 标准 intent 落到正确的系统界面，绕开滚轮/多级菜单这类
+        // OCR 永远点不明白的 GUI。与闹钟/日历等单个应用无关，是一组通用规则。
+        // 只识别用户动作里明确出现的意图词，绝不改变普通第三方应用的打开/搜索行为。
+        // v6.1.6: 撤掉 systemIntent 改写层——不再把 AI 的 openapp 意图偷换成 SET_ALARM/
+        // SET_TIMER 等标准 intent。那层在 vivo 上不生效，且违背「相信 AI、不改写意图」。
+        // openapp 就是如实拉起指定包名，交给上层视觉闭环/看+点去完成后续操作。
         "openapp" ->
             if (Regex("^[A-Za-z0-9_.]+$").matches(a))
                 "monkey -p ${q(a)} -c android.intent.category.LAUNCHER 1" else null
@@ -219,6 +537,9 @@ object PhoneControl {
             val v = a.split(Regex("\\s+"), 2)
             if (v.size != 2 || v[1].isBlank() || v[1].length > 200) null
             else {
+                // v6.1.6: 撤掉 systemIntent 改写层——AI 说 appsearch 就是要在应用内搜索，
+                // 不再被底层偷偷改写成 SET_ALARM（vivo 不生效、且改写 AI 意图导致空转）。
+                run {
                 val app = v[0]
                 val kw = v[1]
                 var tpl: String? = null
@@ -250,8 +571,15 @@ object PhoneControl {
                     val uri = tpl.format(enc)
                     "am start -a android.intent.action.VIEW -d ${q(uri)} -p ${q(pkg)}"
                 } else {
-                    "am start -a android.intent.action.SEARCH -p ${q(pkg)} " +
-                        "--es android.intent.extra.TEXT ${q(kw)}"
+                    // v5.9.0 根因修复：未知包名（如 com.vivo.browser 等国产浏览器）不响应
+                    // ACTION_SEARCH 的 --es extra.TEXT——真机日志实证：命令报 exit=0、
+                    // "Starting Intent SEARCH has extras"，但浏览器只被拉到首页、压根没输入
+                    // 关键词，于是主编排"假成功"，视觉闭环只能从零重来、绕一大圈烧 token。
+                    // 改用 ACTION_VIEW + 搜索引擎 URL 直达结果页：任何浏览器都会按 URL 加载
+                    // 并展示搜索结果，keyword 走 enc（UTF-8）编码 append 到 URL。
+                    val url = "https://www.baidu.com/s?wd=$enc"
+                    "am start -a android.intent.action.VIEW -d ${q(url)} -p ${q(pkg)}"
+                }
                 }
             }
         }
@@ -300,7 +628,19 @@ object PhoneControl {
             }
             val bitmap = shot.requireBitmap()
             val nodes = MlKitOcr.detect(bitmap)
-            val text = formatOcrText(nodes, withCoord, bitmap.width, bitmap.height)
+            // v6.6: 缓存带坐标识别结果供紧随其后的 tap_text 复用（省一次全屏识别）。
+            if (withCoord && nodes.isNotEmpty()) {
+                lastOcrNodes = nodes
+                lastOcrAt = System.currentTimeMillis()
+            }
+            var text = formatOcrText(nodes, withCoord, bitmap.width, bitmap.height)
+            // v6.1.0: 带坐标识屏（视觉闭环每轮 observe 走这条）附带可交互控件语义，
+            // 让 AI 面对滚轮/自定义控件时也能"看清"可点的按钮/开关/输入框。
+            // 纯环境信息、限量 24 条，不改任何 system prompt / 缓存前缀。
+            if (withCoord) {
+                val hints = runCatching { collectClickableHints(svc) }.getOrDefault("")
+                if (hints.isNotEmpty()) text += "\n\n" + hints
+            }
             o.put("ok", true)
             o.put("cmd", if (withCoord) "ocr_xy" else "ocr")
             o.put("exit", 0)
@@ -343,6 +683,23 @@ object PhoneControl {
         }.trim()
     }
 
+    /** v6.6: 经 Shizuku 反射通道执行 `input tap x y`，返回是否正常下发。供 tap_text 两路径复用。 */
+    private fun tapAtWithShizuku(x: Int, y: Int): Boolean {
+        val granted = runCatching {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (!granted) return false
+        val cmd = "input tap $x $y"
+        val mm = Shizuku::class.java.getDeclaredMethod(
+            "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java)
+        mm.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val proc = mm.invoke(null, arrayOf("/system/bin/sh", "-c", cmd), null, null) as Process
+        runCatching { proc.outputStream?.close() }
+        runCatching { proc.inputStream.use { it.readBytes() } }
+        return proc.waitFor() == 0
+    }
+
     /**
      * v150: 运行时"点击屏幕文字"——截图 -> OCR -> 用 target 匹配文本块 ->
      * 取匹配框中心 -> Shizuku `input tap`。匹配不到绝不乱点（返回 ok=false + 候选列表）。
@@ -369,6 +726,48 @@ object PhoneControl {
             }
             var keyword = target.replace(Regex("^含|['\"]$"), "").trim()
             if (keyword.isEmpty()) keyword = target
+
+            // v6.6.10: tap_text 命中歧义修复。反馈包 FILE_1797293202575 逐帧坐实：
+            // 删除确认框上"删除此闹钟？"(标题 @529,1687) 与 "删除"(按钮 @540,1887)
+            // 都含关键词"删除"，旧逻辑按 y 排序取第一个 → 点到标题(无效)，AI 反复点
+            // 4 次都删不掉。改为"纯按钮词优先"评分，越像按钮越靠前：
+            //   0=完全等于关键词(纯按钮)  1=短前缀+关键词  2=普通  3=疑问句/长叙述/浮层乱码
+            // 浮层自身文字("决定下一步…、长按后点删除"等长句)天然落到 3、排最后，
+            // 避免点到覆盖在屏幕底部的日志浮层(悬浮窗)而触发急停。Ordinal 仍在同层内按 y 取。
+            fun matchRank(c: String): Int {
+                val s = c.trim()
+                if (s.equals(keyword, ignoreCase = true)) return 0
+                if (s.length <= keyword.length + 2 && s.endsWith(keyword, ignoreCase = true)) return 1
+                if (s.any { it in "？?…。，,." } || s.length > keyword.length + 4) return 3
+                return 2
+            }
+            fun compareMatch(a: ru.queuejw.lumetro.inspire.ScreenContentNode,
+                              b: ru.queuejw.lumetro.inspire.ScreenContentNode): Int {
+                val r = matchRank(a.content ?: "").compareTo(matchRank(b.content ?: ""))
+                if (r != 0) return r
+                val y = (a.bound.top / 40).compareTo(b.bound.top / 40)
+                if (y != 0) return y
+                return a.bound.left.compareTo(b.bound.left)
+            }
+
+            // v6.6: 优先复用 observe 刚做的带坐标 OCR（4s 内），省掉一次截屏+全屏识别。
+            // 只有缓存里命中目标文字才用（screenshot/OCR 都省了）；没命中仍走实时识别，
+            // 保证新弹出的界面/变化后的屏幕不会被旧缓存带偏。
+            val cached = if (System.currentTimeMillis() - lastOcrAt <= OCR_CACHE_TTL_MS) lastOcrNodes else null
+            val cachedSorted = cached?.filter { !it.content.isNullOrBlank() }
+                ?.sortedWith(::compareMatch)
+            val cachedMatch = cachedSorted?.filter { (it.content ?: "").contains(keyword, ignoreCase = true) }
+            if (!cachedMatch.isNullOrEmpty()) {
+                val pick = cachedMatch[(ordinal - 1).coerceIn(0, cachedMatch.size - 1)]
+                o.put("ok", true)
+                o.put("reused_ocr", true)
+                o.put("x", pick.bound.centerX())
+                o.put("y", pick.bound.centerY())
+                o.put("matched", pick.content)
+                val tapped = tapAtWithShizuku(pick.bound.centerX(), pick.bound.centerY())
+                o.put("exit", if (tapped) 0 else -1)
+                return o
+            }
             shot = svc.takeManagedScreenshot()
             if (shot == null) {
                 o.put("ok", false)
@@ -377,11 +776,9 @@ object PhoneControl {
             }
             val bitmap = shot.requireBitmap()
             val nodes = MlKitOcr.detect(bitmap)
-            // 按阅读顺序排序（先 y 后 x），"第一个"才有稳定语义
+            // v6.6.10: 按"纯按钮词优先"排序（见 matchRank），"第一个"才是真按钮而非标题/浮层文字
             val sorted = nodes.filter { !it.content.isNullOrBlank() }
-                .sortedWith(compareBy<ru.queuejw.lumetro.inspire.ScreenContentNode> {
-                    it.bound.top / 40
-                }.thenBy { it.bound.left })
+                .sortedWith(::compareMatch)
             val matched = if (keyword.isEmpty()) sorted else
                 sorted.filter { (it.content ?: "").contains(keyword, ignoreCase = true) }
             if (matched.isEmpty()) {
@@ -394,28 +791,11 @@ object PhoneControl {
             val pick = matched[(ordinal - 1).coerceIn(0, matched.size - 1)]
             val x = pick.bound.centerX()
             val y = pick.bound.centerY()
-            // 用与 execute() 相同的 Shizuku 反射通道执行 input tap
-            val cmd = "input tap $x $y"
-            val granted = runCatching {
-                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-            }.getOrDefault(false)
-            if (!granted) {
-                o.put("ok", false)
-                o.put("error", "Shizuku 尚未授权，无法点击")
-                return o
-            }
-            val mm = Shizuku::class.java.getDeclaredMethod(
-                "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java)
-            mm.isAccessible = true
-            @Suppress("UNCHECKED_CAST")
-            val proc = mm.invoke(null, arrayOf("/system/bin/sh", "-c", cmd), null, null) as Process
-            runCatching { proc.outputStream?.close() }
-            val out = proc.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
-            val code = proc.waitFor()
+            val tapped = tapAtWithShizuku(x, y)
             o.put("ok", true)
-            o.put("cmd", cmd)
-            o.put("exit", code)
-            o.put("out", "已点击「${pick.content}」@$x,$y${out.trim().let { if (it.isEmpty()) "" else " | $it" }}")
+            o.put("cmd", "input tap $x $y")
+            o.put("exit", if (tapped) 0 else -1)
+            o.put("out", "已点击「${pick.content}」@$x,$y")
             o.put("count", matched.size)
         } catch (t: Throwable) {
             o.put("ok", false)

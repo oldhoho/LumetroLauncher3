@@ -38,6 +38,7 @@ import kotlin.math.atan2
 import ru.queuejw.lumetro.components.core.icons.IconLoader
 import ru.queuejw.lumetro.components.core.sidebar.AppListPanel
 import ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings
+import ru.queuejw.lumetro.ai.AiConsoleClient
 import ru.queuejw.lumetro.components.freeze.ShizukuHelper
 import ru.queuejw.lumetro.components.freeform.helper.FreeformHackHelper
 import ru.queuejw.lumetro.components.freeform.util.U
@@ -76,14 +77,14 @@ class WorkbenchOverlay(
     private var appMenuView: View? = null
 private var appMenuParams: WindowManager.LayoutParams? = null
     
-    private val perfLogEnabled = false   // 默认关闭：调试需要时手动改为 true，仅输出 logcat
+    private val perfLogEnabled = true   // v3.2.27: 临时开启，写入 ExternalLogger 便于实机追踪 AI 窗链路
 
 private fun perfLog(message: String) {
     if (!perfLogEnabled) return
     val timestamp = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.getDefault()).format(java.util.Date())
     val logMessage = "[$timestamp] $message"
     Log.d("WorkbenchOverlay_Perf", logMessage)
-    // 日志仅保留在 logcat；不再写入公共 Downloads
+    try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log("BenchPerf", message) } catch (_: Throwable) {}
 }
 
     private var overlayViewRef: WeakReference<FrameLayout>? = null
@@ -107,6 +108,8 @@ private fun perfLog(message: String) {
     private var isContainerInitialized = false
 
     private var isAppsPanelShowing = false
+    /** v3.2.18: 竖屏用原生 AI 窗取代九键面板；横屏保留九键 */
+    private var portraitAiMode = true
     private var landscapeOverlay: LandscapeWorkbenchOverlay? = null
 
     private val keycapStates = HashMap<Int, android.graphics.drawable.Drawable.ConstantState?>()
@@ -793,6 +796,32 @@ if (isDimOverlayShowing) {
         perfLog("WorkbenchOverlay init END: ${System.currentTimeMillis() - initStart}ms")
 
         preCreateAppListPanel()
+        // v6.7.4: appQuerySink 常驻注册——主页直达后不再经过 showAppsList()，
+        // 原唯一注册点失效导致搜索框字母 T9 匹配失灵。此处随浮层初始化幂等注册，
+        // 无论从哪个入口进主页都有效。
+        registerAppQuerySink()
+    }
+
+    /**
+     * v6.7.4: 幂等注册拼音回传 sink。
+     * init 块常驻调用 + showAppsList 分支复用，确保唯一逻辑源，避免两处漂移。
+     * 输入字母 → 转发给预创建面板做 T9 匹配；空串 → 工作台复位。
+     */
+    private fun registerAppQuerySink() {
+        try {
+            AiConsoleClient.init(context)
+            AiConsoleClient.appQuerySink = { q ->
+                isSearchMode = q.isNotEmpty()
+                preCreatedAppListPanel?.matchAppsFromAiQuery(q)
+                // v5.4: 本地搜索清空输入框 → 工作台真正复位（分页归零 + 恢复常驻应用槽位）。
+                if (q.isEmpty()) resetWorkbench()
+            }
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "AppQuery", "registerAppQuerySink: registered (常驻)")
+        } catch (e: Throwable) {
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "AppQuery", "registerAppQuerySink FAILED: ${e.message}")
+        }
     }
 
     private fun hideWorkbenchOnScreenOff() {
@@ -859,7 +888,7 @@ cachedAppsHash = apps.hashCode()
             val intent = Intent(context, WorkbenchSettingsActivity::class.java)
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
-            hideAppsList()
+            hideTransientOverlays()
         } catch (e: Exception) {
             Toast.makeText(context, "无法打开设置", Toast.LENGTH_SHORT).show()
         }
@@ -910,16 +939,25 @@ cachedAppsHash = apps.hashCode()
             show()
         }
     },
-    onKeyLongPress = { digit ->
-        showKeyBindingDialog(digit)
-    },
+    // v4.5: 九键长按快捷已移除（能力迁至本地搜索「快捷」栏）。
+    onKeyLongPress = null,
     overlayContext = service,
     onHideWorkbench = { hide() },
     onPowerSaveRequested = {
     showDimOverlay()
-}
+},
+    // v3.2.18: 竖屏用原生 AI 窗取代九键面板
+    useAiWindow = true,
+    onAiAppQuery = { q ->
+        // 输入即进入搜索模式；匹配为零（空串）时恢复工作台常驻应用
+        isSearchMode = q.isNotEmpty()
+        preCreatedAppListPanel?.matchAppsFromAiQuery(q)
+        // v5.4: 清空输入框 → 工作台复位（分页归零 + 恢复默认槽位）
+        if (q.isEmpty()) resetWorkbench()
+    },
+    aiWindowBoundsProvider = { computeAiWindowBounds() }
 )
-                
+
 
                 val view = panel.createView()
                 perfLog("preCreateAppListPanel: created view in ${System.currentTimeMillis() - createStart}ms")
@@ -1245,6 +1283,28 @@ fun showAppsList() {
     animateSlotsOnNextRefresh = true
     perfLog("showAppsList START")
 
+    // v3.2.30: 竖屏 AI 栏启动全屏 Web 对话 Activity（Activity 窗口天然有 IME token，
+    // 键盘回避交给系统 adjustResize）。工作台是 TYPE_ACCESSIBILITY_OVERLAY 底部一条，
+    // 与 Activity 不冲突 —— 保持常驻，用作拼音字母的实时 T9 应用匹配显示。
+    if (portraitAiMode) {
+        ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+            "BenchPerf", "showAppsList AI branch: launch WebConsoleActivity")
+        // v6.7.4: 复用常驻注册方法（init 块已注册，此处幂等再确认），
+        // 拼音回传 sink 统一在此方法内定义，不再各写一份。
+        registerAppQuerySink()
+        try {
+            // 不再 suspend/hide 工作台：底部浮层不抢焦点、不挡 Activity，保持常驻显示匹配结果。
+            val intent = android.content.Intent(context,
+                ru.queuejw.lumetro.web.WebConsoleActivity::class.java)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+        } catch (e: Throwable) {
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "BenchPerf", "launch AI Activity failed: ${e.message}")
+        }
+        return
+    }
+
     if (isAppsPanelShowing) {
         hideAppsList()
         return
@@ -1323,6 +1383,27 @@ fun showAppsList() {
         } else {
             WindowManager.LayoutParams.TYPE_SYSTEM_OVERLAY
         }
+    }
+
+    /** v3.2.18: AI 窗取代九键面板，沿用同一套面板尺寸/位置参数（宽/高比 + 垂直偏移）。 */
+    private fun computeAiWindowBounds(): android.graphics.Rect {
+        val sw = context.resources.displayMetrics.widthPixels
+        val sh = context.resources.displayMetrics.heightPixels
+        val widthRatio = settings.appListWidthRatio.coerceIn(0.5f, 1.0f)
+        // v3.2.21: 上限从 2.0 压到 1.0，窗口不得高于可用区，避免盖住底部手势条
+        val heightRatio = settings.appListHeightRatio.coerceIn(0.1f, 1.0f)
+        val verticalOffset = settings.appListVerticalOffset.coerceIn(-400, 400).dpToPx()
+        val appsWidth = (sw * widthRatio).toInt()
+        val workbenchHeight = settings.height.dpToPx()
+        // 底部给系统手势条留安全区（约 32dp），窗口底边不得超过它
+        val gestureSafeBottom = sh - 32.dpToPx()
+        val availableHeight = (gestureSafeBottom - workbenchHeight).coerceAtLeast(1)
+        val appsHeight = (availableHeight * heightRatio).toInt().coerceAtLeast(1)
+        val topMargin = ((availableHeight - appsHeight) / 2) + verticalOffset
+        val left = ((sw - appsWidth) / 2).coerceAtLeast(0)
+        // top 上限钳制：窗口底边不越过手势安全区
+        val top = topMargin.coerceIn(0, (gestureSafeBottom - appsHeight).coerceAtLeast(0))
+        return android.graphics.Rect(left, top, left + appsWidth, top + appsHeight)
     }
 
     private fun showPreCreatedAppList() {
@@ -1544,7 +1625,7 @@ if (snapFB.isEmpty()) {
             val intent = Intent(context, WorkbenchSettingsActivity::class.java)
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
-            hideAppsList()
+            hideTransientOverlays()
         } catch (e: Exception) {
             Toast.makeText(context, "无法打开设置", Toast.LENGTH_SHORT).show()
         }
@@ -1595,14 +1676,21 @@ if (snapFB.isEmpty()) {
             show()
         }
     },
-    onKeyLongPress = { digit ->
-        showKeyBindingDialog(digit)
-    },
+    // v4.5: 九键长按快捷已移除（能力迁至本地搜索「快捷」栏）。
+    onKeyLongPress = null,
     overlayContext = service,
     onHideWorkbench = { hide() },
     onPowerSaveRequested = {
     showDimOverlay()
-}
+},
+    useAiWindow = true,
+    onAiAppQuery = { q ->
+        isSearchMode = q.isNotEmpty()
+        preCreatedAppListPanel?.matchAppsFromAiQuery(q)
+        // v5.4: 清空输入框 → 工作台复位（分页归零 + 恢复默认槽位）
+        if (q.isEmpty()) resetWorkbench()
+    },
+    aiWindowBoundsProvider = { computeAiWindowBounds() }
 )
             preCreatedAppListPanel = panel
 
@@ -1658,6 +1746,17 @@ if (snapFB.isEmpty()) {
         }
     }
 
+    /**
+     * 跳上层 Activity（设置/Web/控制台）前收起所有瞬时浮层。
+     * 竖屏 AI 窗是独立浮窗、不走 isAppsPanelShowing，必须显式隐藏；
+     * 运行日志浮层与 AI 窗会盖在新开的 Activity 上，一并收起。
+     */
+    private fun hideTransientOverlays() {
+        runCatching { preCreatedAppListPanel?.hideAiWindow() }
+        runCatching { hideAppsList() }
+        runCatching { ru.queuejw.lumetro.components.core.ai.AiLogOverlay.hideActive() }
+    }
+
     fun hideAppsList() {
         perfLog("hideAppsList")
         if (!isAppsPanelShowing) return
@@ -1695,6 +1794,24 @@ if (snapFB.isEmpty()) {
     }
 
     fun toggleAppsList() {
+        // v3.2.18: 竖屏——九键面板已被原生 AI 窗取代，toggle AI 窗；横屏仍走九键面板。
+        if (portraitAiMode) {
+            val panel = preCreatedAppListPanel
+            if (panel?.isAiWindowVisible() == true) {
+                panel.hideAiWindow()
+                // 收起 AI 窗后清空匹配、恢复工作台常驻应用
+                isSearchMode = false
+                appSlots.clear()
+                appSlots.addAll(workbenchAppSlots)
+                currentPage = 0
+                refreshAppSlots()
+                updatePageIndicator()
+            } else {
+                AiConsoleClient.init(context)
+                panel?.showAiWindow()
+            }
+            return
+        }
         if (isAppsPanelShowing) {
             hideAppsList()
         } else {
@@ -1823,6 +1940,10 @@ private inner class GestureContainer(
     override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
         when (event.action) {
             MotionEvent.ACTION_DOWN -> {
+                // 工作台被触摸 = AI 窗外的操作，主动收起 AI 窗
+                // （工作台是更高层的 ACCESSIBILITY_OVERLAY，AI 窗收不到外部触摸）
+                ru.queuejw.lumetro.ai.NativeAiChatWindow.hideActive()
+                ru.queuejw.lumetro.web.WebAiChatWindow.hideActive()
                 touchStartX = event.x
                 touchStartY = event.y
                 touchStartRawX = event.rawX
@@ -2292,7 +2413,36 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
         setOnClickListener {
             when (currentMode) {
                 Mode.NORMAL -> {
-                    if (packageName.isNotEmpty()) {
+                    // v5.0: 字母匹配命中的快捷/任务虚拟项分流（不按包名启动应用）
+                    if (packageName.startsWith("cxsc:")) {
+                        val digit = packageName.substringAfter("cxsc:")
+                        val binding = ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings
+                            .getInstance(context).getBinding(digit)
+                        if (binding.type == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK) {
+                            // 任务回放：交给 Activity 弹窗（纯本地、零 token）
+                            try {
+                                context.startActivity(
+                                    android.content.Intent(context, ru.queuejw.lumetro.web.WebConsoleActivity::class.java)
+                                        .putExtra("cx_replay_task", binding.value)
+                                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                )
+                            } catch (e: Exception) {}
+                        } else {
+                            ru.queuejw.lumetro.components.core.sidebar.AppListPanel.Companion
+                                .executeBindingForShortcut(context, binding)
+                        }
+                        resetWorkbench()
+                    } else if (packageName.startsWith("cxtask:")) {
+                        val taskId = packageName.substringAfter("cxtask:")
+                        try {
+                            context.startActivity(
+                                android.content.Intent(context, ru.queuejw.lumetro.web.WebConsoleActivity::class.java)
+                                    .putExtra("cx_replay_task", taskId)
+                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            )
+                        } catch (e: Exception) {}
+                        resetWorkbench()
+                    } else if (packageName.isNotEmpty()) {
                         if (isFrozen) {
                             unfreezeApp(packageName, appName)
                         } else {
@@ -2523,7 +2673,10 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
             setOnClickListener {
                 when (currentMode) {
                     Mode.NORMAL -> {
-                        showAppsList()
+                        // v6.7.2: 原「搜索」按钮改为主页键——点击回主页默认快捷界面。
+                        // performHome() 触发系统 HOME（v6.7.1 起主页=全屏 AI 窗）并
+                        // resetWorkbench() 复位工作台到默认快捷界面（分页归零+恢复常驻应用）。
+                        performHome()
                     }
                     Mode.ADD -> {
                         currentMode = Mode.NORMAL
@@ -2559,16 +2712,16 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
 
         when (currentMode) {
             Mode.NORMAL -> {
-                // 搜索按钮恢复原始直显样式：不套裁切窗口，按图标大小等比显示
+                // v6.7.2: 主页键——不套裁切窗口，按图标大小等比显示（沿用原搜索按钮样式）
                 val size = style.workbenchIconSizeDp.dpToPx()
                 item.addView(ImageView(context).apply {
-                    setImageDrawable(searchIconDrawable())
+                    setImageDrawable(homeIconDrawable())
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     layoutParams = LinearLayout.LayoutParams(size, size)
                 })
 
                 val nameView = TextView(context).apply {
-                    text = "搜索"
+                    text = "主页"
                     textSize = style.workbenchNameTextSizeSp.toFloat()
                     setTextColor(WorkbenchStyle.colorOf(style.workbenchNameColor))
                     gravity = Gravity.CENTER
@@ -2648,6 +2801,19 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
     } catch (e: Exception) {
         Log.e(TAG, "searchIconDrawable failed", e)
         context.getDrawable(android.R.drawable.ic_menu_recent_history)
+    }
+
+    /** v6.7.2: 主页键图标——系统 home 图标（@hide，按名字动态取，避免编译期 R 引用），
+     *  染色跟随工作台文字色；取不到时回退到当前应用的启动器图标。 */
+    private fun homeIconDrawable(): Drawable? = try {
+        val resId = context.resources.getIdentifier("ic_menu_home", "drawable", "android")
+        val d = if (resId != 0) context.getDrawable(resId)
+                else context.packageManager.getApplicationIcon(context.packageName)
+        try { d?.setTint(WorkbenchStyle.colorOf(style.workbenchNameColor)) } catch (_: Throwable) {}
+        d
+    } catch (e: Exception) {
+        Log.e(TAG, "homeIconDrawable failed", e)
+        try { context.packageManager.getApplicationIcon(context.packageName) } catch (_: Throwable) { null }
     }
 
     private val keyBindings = KeyboardKeyBindings.getInstance(context)

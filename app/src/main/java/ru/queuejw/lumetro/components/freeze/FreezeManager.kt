@@ -59,6 +59,29 @@ object FreezeManager {
         }
     }
 
+    /**
+     * v6.0: 快捷启动应用前先解冻（若被冻结）。用系统真实状态判断，只解冻真正被冻的。
+     * Shizuku 未就绪或解冻失败不抛异常——调用方仍继续尝试拉起（可能本就没冻结，
+     * 或 intent 仍可取）。与 PhoneControl.ensureUnfrozen 语义一致，供快捷栏复用。
+     * @return 是否解冻成功或本就不需要解冻；false 仅表示"仍需尝试，但解冻这一步没成功"。
+     */
+    fun ensureUnfrozenForLaunch(context: Context, pkg: String): Boolean {
+        return try {
+            if (!isActuallyFrozen(context, pkg)) return true
+            val sh = ShizukuHelper.getInstance()
+            if (!sh.isReady()) return false
+            val ok = sh.unfreezeApp(pkg)
+            if (ok) setFrozen(context, pkg, false)
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "FreezeManager", "shortcut unfreeze $pkg -> $ok")
+            ok
+        } catch (t: Throwable) {
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "FreezeManager", "shortcut unfreeze $pkg skip: ${t.message}")
+            false
+        }
+    }
+
     fun getHiddenList(context: Context): List<String> {
         val prefs = context.getSharedPreferences("freeze", Context.MODE_PRIVATE)
         val json = prefs.getString("hidden_apps", "[]") ?: "[]"

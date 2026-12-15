@@ -134,6 +134,18 @@ SEC_PERSONA_BUDGET = 1200   # chars of the compiled 助手画像 injected per tu
 SEC_HUMAN_BUDGET = 1200     # chars of the compiled 用户档案 injected per turn
 SEC_WORKLOG_KEEP_DAYS = 30  # compile reads at most this many recent daily logs
 SEC_COMPILE_THRESHOLD = 8   # default: suggest recompile after N new log entries
+# v6.7.3: background AUTO-compile. NOTE (a major long-term fact the assistant
+# was told to remember) compiles right away; ordinary LOG entries compile once
+# pending reaches SEC_COMPILE_THRESHOLD. Runs in a daemon thread so the current
+# chat turn never blocks. Debounced + locked so a burst of markers compiles once.
+# Master switch lives in secretary meta.json ("auto_compile", default True), so
+# it can be turned off without touching code. Cache red line is safe: compile
+# only rewrites persona/human/meta artefacts; the in-flight session's frozen
+# system prefix is byte-unchanged and only NEW sessions seed the new profile.
+SEC_AUTO_COMPILE_DEFAULT = True
+SEC_AUTO_COOLDOWN = 20      # min seconds between two auto-compiles (debounce)
+_SEC_AUTO_LOCK = threading.Lock()
+_SEC_AUTO_LAST = {"t": 0.0}  # last auto-compile start, monotonic wall clock
 SEC_LOG_OPEN, SEC_LOG_CLOSE = "⟦LOG⟧", "⟦/LOG⟧"
 SEC_NOTE_OPEN, SEC_NOTE_CLOSE = "⟦NOTE⟧", "⟦/NOTE⟧"
 # Fixed contract appended to the system prompt: tells the model WHEN to emit
@@ -742,6 +754,77 @@ def sense_submit(arg):
     return tid
 
 
+def alarm_submit(arg):
+    """v6.4: queue a system alarm intent (SET_ALARM / SET_TIMER) action.
+
+    Mirrors sense_submit/tap_text_submit: independent of device_submit so the
+    byte-frozen device_validate/DEVICE_ACTIONS stay untouched (cache red line).
+    Native PhoneControl.execute('alarm') parses the time from `arg` (reusing
+    its proven parseClockTime/parseDurationSeconds) and issues a standard
+    ACTION_SET_ALARM / ACTION_SET_TIMER intent with HOUR/MINUTES extras, but
+    NO SKIP_UI (vivo ROM ignores silent writes -- proven in v6.1.0 history).
+    It lands on the correct system alarm-edit UI pre-filled with the time;
+    the user or the vision loop confirms/saves. No shell, no model, zero token.
+    """
+    global DEVICE_GEN
+    arg = (arg or "").strip()[:200]
+    log("DEVICE ALARM: " + arg[:80])
+    tid = secrets.token_hex(8)
+    now = time.time()
+    with DEVICE_LOCK:
+        while DEVICE_Q and DEVICE_Q[0]["deadline"] < now:
+            DEVICE_Q.popleft()
+        for k in [k for k, v in DEVICE_RESULTS.items() if v.get("ts", 0) + DEVICE_TTL < now]:
+            DEVICE_RESULTS.pop(k, None)
+        DEVICE_Q.append({"id": tid, "action": "alarm", "arg": arg,
+                         "deadline": now + DEVICE_TTL, "ts": now,
+                         "gen": DEVICE_GEN})
+    try:
+        os.makedirs(DEVICE_DIR, exist_ok=True)
+        req = os.path.join(DEVICE_DIR, "submit.json")
+        tmp = req + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"id": tid, "action": "alarm", "arg": arg, "ts": now}, f)
+        os.replace(tmp, req)
+    except OSError:
+        pass
+    return tid
+
+
+# v6.4: 入口层显式意图识别——只识别"设置/新建闹钟/闹铃/计时器"这类明确意图，
+# 且要求带动作动词（设/定/新建/加），动词与"闹钟"间允许时间等修饰语，但用排除词
+# 挡掉"设了哪些闹钟/闹钟设置在哪/看看闹钟"这类查询，不误伤"打开时钟"等普通指令。
+# 命中即走 SET_ALARM/SET_TIMER 标准 intent 直达，跳过 LLM（0 token）。
+# 与 v6.1.0 被撤掉的"底层偷偷改写 openapp"本质不同：那层改写了 AI 已决定的意图，
+# 这里是在 AI 之前就识别用户明确意图、不经过 AI，所以不存在意图错配。
+# 动词 + (量词/时间修饰 <=14 字) + 目标词
+_SET_ALARM_INTENT_RE = re.compile(
+    r"(?:设|定|新建|添加|加|创建)\s*(?:一个|个|一下)?\s*"
+    r"[\u4e00-\u9fff0-9:：点分半时后到早晚上午下午凌晨夜里]{0,14}?"
+    r"(?:闹钟|闹铃)")
+_SET_TIMER_INTENT_RE = re.compile(
+    r"(?:设|定|新建|添加|加|创建|开)\s*(?:一个|个|一下)?\s*"
+    r"[\u4e00-\u9fff0-9]{0,14}?(?:倒计时|计时器|定时器)")
+# 查询/疑问特征：命中任一个就不当"设置意图"，交给 AI 正常处理。
+_INTENT_QUERY_RE = re.compile(
+    r"哪些|几个|有没有|哪里|在哪|怎么|如何|查询|查看|看看|删|取消|关闭|关掉|列表|记录")
+
+
+def detect_system_intent(prompt):
+    """v6.4: 返回 ('alarm'|'timer', arg) 若指令是明确的设闹钟/计时意图，否则 None。
+    arg 传完整原话给 native 层复用 parseClockTime/parseDurationSeconds 解析时间。
+    保守优先：宁可漏（交给 AI 正常编排）也不误伤普通指令。
+    """
+    s = str(prompt or "").strip()
+    if not s or len(s) > 120 or _INTENT_QUERY_RE.search(s):
+        return None
+    if _SET_ALARM_INTENT_RE.search(s):
+        return ("alarm", s[:120])
+    if _SET_TIMER_INTENT_RE.search(s):
+        return ("timer", s[:120])
+    return None
+
+
 def tap_text_submit(target):
     """v150: queue a runtime 'find text on screen and tap its center' action.
 
@@ -853,7 +936,16 @@ def clean_ocr_screen(text, limit=6000):
                 content in _OCR_DOCK_NAMES
                 or content.startswith(_OCR_DOCK_AI_PREFIXES))):
             continue
-        if _OCR_STATUS_RE.match(content):
+        # v6.6.9: HH:MM 时钟只在顶部状态栏区(y<status_y)当状态栏删。
+        # 根因(反馈包 12-15 07:46 逐帧坐实): 首次无坐标识屏能看到 13:00(232/234行),
+        # 但 observe 带坐标识屏里所有时间数字(08:30/09:00/13:00)被这条正则当状态栏
+        # 时钟无差别删掉——只剩"仅一次/示例"等副标题, AI 拿不到闹钟时间坐标,
+        # 只能盲滚、无从长按删除。带坐标且不在顶部 -> 是页面内容(闹钟时间), 保留。
+        # 无坐标编号列表维持原样删除。纯本地、零 token、不碰 system 前缀/缓存。
+        if re.match(r"^\d{1,2}:\d{2}(?::\d{2})?$", content):
+            if y is None or (status_y and y < status_y):
+                continue
+        elif _OCR_STATUS_RE.match(content):
             continue
         # status-bar / OCR glyph garbage: single ASCII letter/digit fragments
         # (Q, M, V, 0) and "口X"-style icon misreads.
@@ -905,6 +997,7 @@ action（status=finish 时填 "none"）：
 - openapp：按包名打开应用，arg=包名（如 tv.danmaku.bili）。已知别名优先用 appsearch
 - tap_text：点击屏幕上这段文字，arg=屏幕OCR里真实出现的一整段文字，系统自动定位并点其中心
 - tap：点击坐标，arg="x y"（tap_text 找不到时兜底）
+- swipe：滑动，arg="x1 y1 x2 y2"（可选第5个数=毫秒）。滚轮/时间选择器/滑块/可滚动列表用 swipe 滚动：从下往上滑数值增大、从上往下滑减小。不要反复 tap_text 点滚轮数字，那样选不中。
 - key：按键，arg=BACK/HOME/ENTER
 - wait：等待页面加载，arg=毫秒(800~2000)
 - text：输入文字，arg=要输入的文字
@@ -913,18 +1006,44 @@ action（status=finish 时填 "none"）：
 规则：
 1. 不要要求"看一眼/确认/再看一下"——系统每步后已自动把新屏幕给你，直接根据它决策。
 2. 要打开应用+搜索，一步用 appsearch，别自己拼"打开→点框→输入"，也别重复搜索同一关键词。
+   2b. 屏幕上的滚轮/时间选择器/滑块要用 swipe 滑动（arg="x1 y1 x2 y2"，起点→终点）；参考【可交互控件】里标 Scrollable 的坐标。反复 tap_text 点滚轮数字不会改变数值，只会原地打转。
 3. 用户说"第一个/某条搜索结果"，就从屏幕文字里挑出那一条的真实标题，用 tap_text 点它；绝不写"第一个搜索结果"这种抽象词。
 4. 每完成一次点击/输入，系统会自动看一眼新屏幕并给你，直接根据它判断下一步，不要再说"我先确认一下"。
 5. 如果页面与预期相差很大，用 key BACK 返回；系统会自动看屏，最多重试 2 次。
 6. 【最重要】区分"结果列表页"和"内容详情页"：满屏是标题/卡片/分类标签的列表只是入口，还没进入目标内容，此时要点进一条具体条目而不是 finish。判断依据是屏幕实际呈现的状态，不要死记某个应用的固定文案——不同应用的播放/详情界面各不相同。
 7. 只有【真正进入目标状态】才 status=finish：以屏幕实际显示为准（如已进入单个内容并开始呈现、有播放进度/控制栏，或目标内容已打开可正常使用）。仍在列表/搜索结果页时不要 finish，先点进一条。
 8. 点进一条后通常会自动加载或播放，不要重复点同一个标题/封面；按新屏幕的实际文字决定下一步。确实做不到才 finish 并说明卡在哪。
-9. say 永远是人话，不要暴露坐标数字或 JSON。"""
+9. say 永远是人话，不要暴露坐标数字或 JSON。
+10. 【系统感知模块 sense（可选）】当屏幕文字不足以判断真实状态时（例如是否真的在播放/暂停、当前前台应用、时间、亮度、电量、音量、Wi-Fi），可输出 action=sense 主动读取系统参数，arg 填需要的项（media/time/brightness/battery/volume/wifi/foreground，逗号分隔，或 all）。判断播放状态时尤其推荐先 sense media：系统媒体通知能可靠区分"正在播放"与"停在搜索/详情页"，比屏幕文字准。读取结果会出现在下一步的历史里。"""
 
 # 分步闭环里允许的动作白名单（与 AGENT_DECIDE_PROMPT 保持一致）。
 # v152: ocr removed -- the loop auto-observes after every step; asking the model
 # to "ocr" only spun in place (4 of 10 steps). System prefix text stays fixed.
-AGENT_ACTIONS = ("appsearch", "openapp", "tap_text", "tap", "key", "wait", "text", "sense", "none")
+AGENT_ACTIONS = ("appsearch", "openapp", "tap_text", "tap", "swipe", "key", "wait", "text", "sense", "none")
+
+# v6.1.9: 失败原因提取。DeviceBridge 把 monkey/am 的真实失败原因写进 out
+# (如 "No activities found to run, monkey aborted")，而 err 常是参数回显
+# (如 "args: [-p, ...] arg: -p")。旧闭环只把 err 写进 history -> AI 看到的是
+# 一堆参数回显，看不懂"这个包打不开"，于是反复重试同一动作。这里从 out/err
+# 里挑出人话原因，纯本地字符串处理、零 token、不碰任何 system 前缀。
+def _device_fail_hint(out, err):
+    t = str(out or "")
+    low = t.lower()
+    if "no activities found" in low or "unable to find activity" in low:
+        return "无桌面启动入口(包名起不来)，换一个包"
+    if "permission denial" in low or "permission denied" in low:
+        return "权限不足"
+    if "not found" in low or "no such" in low or "does not exist" in low:
+        return "目标不存在"
+    if "timed out" in low or "timeout" in low:
+        return "执行超时"
+    if "cannot find" in low or "unable to" in low and "intent" in low:
+        return "无法解析目标"
+    # out 无明确原因时，取 err 里非参数回显的部分；err 是 "args:[...]" 回显则丢弃
+    e = str(err or "").strip()
+    if e.startswith("args:") or e.startswith("arg:") or ("args: [" in e and "arg:" in e):
+        return "执行失败(无明确原因)，建议换策略"
+    return scrub(e)[:60] if e else "执行失败"
 
 # v153: 播放成功的强信号。B站播放页会出现"已为您定位至00:19"（带进度时间戳），
 # 比模型自报 status=finish 可靠。用于每一步 observe 后的就地成功检测。
@@ -958,6 +1077,169 @@ def screen_has_playback(text):
     has_episode = (("合集" in s and re.search(r"-\s*\d+\s*@", s) is not None)
                    or re.search(r"第\s*\d+\s*集", s) is not None)
     return bool(has_danmu and (has_engage or has_episode))
+
+
+# ---- v6.5 通用目标达成校验（零 token、纯本地规则）----
+# 核心不是"确认任意任务已完成"（那需要模型判断），而是可靠地识别"明确还没做完"
+# 的硬信号，拦住 AI 停在搜索页/列表页就报 finish 的假成功。中文无空格分词，
+# 按词抽实体极易误判（整串粘连），故不用实体匹配；只靠两类高可靠信号：
+# 媒体/屏幕强信号=达成，搜索/列表中间态=未达成，其余=unknown 交现有逻辑，不误伤。
+# 零 token、不调用模型、不改任何 system 前缀。
+
+# 明确的"中间态"页面特征：停在这些页面就说明还没进入目标内容。
+# 只收几乎不会出现在"内容详情页"的长词，避免误伤（如"综合/番剧/直播"三标签
+# 同屏才总线判定，单独"直播"也可能是正在看直播的终态）。
+_GOAL_TRANSIENT_HINT = (
+    "搜索结果", "相关搜索", "大家都在搜", "搜索发现", "猜你想搜", "为你推荐",
+    "全部结果", "搜索历史", "历史搜索", "热门歌曲", "综合 番剧 直播",
+)
+
+
+def goal_achieved(goal, screen, media_playing=False, confirm_seen=False):
+    """通用达成校验三态：achieved / not_yet / unknown。
+
+    - achieved：系统媒体确认在播，或屏幕出现播放成功强信号。
+    - not_yet：明确停在搜索/列表中间态（硬信号），还没进入目标内容。
+    - unknown：无可靠证据（既无强信号也无中间态特征），交给现有逻辑，不误伤。
+    零 token、不调用模型、不改任何 system 前缀。
+    """
+    s = str(screen or "")
+    if not s.strip():
+        return "unknown", "屏幕为空"
+    if media_playing or screen_has_playback(s):
+        return "achieved", "系统媒体/屏幕确认进入目标内容"
+    # v6.6.7: 删除类任务专项校验（零 token、纯本地、不碰 system 前缀/缓存）。
+    # 根因（反馈包 12-15 00:00 逐帧坐实）：删除闹钟两次都没删掉却报 finish，
+    # 旧 goal_achieved 只认播放信号与播放搜索中间态，对闹钟列表返回 unknown→
+    # 直接放行→归档"成功"(failed=false)，用户看到 ✅已完成 但闹钟还在——
+    # 比退出码1更恶劣的假成功。删除类必须有明确删除成功证据才算达成。
+    try:
+        _is_delete = bool(_DELETE_INTENT_RE.search(goal))
+    except Exception:
+        _is_delete = False
+    if _is_delete:
+        _ok_mark = [h for h in ("已删除", "删除成功", "已移除", "移除成功", "删除完成") if h in s]
+        if _ok_mark:
+            return "achieved", "屏幕确认删除成功(%s)" % _ok_mark[0]
+        # v6.6.10: vivo 等机型删掉闹钟后只是确认框消失、回到列表，并无"已删除"字样。
+        # 若本轮曾见过删除确认框、现在确认框已消失，且目标时间已从屏幕移除，
+        # 判定删除成功——否则修好点击也会被旧校验误判失败。confirm_seen 由闭环本地
+        # 维护(零 token)，纯本地规则不动 system 前缀/缓存。
+        if confirm_seen and "删除此闹钟" not in s:
+            import re as _re
+            _targets = set()
+            for hh, mm in _re.findall(r"(\d{1,2})[:：](\d{2})", goal):
+                _targets.add("%d:%s" % (int(hh), mm))
+            # 中文"下午一点"等 -> 13:00（复用已有的 _cn_time_hint 若可用）
+            try:
+                _hint = _cn_time_hint(goal)
+                if _hint:
+                    _targets |= set(_re.findall(r"\d{1,2}:\d{2}", _hint))
+            except Exception:
+                pass
+            _still = [t for t in _targets if t in s]
+            if _targets and not _still:
+                return "achieved", "删除确认框已消失且目标时间已从列表移除"
+        return "not_yet", "未见删除成功确认，目标列表仍在屏幕（需滚动找到目标项、长按弹出菜单并点删除）"
+    transient = [h for h in _GOAL_TRANSIENT_HINT if h in s]
+    if transient:
+        return "not_yet", "仍在搜索/列表页(%s)，未进入目标内容" % "/".join(transient[:2])
+    return "unknown", "无达成强信号也无中间态特征，交现有逻辑"
+
+
+# v6.6.3: 中文时间→24小时制换算提示。根因——用户说"删除下午一点的闹钟"，
+# goal 原样注入后 AI 拿"下午一点"去匹配 vivo 列表里的"13:00"，永远匹配不到、
+# 反复 swipe/tap 原地打转。设闹钟直达分支由 native 解析时间（HOUR 13），但删除
+# 走视觉闭环、拿不到这个结果。这里在 user 段的目标后补一条本地换算提示，
+# 让 AI 知道"下午一点=13:00"。纯本地正则、零 token、不碰 system 前缀/缓存前缀；
+# 普通任务无时间词时返回空串、一个字都不加。
+_CN_NUM = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+           "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _cn_hour_tok(s):
+    """把一段中文/阿拉伯小时文本转成 0-23 整数，失败返回 None。"""
+    s = (s or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        h = int(s)
+        return h if 0 <= h <= 23 else None
+    # 十/十一/十二…十九，二十/二十一…二十三
+    if s.startswith("十"):
+        rest = s[1:]
+        return 10 + (_CN_NUM.get(rest, 0) if rest else 0)
+    if "十" in s:
+        a, _, b = s.partition("十")
+        tens = _CN_NUM.get(a, 0)
+        return tens * 10 + (_CN_NUM.get(b, 0) if b else 0)
+    return _CN_NUM.get(s)
+
+
+def _cn_time_hint(goal):
+    """从目标里识别中文时段+时间，返回 24 小时制换算提示；没有则返回 ''。"""
+    s = str(goal or "")
+    if not s:
+        return ""
+    # 时段词（可选）+ 小时（中文或数字）+ (点|时) + 可选(半|N分)
+    pat = re.compile(
+        r"(凌晨|清晨|早上|早晨|上午|中午|午后|下午|傍晚|晚上|夜里|夜晚)?"
+        r"([零〇一二两三四五六七八九十]{1,3}|[0-9]{1,2})"
+        r"[点时]\s*(半|[零〇一二两三四五六七八九十]{1,3}分|[0-9]{1,2}分)?")
+    out = []
+    seen = set()
+    for m in pat.finditer(s):
+        period, htok, mtok = m.group(1), m.group(2), m.group(3)
+        h = _cn_hour_tok(htok)
+        if h is None:
+            continue
+        # 12小时制时段换算
+        if period in ("下午", "傍晚", "晚上", "夜里", "夜晚", "午后") and h < 12:
+            h += 12
+        elif period in ("凌晨",) and h == 12:
+            h = 0
+        # 中午12/午夜0 保持；无时段词的数字按字面（列表多为24小时制）
+        minute = 0
+        if mtok == "半":
+            minute = 30
+        elif mtok and mtok.endswith("分"):
+            mv = mtok[:-1]
+            minute = _cn_hour_tok(mv) or 0   # 复用同一解析，正确支持 十/十五/二十 等
+            if minute > 59:
+                minute = 0
+        key = (h, minute)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append("%02d:%02d" % (h, minute))
+    if not out:
+        return ""
+    return "（时间换算：%s；界面若用24小时制请据此匹配，勿只按中文找）" % "、".join(out[:3])
+
+
+# v6.6.4: 删除列表项类任务的操作提示（user 段注入，不碰 system 前缀/缓存）。
+# 背景：安卓删除闹钟/日程/提醒/收藏等列表项普遍靠【长按】弹出删除菜单，但
+# AGENT_ACTIONS 白名单没有 long_press，提示词也只教了 swipe 滚动——AI 就算
+# 推理出"该长按"也无动作可用。实际上 native swipe 支持原地长按：arg 写成
+# "x y x y 2000"（起点=终点、第5个数=毫秒）→ input swipe x y x y 2000，
+# View 上停留需足够时长（vivo 等机型 >1.2s 才稳），给足 2000ms 才触发 onLongClick。这里把这条隐藏能力 + 设备 OS 信息
+# 在删除类任务时喂给 AI。普通任务恒返回 ''，零 token、零 user 段噪音。
+_DELETE_INTENT_RE = re.compile(r"删除|移除|删掉|取消.{0,6}(闹钟|提醒|日程|日历|事件|定时)|清除")
+_DEVICE_HINT = "（本机环境：Android 手机。删除列表项一般需长按该项才弹出删除菜单。）"
+
+
+def _delete_op_hint(goal):
+    """删除类任务返回长按/设备操作提示；否则返回 ''（普通任务零影响）。"""
+    s = str(goal or "")
+    if not s or not _DELETE_INTENT_RE.search(s):
+        return ""
+    return (_DEVICE_HINT +
+            "若目标时间不在当前屏幕，先用 swipe 滚动列表查找（arg 填「x1 y1 x2 y2」，从下往上滑），"
+            "务必按屏幕上真实显示的那个时间点条目操作，不要长按无关的摘要/开关区；"
+            "本系统没有 long_press 动作，但可用 swipe 实现长按："
+            "arg 填「x y x y 2000」——起点终点相同、第5个数是毫秒，按住目标条目约2秒（vivo等机型阈值更高、1.2秒常不够，务必给足2000ms）；"
+            "长按弹出菜单后再 tap_text 点「删除/移除」，看到目标条目从列表消失后才可报完成。"
+            "不要反复 tap_text 点列表项（不会触发删除），也不要在未删除成功时报任务结束。")
 
 
 def device_poll():
@@ -1189,6 +1471,15 @@ BUILTIN_OPENAPP_ID = "sk-000open0"  # openapp  <包名>
 BUILTIN_APPSEARCH_ID = "sk-appsrch0"  # appsearch  <应用别名|包名> <关键词>
 BUILTIN_TEXT_ID = "sk-0000text"     # text  <文字>
 BUILTIN_KEY_ID = "sk-00000key"      # key  <BACK|HOME|ENTER|...>
+# v6.2.2: 参考 vFlow 补全内置原子模块——全部复用现有 DEVICE_ACTIONS 白名单动作，
+# 纯本地零 token；不改 byte-frozen 校验块/native，不碰视觉闭环与纯对话 system 前缀。
+BUILTIN_OPENURL_ID = "sk-0penurl0"  # openurl  <http(s)://...>
+BUILTIN_DIAL_ID    = "sk-00dial00"  # dial  <号码>
+BUILTIN_WIFI_ID    = "sk-000wifi0"  # wifi  <on|off>
+BUILTIN_BT_ID      = "sk-000bt000"  # bluetooth  <on|off>
+BUILTIN_AIR_ID     = "sk-000air00"  # airplane  <on|off>
+BUILTIN_BRT_ID     = "sk-000brt00"  # brightness  <1-255>
+BUILTIN_TMO_ID     = "sk-000tmo00"  # timeout  <ms|never>
 
 
 def builtin_modules():
@@ -1225,6 +1516,28 @@ def builtin_modules():
         mod(BUILTIN_KEY_ID, "按键",
             "发送系统按键：BACK（返回）、HOME（主页）、ENTER（回车/搜索）等",
             "key", "{按键}", ["按键"]),
+        # v6.2.2: 参考 vFlow 补全的确定性单步操作（纯本地、零 token）。
+        mod(BUILTIN_OPENURL_ID, "打开网页链接",
+            "用系统浏览器打开一个网址，必须以 http:// 或 https:// 开头，如 https://www.baidu.com",
+            "openurl", "{网址}", ["网址"]),
+        mod(BUILTIN_DIAL_ID, "拨打电话",
+            "打开拨号盘并输入号码（不自动拨出，需用户确认），如 10086",
+            "dial", "{号码}", ["号码"]),
+        mod(BUILTIN_WIFI_ID, "开关WiFi",
+            "打开或关闭 WiFi，参数填 on（开）或 off（关）",
+            "wifi", "{on或off}", ["on或off"]),
+        mod(BUILTIN_BT_ID, "开关蓝牙",
+            "打开或关闭蓝牙，参数填 on（开）或 off（关）",
+            "bluetooth", "{on或off}", ["on或off"]),
+        mod(BUILTIN_AIR_ID, "开关飞行模式",
+            "打开或关闭飞行模式，参数填 on（开）或 off（关）",
+            "airplane", "{on或off}", ["on或off"]),
+        mod(BUILTIN_BRT_ID, "设置屏幕亮度",
+            "设置屏幕亮度，参数填 1-255 的整数（如 120）",
+            "brightness", "{亮度值}", ["亮度值"]),
+        mod(BUILTIN_TMO_ID, "设置屏幕休眠",
+            "设置自动锁屏时间，参数填毫秒数或 never（永不锁屏）",
+            "timeout", "{毫秒或never}", ["毫秒或never"]),
     ]
 
 
@@ -3265,6 +3578,24 @@ class Runner:
                     os.killpg(p.pid, signal.SIGKILL)
                 except OSError:
                     pass
+        # v6.6.5: 同步释放 job slot。此前 stop() 只 set 事件 + kill 进程，
+        # slot(self.job) 的释放完全依赖 _run 线程随后走到 _finish()；但停止后
+        # 该线程常卡在 direct_chat(timeout=60) 或设备动作等待里，几十秒都走不到
+        # _finish，期间每条新消息都被 busy() 拒绝（"已有任务正在进行"）——这就是
+        # 用户反馈的"打断后服务端悬空"。这里在停止命令到达时立即释放 slot 并写入
+        # 结束态；老 _run 线程即使迟到走到 _finish，其内部 `if self.job is job`
+        # 守卫也不会误清新任务（_finish 里 `self.last` 可能仍被老结果覆盖，但不影响 busy）。
+        res = {
+            "id": job["id"], "session": job["sid"], "exit": 1,
+            "stopped": True, "error": "", "time": int(time.time()),
+        }
+        with self._lock:
+            if self.job is job:
+                self.job = None
+                self.last["result"] = res
+        if not job.get("done"):
+            job["result"] = res
+            job["done"] = True
         return True
 
     def emit(self, job, name, data):
@@ -3697,19 +4028,98 @@ class Runner:
                      "cached_tokens": u.get("cached_input_tokens", 0)}
         self._finish(job, 0, "")
 
-    def _run_device(self, job):
+    def _run_device(self, job, _retry_reason=""):
         """Phone-control mode: pick user-authored skill modules, fill params,
         then execute their WHITELISTED steps one by one through the device
         bridge. No Codex, no free-form actions, no vision loop: one cheap
         planning call + deterministic execution bound to declared modules."""
         t0 = time.time()
+        # v6.4: 入口层显式意图直达——设闹钟/计时器这类系统设置操作，Android 早有
+        # 标准 intent，GUI 盲点滚轮永远做不好（历史 v6.0~v6.3 反复失败坐实）。命中
+        # 明确意图就跳过 LLM（0 token）直接下发 SET_ALARM/SET_TIMER，落到预填好的
+        # 系统界面，再交给闭环确认/用户保存。仅首轮(_retry_reason 为空)尝试，避免
+        # 重试递归；stop 已置位则不碰设备。普通指令原样走下面的模块编排路径。
+        if not _retry_reason and not job["stop"].is_set():
+            _intent = detect_system_intent(job.get("prompt") or "")
+            if _intent:
+                _kind, _arg = _intent
+                _label = "设置闹钟" if _kind == "alarm" else "设置计时器"
+                try:
+                    _tid = alarm_submit(_arg)
+                except Bad as bex:
+                    self.emit(job, "error", {"message": "系统意图下发失败：" + scrub(str(bex))})
+                    self._finish(job, 1, "")
+                    return
+                self.emit(job, "step", {"i": 1, "total": 1, "label": "⚡ " + _label + "（标准 intent 直达）",
+                                        "action": "agent_alarm", "arg": _arg[:80], "ok": True})
+                # 等原生执行结果（走与主编排相同的 device_result + 35s 超时）
+                _deadline = time.time() + 35
+                _r = None
+                while time.time() < _deadline:
+                    if job["stop"].is_set():
+                        break
+                    _r = device_result(_tid)
+                    if _r:
+                        break
+                    time.sleep(0.25)
+                _rok = bool(_r and _r.get("ok") and not _r.get("cancelled"))
+                # v6.6: native 已尝试自动点"完成/保存"；按结果给准确文案，不假装。
+                _saved = bool(_r and _r.get("saved"))
+                if _rok and _saved:
+                    _msg = "已用系统标准界面设置" + _label + "并点保存完成。"
+                elif _rok:
+                    _hint = str((_r or {}).get("save_hint") or "")
+                    _msg = ("已打开" + _label + "预填界面并填入时间，" +
+                            (_hint if _hint else "但未找到可点击的保存按钮，请在界面上手动确认") + "。")
+                else:
+                    _msg = _label + "未能通过系统界面打开，请重试。"
+                self.emit(job, "message", {"text": _msg, "plain": True})
+                self.emit(job, "usage", {"input_tokens": 0, "output_tokens": 0,
+                                         "cached_input_tokens": 0})
+                _status = ("已完成（系统意图直达+自动保存）" if _rok and _saved else
+                           "已打开预填界面（保存待确认）" if _rok else "失败（系统意图直达未执行）")
+                self.diag = {"status": _status, "phase": "finished",
+                             "id": job["id"], "time": int(time.time()),
+                             "exit": 0 if _rok else 1}
+                self._finish(job, 0 if _rok else 1, "")
+                return
         # v143: built-in OCR module is always available in phone-control mode.
         skills = usable_modules() + builtin_modules()
         by_id = {s["id"]: s for s in skills}
         catalog = skill_catalog(skills)
+        # v6.3.1: 重试合并为一次——"" 首轮 / "retry" 唯一纠正机会。
+        # 空计划(没给步骤)与执行失败(坏包 exit≠0)共用同一重试提示：强制真实步骤 +
+        # 本机真实包名 appHint + 只选有桌面启动入口包的事实指引。此前 empty 重试只
+        # 要求"给步骤"、把选包完全交给 AI，导致它挑了无入口的 com.vivo.dream.clock
+        # (exit=252) 且重试轮用尽、无法再换包。现在一次性给齐，主编排最多 2 次调用。
+        # 首次纯指令让 AI 自由发挥；只有失败后才注入 user 段，system 前缀零改动。
+        user_prompt = str(job["prompt"])[:20000]
+        assist_hint = ""
+        _ctx = job.get("ctx")
+        if isinstance(_ctx, dict):
+            for _inj in (_ctx.get("injections") or []):
+                if isinstance(_inj, dict) and "本机应用参考" in str(_inj.get("kind") or ""):
+                    assist_hint = str(_inj.get("text") or "")[:2000]
+                    break
+        if _retry_reason == "retry":
+            # 唯一一次纠正机会：强提示(给真实步骤) + appHint + 只选有启动入口的包。
+            # 全部追加在 user 段，system 前缀零改动，缓存命中不受影响。
+            _note = ("\n\n【系统提示·首次未成功，这是唯一一次纠正机会】"
+                "这是一条要求操作本机手机的控制指令，不是普通聊天。首次尝试没有成功"
+                "（也许只回了文字、没给出操作步骤，也许打开应用失败）。"
+                "请重新只输出一个 JSON 编排对象，steps 必须给出真实、可执行的步骤，至少包含："
+                "①用「打开应用」模块打开本指令涉及的应用；"
+                "②打开后插入一个 wait 等待启动（800–1500ms）；"
+                "③最后用「识别当前屏幕」模块看结果，后续由系统用视觉自动完成点击与确认。"
+                "禁止 steps 为空，禁止只在 reply 里描述打算怎么做而不给步骤。")
+            if assist_hint:
+                _note += ("\n" + assist_hint +
+                    "\n★关键：上面候选里只选标注「有桌面启动入口/可直接打开」的包；"
+                    "标注「无桌面启动入口/直接打开可能失败」的包不要用（openapp 会打不开），"
+                    "换有入口的那个。也不要用印象里的默认包名。")
+            user_prompt = user_prompt + _note
         try:
             sys_prompt = DEVICE_PLAN_PROMPT + catalog
-            user_prompt = str(job["prompt"])[:20000]
             text, usage = direct_chat([
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_prompt},
@@ -3775,12 +4185,18 @@ class Runner:
             return
         _in, _cached, _out = normalise_usage(usage)
         if not resolved:
-            self.emit(job, "message", {"text": reply or "（没有匹配的技能模块）"})
+            # v6.3.0→v6.3.1: 零动作假成功修复。AI 只回文字、steps 为空时不再直接归档成功。
+            # 首轮->带统一提示重试一次(强制真实步骤+appHint+只选有入口包)；重试轮仍为空->如实归档失败。
+            # 首次那次的 token 先 emit, 保证统计不丢。
             self.emit(job, "usage", {"input_tokens": _in, "output_tokens": _out,
                                      "cached_input_tokens": _cached})
-            self.diag = {"status": "已完成（未执行设备操作）", "phase": "finished",
-                         "id": job["id"], "time": int(time.time()), "exit": 0}
-            self._finish(job, 0, "")
+            if not _retry_reason and not job["stop"].is_set():
+                self.emit(job, "message", {"text": "编排未产出操作，正带本机应用信息重试一次…", "plain": True})
+                return self._run_device(job, _retry_reason="retry")
+            self.emit(job, "message", {"text": reply or "（未能编排任何可执行操作，本次未执行）", "plain": True})
+            self.diag = {"status": "失败（编排未产出可执行操作）", "phase": "finished",
+                         "id": job["id"], "time": int(time.time()), "exit": 1}
+            self._finish(job, 1, "")
             return
         # Emit the assembled plan first so the user sees exactly what will run.
         self.emit(job, "plan", {"steps": [{"label": a, "action": b, "arg": c}
@@ -3851,6 +4267,16 @@ class Runner:
             else:
                 failed += 1
                 break  # fail-fast: do not keep tapping after a failed step
+        # v6.2.1→v6.3.1: 失败后才求助——主编排执行失败(failed>0)时, 首次带统一提示
+        # 重新编排一次。求助点挪到这里, 因为坏包 exit≠0 多发生在主编排第一步, 那时
+        # step_results 为空、根本进不了闭环。仅首轮(_retry_reason 为空)可触发, 重试轮
+        # 不再递归: 与空计划重试共用同一个 "retry", 主编排最多 2 次调用。首次 token 先 emit。
+        if (failed > 0 and not _retry_reason and assist_hint
+                and not job["stop"].is_set()):
+            self.emit(job, "usage", {"input_tokens": _in, "output_tokens": _out,
+                                     "cached_input_tokens": _cached})
+            self.emit(job, "message", {"text": "首次执行失败，正带本机应用信息重试一次…", "plain": True})
+            return self._run_device(job, _retry_reason="retry")
         # v150: 分步视觉闭环。主编排/确定性执行逐字未动（缓存前缀零影响）。
         # 有 OCR 结果时进入闭环：看一步 -> 决策一步 -> 执行一步 -> 再看，直到
         # AI 报 finish 或触顶。只有真正用了眼睛的任务多付调用；普通控制不变。
@@ -3871,6 +4297,9 @@ class Runner:
                 summary = self._vision_agent_loop(job, screen, _in, _cached, _out, prior)
                 # 把循环里累计的 usage 差值接回来
                 _in, _cached, _out = self._va_usage
+                # v6.5: 视觉闭环未确认目标达成 -> 计入失败，归档 exit=1（杜绝假成功）。
+                if getattr(self, "_va_goal_unconfirmed", False):
+                    failed += 1
         if summary is None:
             summary = reply or ("已执行 %d/%d 步。" % (done, len(resolved)))
         ctx = job.get("ctx")
@@ -3881,7 +4310,11 @@ class Runner:
         self.emit(job, "message", {"text": summary, "plain": True})
         self.emit(job, "usage", {"input_tokens": _in, "output_tokens": _out,
                                  "cached_input_tokens": _cached})
-        self.diag = {"status": "已完成（技能模块 %d 步 + 视觉闭环）" % len(resolved),
+        _goal_unconfirmed = getattr(self, "_va_goal_unconfirmed", False)
+        _diag_status = ("未确认完成（视觉闭环未能核实目标达成，按失败归档）"
+                        if _goal_unconfirmed else
+                        "已完成（技能模块 %d 步 + 视觉闭环）" % len(resolved))
+        self.diag = {"status": _diag_status,
                      "phase": "finished",
                      "id": job["id"], "time": int(time.time()),
                      "elapsed": int(time.time() - t0), "exit": 0 if not failed else 1}
@@ -3895,10 +4328,16 @@ class Runner:
         每轮 direct_chat 的 system 前缀固定 -> 缓存命中，只有屏幕增量计费。
         v152: 注入主编排已完成步骤；ocr 空转动作移除；触顶前做零成本成功检测。
         """
-        MAX_STEPS = 10          # 最多 10 个决策动作，防 runaway
+        MAX_STEPS = 16          # 最多 16 个决策动作，防 runaway（v6.1.7 从 10 上调，滚轮类任务留余量）
         MAX_BACK = 2            # 返回重试最多 2 次
         STEP_TIMEOUT = 35       # 单个设备动作最长等待秒数
         goal = str(job.get("prompt") or "")[:4000]
+        # v6.6.3: 本地时间换算提示（user 段注入，不碰 system 前缀/缓存前缀）。
+        # 仅当目标含中文时段时间词时非空，普通任务恒为 ''、零影响。
+        _time_hint = _cn_time_hint(goal)
+        # v6.6.4: 删除类任务补长按/设备操作提示（同为 user 段，普通任务恒为 ''）。
+        _del_hint = _delete_op_hint(goal)
+        goal_for_agent = goal + ("\n" + _time_hint if _time_hint else "") + ("\n" + _del_hint if _del_hint else "")
         screen = first_screen
         back_count = 0
         history_lines = list(prior_lines or [])   # v152: 带上主编排已做过的步骤
@@ -3906,6 +4345,34 @@ class Runner:
         vstep_no = [0]                            # 独立步数计数，不与 history 行数耦合
         finish_rejected = [0]                     # v159: 搜索页误判 finish 的驳回次数
         media_playing = [False]                   # v166: sense media 捕获的"系统正在播放"强信号
+        last_fail_sig = [""]                      # v6.1.9: 连续失败去重签名(action+arg)
+        fail_streak = [0]                         # v6.1.9: 同一动作+参数连续失败次数
+        fail_line_idx = [-1]                      # v6.1.9: 上一次失败结果行在 history 中的位置
+        # v6.4 P0-1: 结果验证——记录最近两次 observe 的屏幕签名，finish 前若发现
+        # "连续两屏完全相同"(原地打转/点了没反应)则驳回一次，逼 AI 换成有效操作或
+        # 说明完成依据。纯本地比较、零 token、不改 system 前缀/缓存。保守：只驳回一次。
+        last_screen_sig = [""]                    # 最近一次 observe 的屏幕签名
+        prev_screen_sig = [""]                    # 上一次 observe 的屏幕签名（双缓冲，用于停滞比对）
+        stall_rejected = [0]                      # 停滞驳回次数（上限 1）
+        interact_count = [0]                      # 本轮闭环真实交互动作数（tap/swipe/text/tap_text）
+        # v6.5 通用目标达成校验状态：驳回上限 2 次（防 token 失控），
+        # 用尽仍 not_yet 则标记"未确认完成"，让最终归档 exit=1 而非假成功。
+        goal_reject_count = [0]
+        goal_unconfirmed = [False]
+        # v6.6.10: 本轮是否见过删除确认框（供 goal_achieved 判定"确认框消失=删除成功"）
+        delete_confirm_seen = [False]
+        self._va_goal_unconfirmed = False
+        # v6.2.0: 失败后才求助——首次不发辅助信息, 让 AI 自由发挥。
+        # appHint 由前端随 injections 传来并存进 ctx; 这里取出缓存, 仅在闭环出现
+        # 第一个失败动作后才注入 user 消息, 帮 AI 换对包名/路径。无失败则零注入。
+        assist_hint = ""
+        _ctx = job.get("ctx")
+        if isinstance(_ctx, dict):
+            for _inj in (_ctx.get("injections") or []):
+                if isinstance(_inj, dict) and "本机应用参考" in str(_inj.get("kind") or ""):
+                    assist_hint = str(_inj.get("text") or "")[:2000]
+                    break
+        assist_shown = [False]                    # 是否已把辅助注入过（注入一次即可, 后续留在 history）
         self._va_usage = (_in, _cached, _out)
 
         def vstep_icon(a):
@@ -3924,10 +4391,17 @@ class Runner:
 
         def emit_vstep(action, arg, ok, out="", err=""):
             vstep_no[0] += 1
+            # v6.6: decide 阶段只显示"决定下一步"，不暴露具体动作名（如 tap_text）——
+            # 此前日志显示"⚪ decide · tap_text"被误读成"正在点击"，而真正点击要等
+            # native 截屏+全屏识别几秒后才发生（do_tap_text）。动作名留给 do_ 步骤显示。
+            if action == "decide":
+                _label = ("🤔 决定下一步…" if ok else "⚪ 决策失败")
+            else:
+                _label = vstep_icon(action) + " " + action + (" · " + str(arg)[:24] if arg else "")
             self.emit(job, "step", {"i": vstep_no[0], "total": MAX_STEPS,
-                                    "label": vstep_icon(action) + " " + action + (" · " + str(arg)[:24] if arg else ""),
+                                    "label": _label,
                                     "action": "agent_" + action, "arg": str(arg)[:80],
-                                    "ok": bool(ok), "out": str(out)[:1500],
+                                    "ok": bool(ok), "out": str(out)[:4500],
                                     "error": scrub(str(err))[:200] if err else ""})
 
         # v153: 进来就已处于播放页（主编排 OCR 拍到），无需再逐步操作。
@@ -3956,22 +4430,35 @@ class Runner:
             if not r or not (bool(r.get("ok")) and not r.get("cancelled")):
                 return ""
             out = str(r.get("out") or "")[:8000]
-            return clean_ocr_screen(out)
+            cleaned = clean_ocr_screen(out)
+            # v6.6.7: 底部日志浮层是 TYPE_ACCESSIBILITY_OVERLAY，会被整屏 OCR
+            # 一起读进来（反馈包里"决定下一步""do_swipe · 360 400..."@y≈2286
+            # 混进闹钟列表）。这些是系统自身浮层文字、不是屏幕真实控件，会误导
+            # AI 以为界面有该选项，并让"屏幕停滞"假成功检测签名每步都变而失效。
+            # 按浮层独有文案过滤（正常 App 不会出现这些词），纯本地、零 token、
+            # 不碰 system 前缀/缓存；顺带减少送给模型的噪音（更省 token）。
+            _floater = ("do_", "agent_", "决定下一步", "任务已提交", "用户已停止",
+                        "任务未完成", "任务结束", "↳", "⚪", "✅", "❌", "WebStep")
+            keep = [ln for ln in cleaned.splitlines()
+                    if ln.strip() and not any(m in ln for m in _floater)]
+            return "\n".join(keep)
 
         for step_no in range(1, MAX_STEPS + 1):
             if job["stop"].is_set():
                 emit_vstep("stop", "", True, "用户已停止")
                 break
-            user_msg = ("【用户目标】\n" + goal +
+            # v6.2.0: 失败后才求助——第一次失败出现后, 才把 appHint 作为辅助注入一次。
+            # 首次决策不带辅助, 让 AI 自己判断包名/路径; 只有卡住了才给本机真实包名兜底。
+            if assist_hint and not assist_shown[0] and fail_streak[0] > 0:
+                history_lines.append("   -> 【系统辅助·失败后才提供】本机已安装应用参考（请核对包名是否可启动）：\n"
+                                     + assist_hint)
+                assist_shown[0] = True
+            user_msg = ("【用户目标】\n" + goal_for_agent +
                         "\n\n【屏幕尺寸 / 当前屏幕文字（@x,y=中心像素坐标）】\n" + screen[:4500] +
                         "\n\n【已执行历史】\n" +
                         ("\n".join(history_lines[-8:]) if history_lines else "（无）") +
-                        "\n\n【系统感知模块 sense（可选）】\n" +
-                        "当屏幕文字不足以判断真实状态时（例如是否真的在播放/暂停、当前前台应用、"
-                        "时间、亮度、电量、音量、Wi-Fi），可输出 action=sense 主动读取系统参数，"
-                        "arg 填需要的项（media/time/brightness/battery/volume/wifi/foreground，逗号分隔，或 all）。"
-                        "判断播放状态时尤其推荐先 sense media：系统媒体通知能可靠区分"
-                        "\"正在播放\"与\"停在搜索/详情页\"，比屏幕文字准。读取结果会出现在下一步的历史里。" +
+                        # v6.1.9: sense 说明已挪进 AGENT_DECIDE_PROMPT（system 前缀，每轮命中缓存），
+                        # 不再放在 user 尾部每轮全价重发。纯对话 system 前缀不受影响。
                         "\n\n现在只决定下一步一个动作，输出指定 JSON。")
             try:
                 text, usage = direct_chat([
@@ -4028,6 +4515,46 @@ class Runner:
                     if refreshed:
                         screen = refreshed
                     continue
+                # v6.4 P0-1: 结果验证——"原地打转假成功"拦截。
+                # 条件苛刻以守低误判：本轮有真实交互(>=1) + 最近连续两屏完全相同
+                # + 非播放目标 + 未驳回过。命中则驳回一次，逼 AI 说明完成依据或换操作；
+                # 再次 finish 就相信（不无限驳回）。纯本地、零 token、不动 system 前缀。
+                _stalled = (interact_count[0] > 0
+                            and prev_screen_sig[0] and prev_screen_sig[0] == last_screen_sig[0]
+                            and not screen_has_playback(screen)
+                            and not media_playing[0]
+                            and stall_rejected[0] < 1)
+                if _stalled:
+                    stall_rejected[0] += 1
+                    emit_vstep("finish-reject", "", False,
+                               "最近两次屏幕没有变化，操作似乎没有生效；"
+                               "请确认目标是否真的完成，若未完成请换一种操作")
+                    history_lines.append("   -> 驳回提前结束：屏幕停滞无变化"
+                                         "（第%d次），请给出完成依据或换操作" % stall_rejected[0])
+                    continue
+                # v6.5 通用目标达成校验（零 token）：AI 报 finish 时用最新 OCR
+                # 屏幕核对用户目标是否真的达成。只在明确 not_yet 时驳回，上限 2 次
+                # 防 token 失控；用尽仍 not_yet 则标记未确认、如实归档失败。
+                # 本轮若已被搜索页/停滞护栏驳回过则跳过，避免一次 finish 连驳多次。
+                _already_rejected = (finish_rejected[0] + stall_rejected[0]) > 0
+                if not _already_rejected and goal_reject_count[0] < 2:
+                    _verdict, _why = goal_achieved(goal, screen, media_playing[0], confirm_seen=delete_confirm_seen[0])
+                    if _verdict == "not_yet":
+                        goal_reject_count[0] += 1
+                        emit_vstep("finish-reject", "", False,
+                                   "目标似乎未完成：" + _why +
+                                   "；请继续操作到真正达成，不要提前结束")
+                        history_lines.append("   -> 通用达成校验驳回：%s"
+                                             "（第%d次），继续操作" % (_why, goal_reject_count[0]))
+                        continue
+                    if _verdict == "unknown" and goal_reject_count[0] >= 1:
+                        # 已驳回过一次、仍未拿到终态证据：不再烧 token 驳回，
+                        # 但标记为未确认，最终归档失败而非假成功。
+                        goal_unconfirmed[0] = True
+                if goal_reject_count[0] >= 2:
+                    # 两次驳回都用尽仍未达成：如实标记未确认。
+                    goal_unconfirmed[0] = True
+                self._va_goal_unconfirmed = goal_unconfirmed[0]
                 emit_vstep("finish", "", True, say or "任务结束")
                 return say or "任务已结束。"
             if illegal:
@@ -4053,6 +4580,8 @@ class Runner:
                     tid = tap_text_submit(arg)
                 elif action == "tap":
                     tid = device_submit("tap", arg)
+                elif action == "swipe":
+                    tid = device_submit("swipe", arg)
                 elif action == "key":
                     tid = device_submit("key", arg)
                 elif action == "wait":
@@ -4076,27 +4605,63 @@ class Runner:
                 out = str((r or {}).get("out") or "")[:1500]
                 err = str((r or {}).get("error") or (r or {}).get("err") or "")
                 emit_vstep("do_" + action, arg, ok, out, err)
-                history_lines.append("   -> " + ("成功" if ok else "失败:" + scrub(err)[:80]))
+                # v6.1.9: 成功重置失败计数；失败写人话原因(out)，并去重连续相同失败。
+                # 旧代码只写 err(参数回显) + 每步都记一行 -> AI 看不懂为何失败且被重复
+                # 行淹没。现在: 连续同一 action+arg 失败只更新那一行计数, 不让杂质刷屏。
+                if ok:
+                    # v6.4 P0-1: 统计真实交互动作（供 finish 停滞校验）。
+                    if action in ("tap_text", "tap", "swipe", "text"):
+                        interact_count[0] += 1
+                    last_fail_sig[0] = ""
+                    fail_streak[0] = 0
+                    fail_line_idx[0] = -1
+                    history_lines.append("   -> 成功")
+                else:
+                    sig = action + " " + arg[:40]
+                    hint = _device_fail_hint(out, err)
+                    if sig == last_fail_sig[0] and fail_line_idx[0] >= 0:
+                        fail_streak[0] += 1
+                        history_lines[fail_line_idx[0]] = (
+                            "   -> 连续失败 %d 次：%s（换策略/换包，别再试同一个）"
+                            % (fail_streak[0], hint))
+                    else:
+                        last_fail_sig[0] = sig
+                        fail_streak[0] = 1
+                        history_lines.append("   -> 失败：" + hint)
+                        fail_line_idx[0] = len(history_lines) - 1
                 # v166: sense media 回传里"系统媒体状态：正在播放"是最可靠的播放证据。
                 # 记下来供就地成功检测使用——比 OCR 文字猜"是否在播"准得多。
                 if action == "sense" and ok and "正在播放" in out:
                     media_playing[0] = True
-            # v160: 导航/点击类动作后先给页面 ~1.2s 渲染再 observe。
-            # 真机日志里点进歌单标题后立刻 OCR 只拿到"简介/评论/binbi/o●"4 行，
-            # 页面尚未加载完 -> 误判成无播放信号。等待不进历史、不额外计 vstep、
-            # 零 token，也不改 AGENT_DECIDE_PROMPT 的 system 前缀（缓存命中红线）。
-            if ok and action in ("tap_text", "tap", "appsearch", "openapp"):
-                settle = time.time() + 1.2
+            # v160: 导航/点击类动作后给页面一点渲染时间再 observe（零 token）。
+            # v6.6.10: 反馈包 FILE_1797293202575 显示每步固定 1.2s 空等偏长——
+            # 删除确认框这类弹窗是瞬时弹出的，1.2s 纯浪费；而 observe 自身 OCR 已
+            # 要 3-5s，足以覆盖渲染。按动作分流：瞬时交互(tap_text/tap/swipe) 0.4s，
+            # 页面级加载(openapp/appsearch) 保留 1.2s。不改 system 前缀/缓存/白名单。
+            if ok and action in ("tap_text", "tap", "swipe", "appsearch", "openapp"):
+                settle_s = 1.2 if action in ("appsearch", "openapp") else 0.4
+                settle = time.time() + settle_s
                 while time.time() < settle and not job["stop"].is_set():
                     time.sleep(0.1)
             # 每步之后重新看一眼屏幕，形成"做一步->反馈一步"闭环
             new_screen = observe()
             if new_screen:
                 screen = new_screen
-                emit_vstep("observe", "", True, screen[:1200])
-                history_lines.append("   -> 屏幕已更新（%d 字）" % len(screen))
-            else:
-                history_lines.append("   -> 屏幕无新文字")
+                # v6.6.10: 记住"曾出现过删除确认框"，供删除达成校验用（零 token）
+                if "删除此闹钟" in screen or "删除此闹钟？" in screen:
+                    delete_confirm_seen[0] = True
+                emit_vstep("observe", "", True, screen[:4500])
+                # v6.4 P0-1: 记录屏幕签名供 finish 停滞检测（零 token）。
+                # 用文字行集合做签名，忽略 @x,y 坐标数字，避免页面只是触控反馈导致的误判。
+                _sig_lines = tuple(sorted(
+                    re.sub(r"@\d+,\d+", "", ln).strip()
+                    for ln in new_screen.splitlines() if ln.strip()))
+                _sig = hash(_sig_lines)
+                prev_screen_sig[0] = last_screen_sig[0]   # 旧签名前移
+                last_screen_sig[0] = _sig
+            # v6.1.9: 不再往 history 写"屏幕已更新(N字)/屏幕无新文字"——纯杂质行,
+            # 每步一行, 挤占 8 行窗口且对 AI 决策零价值。新屏幕会在下一轮 user 的
+            # 【当前屏幕文字】里完整给出, 无需历史重复标注。
             # v153 核心修复：就地成功检测。play_signals 只在循环末尾检查一次，
             # 若 AI 在播放成功后又乱点、离开播放页，末尾那一屏就没有信号了——
             # 真实日志里 i=17 已"已为您定位至00:19"，AI 继续点歌单/返回，触顶时
@@ -4112,6 +4677,8 @@ class Runner:
             tail = ("（" + say + "）") if say else ""
             emit_vstep("finish", "", True, "已确认进入播放状态")
             return "已完成：已进入播放页并开始播放。" + tail
+        # v6.5: 触顶仍未确认达成——标记未确认，让归档 exit=1 而非假成功。
+        self._va_goal_unconfirmed = True
         return "已执行最多 %d 步视觉操作，未能确认完成：" % MAX_STEPS + \
                str(say or "请查看上面的执行日志。")
 
@@ -4864,6 +5431,7 @@ def sec_append_log(entry, ts=None):
         f.write(line + "\n")
     sec_bump_pending()
     log("secretary: appended worklog entry (%d chars)" % len(body))
+    sec_auto_compile(major=False)   # v6.7.3: only fires once pending >= threshold
     return True
 
 
@@ -4880,6 +5448,7 @@ def sec_append_note(entry):
                    else ("# 用户笔记\n\n" + line + "\n"))
     sec_bump_pending()
     log("secretary: appended user note (%d chars)" % len(body))
+    sec_auto_compile(major=True)    # v6.7.3: NOTE = major change -> compile soon
     return True
 
 
@@ -5020,6 +5589,46 @@ def sec_compile():
             "persona_chars": len(persona), "human_chars": len(human)}
 
 
+def sec_auto_compile(major=False):
+    """v6.7.3: schedule a background secretary compile (both-trigger strategy).
+
+    Called from sec_append_log(major=False) and sec_append_note(major=True).
+    - master switch: secretary meta.json "auto_compile" (default True)
+    - NOTE/major: fire as soon as debounce allows (a major long-term fact)
+    - LOG/minor: fire only once pending >= SEC_COMPILE_THRESHOLD
+    - debounce: >= SEC_AUTO_COOLDOWN seconds since the last scheduled compile
+    - one in-flight compile at a time (thread + flag), never blocks the caller
+    Red line safe: sec_compile only rewrites persona/human/meta artefacts, never
+    a session's frozen system prefix -> cached prefixes keep their bytes.
+    A skipped/failed compile only logs; it never disturbs the running chat.
+    """
+    try:
+        meta = sec_meta()
+        if meta.get("auto_compile", SEC_AUTO_COMPILE_DEFAULT) is False:
+            return
+        pending = int(meta.get("pending") or 0)
+        if not major and pending < int(meta.get("threshold") or SEC_COMPILE_THRESHOLD):
+            return
+        if pending <= 0:
+            return
+        with _SEC_AUTO_LOCK:
+            now = time.time()
+            if now - _SEC_AUTO_LAST["t"] < SEC_AUTO_COOLDOWN:
+                return
+            _SEC_AUTO_LAST["t"] = now
+        def _work():
+            try:
+                res = sec_compile()
+                log("secretary: auto-compile ok (major=%s) persona=%d human=%d"
+                    % (major, res.get("persona_chars", 0), res.get("human_chars", 0)))
+            except Exception as e:
+                log("secretary: auto-compile skipped: %s" % scrub(str(e)))
+        threading.Thread(target=_work, daemon=True).start()
+    except Exception as e:
+        # Auto-compile is best-effort; never let it break a chat turn.
+        log("secretary: auto-compile schedule error: %s" % scrub(str(e)))
+
+
 def sec_state():
     """Full state for the secretary settings page."""
     meta = sec_meta()
@@ -5029,6 +5638,7 @@ def sec_state():
         "notes": sec_read_file(SEC_NOTES_FILE).strip(),
         "pending": int(meta.get("pending") or 0),
         "threshold": int(meta.get("threshold") or SEC_COMPILE_THRESHOLD),
+        "auto_compile": meta.get("auto_compile", SEC_AUTO_COMPILE_DEFAULT) is not False,
         "last_compile": meta.get("last_compile"),
         "budget": {"persona": SEC_PERSONA_BUDGET, "human": SEC_HUMAN_BUDGET},
         "configured": bool(configured_base_url() and load_api_key()),
@@ -8334,6 +8944,13 @@ class Handler(BaseHTTPRequestHandler):
             n = max(1, min(100, int(b.get("value") or SEC_COMPILE_THRESHOLD)))
             sec_write_meta({"threshold": n})
             return self.send_json({"ok": True, "threshold": n})
+        if path == "/api/secretary/auto_compile" and method == "POST":
+            # v6.7.3: master switch for background auto-compile. No UI change
+            # needed (index.html untouched); callable from console/diagnostics.
+            b = self.json_body(4096)
+            on = bool(b.get("value", SEC_AUTO_COMPILE_DEFAULT))
+            sec_write_meta({"auto_compile": on})
+            return self.send_json({"ok": True, "auto_compile": on})
         if path == "/api/history/sig" and method == "GET":
             # Cheap poll endpoint: only filenames, no message bodies.
             return self.send_json(history_sig(q.get("s", [""])[0]))

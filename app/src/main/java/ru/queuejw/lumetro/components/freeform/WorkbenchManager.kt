@@ -88,6 +88,35 @@ class WorkbenchManager(
             instance?.hide()
         }
 
+        /**
+         * 跳上层 Activity（设置/Web/控制台）前挂起工作台：仅当原本可见才 hide，
+         * 并记录「被挂起」状态；返回时由 [restoreWorkbenchAfterActivity] 恢复。
+         * 解决「从 AI 窗进设置后工作台消失，必须手动开关才恢复」的问题。
+         */
+        @Volatile
+        private var suspendedForActivity = false
+
+        @JvmStatic
+        fun suspendWorkbenchForActivity() {
+            val inst = instance ?: return
+            suspendedForActivity = inst.isShowing()
+            if (suspendedForActivity) {
+                inst.hide()
+                Log.d(TAG, "workbench suspended for activity")
+            }
+        }
+
+        @JvmStatic
+        fun restoreWorkbenchAfterActivity() {
+            if (!suspendedForActivity) return
+            suspendedForActivity = false
+            val inst = instance ?: return
+            if (!inst.isShowing()) {
+                inst.show()
+                Log.d(TAG, "workbench restored after activity")
+            }
+        }
+
         fun updateForegroundApp(packageName: String) {
             instance?.updateForegroundApp(packageName)
         }

@@ -32,4 +32,6 @@
     <color name="tile_indigo">#FF6A00FF</color>
     <color name="tile_violet">#FFAA00FF</color>
     <color name="tile_pink">#FFF472D0</color>
+    <!-- v3.2.32: AI 窗 Web 就绪前的底色，取 Web 夜间背景色，避免冷启动闪白 -->
+    <color name="ai_window_bg">#151517</color>
 </resources>

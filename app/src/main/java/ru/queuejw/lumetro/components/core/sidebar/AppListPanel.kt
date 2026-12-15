@@ -29,7 +29,8 @@ import net.sourceforge.pinyin4j.format.HanyuPinyinCaseType
 import net.sourceforge.pinyin4j.format.HanyuPinyinOutputFormat
 import net.sourceforge.pinyin4j.format.HanyuPinyinToneType
 import net.sourceforge.pinyin4j.format.HanyuPinyinVCharType
-import ru.queuejw.lumetro.ai.AiChatOverlay
+import ru.queuejw.lumetro.ai.NativeAiChatWindow
+import ru.queuejw.lumetro.web.WebAiChatWindow
 import ru.queuejw.lumetro.ai.AiConsoleActivity
 import ru.queuejw.lumetro.ai.AiConsoleClient
 import ru.queuejw.lumetro.ai.AiTaskBar
@@ -43,6 +44,7 @@ import ru.queuejw.lumetro.components.freeform.WorkbenchManager
 import ru.queuejw.lumetro.components.freeform.WorkbenchSettingsActivity
 import ru.queuejw.lumetro.components.freeform.WorkbenchStyle
 import ru.queuejw.lumetro.components.freeform.StyleImageStore
+import ru.queuejw.lumetro.components.freeform.util.ExternalLogger
 import ru.queuejw.lumetro.model.App
 import java.io.File
 import java.lang.ref.WeakReference
@@ -71,7 +73,15 @@ class AppListPanel(
     private val onHideWorkbench: (() -> Unit)? = null,
     private val onPowerSaveRequested: (() -> Unit)? = null,
     // 横屏工作台不显示 AI 栏（竖屏默认 true 保持原样）
-    private val showAiBar: Boolean = true
+    private val showAiBar: Boolean = true,
+    // v3.2.18: 竖屏用原生 AI 窗取代九键；横屏保持九键（false）
+    private val useAiWindow: Boolean = false,
+    // v3.2.18: AI 窗输入拼音回调，宿主负责把匹配应用送到工作台网格
+    private val onAiAppQuery: ((String) -> Unit)? = null,
+    // v3.2.18: AI 窗独立浮窗的尺寸/位置（沿用面板参数）
+    private val aiWindowBounds: android.graphics.Rect? = null,
+    // v3.2.21: show 时实时计算 AI 窗边界的回调（设置改后能立即生效），非空优先于 aiWindowBounds
+    private val aiWindowBoundsProvider: (() -> android.graphics.Rect)? = null,
 ) {
 
     private val perfLogEnabled = false
@@ -126,7 +136,7 @@ class AppListPanel(
 
     private var t9Input = StringBuilder()
     private var aiTaskBar: AiTaskBar? = null
-    private var aiChatOverlay: AiChatOverlay? = null
+    private var aiChatOverlay: WebAiChatWindow? = null
     private var isT9Mode = false
 
     private val clearHandler = Handler(Looper.getMainLooper())
@@ -525,13 +535,30 @@ class AppListPanel(
             )
         }
 
+        // v3.2.18: 竖屏用原生 AI 窗取代九键——隐藏九键容器；横屏保留九键。
         val keyboardContainer = createKeyboardView()
-        rootContainer.addView(keyboardContainer)
+        if (!useAiWindow) {
+            rootContainer.addView(keyboardContainer)
+        }
         outer.addView(rootContainer)
 
-        // AI 对话浮层改为独立 WindowManager 窗口（由 AiChatOverlay 自行 add/remove），
-        // 不再作为九键面板容器的子 View，避免受九键窗口尺寸/flags 限制。
-        aiChatOverlay = AiChatOverlay(context)
+        // AI 对话浮层是独立 WindowManager 窗口（由 AiChatOverlay 自行 add/remove），
+        // 竖屏按面板参数定位尺寸，并把输入框的拼音串回调给宿主匹配应用。
+        try {
+            // 用 service context（effectiveOverlayContext）而非 application context，
+            // WebView 延迟到 show() 主线程创建，构造期只建轻量壳，绝不会因 WebView 失败。
+            aiChatOverlay = WebAiChatWindow(
+                ctx = effectiveOverlayContext,
+                windowBounds = if (useAiWindow) aiWindowBounds else null,
+                boundsProvider = if (useAiWindow) aiWindowBoundsProvider else null,
+                onAppQuery = if (useAiWindow) { q -> onAiAppQuery?.invoke(q) } else null,
+            )
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "AppListPanel", "AI window constructed OK (ctx=${effectiveOverlayContext.javaClass.simpleName})")
+        } catch (t: Throwable) {
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "AppListPanel", "AI window construct FAILED: ${t.message}")
+        }
 
         return outer
     }
@@ -674,11 +701,7 @@ class AppListPanel(
                     }
                 }
             }
-
-            setOnLongClickListener {
-                showManageBindingsDialog()
-                true
-            }
+            // v4.5: ⚙ 键长按绑定管理已移除（能力迁至本地搜索「快捷」栏）。
         }
     }
 
@@ -2005,21 +2028,11 @@ class AppListPanel(
             }
             background = createKeycapBackground()
             isClickable = true
-            isLongClickable = true
+            // v4.5: 九键长按快捷功能整体移除（能力迁至本地搜索「快捷」栏），数字键回归纯 T9 输入。
+            isLongClickable = false
 
             setOnClickListener {
                 handleT9Input(digit)
-            }
-
-            setOnLongClickListener {
-                val currentBinding = keyBindings.getBinding(digit)
-                if (currentBinding.type != KeyboardKeyBindings.BindingType.NONE) {
-                    launchBinding(currentBinding)
-                } else {
-                    onKeyLongPress?.invoke(digit)
-                    Toast.makeText(context, "invoke 完成", Toast.LENGTH_SHORT).show()
-                }
-                true
             }
         }
 
@@ -2036,27 +2049,7 @@ class AppListPanel(
             includeFontPadding = false
         }
         container.addView(mainText)
-
-        val binding = keyBindings.getBinding(digit)
-        if (binding.type != KeyboardKeyBindings.BindingType.NONE) {
-            val labelText = TextView(context).apply {
-                text = binding.label
-                textSize = workbenchStyle.subTextSizeSp.toFloat()
-                setTextColor(subTextColor())
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    topMargin = 2.dpToPx()
-                }
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                includeFontPadding = false
-            }
-            container.addView(labelText)
-        }
-
+        // v4.5: 键帽不再显示绑定 label（快捷已在本地搜索「快捷」栏统一管理）。
         return container
     }
 
@@ -2064,6 +2057,8 @@ class AppListPanel(
         when (binding.type) {
             KeyboardKeyBindings.BindingType.APP -> {
                 try {
+                    // v6.0: 冻结应用先解冻再拉起（Shizuku），失败不阻断后续 startActivity
+                    ru.queuejw.lumetro.components.freeze.FreezeManager.ensureUnfrozenForLaunch(context, binding.value)
                     val intent = context.packageManager.getLaunchIntentForPackage(binding.value)
                     if (intent != null) {
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -2321,6 +2316,141 @@ class AppListPanel(
         onAppsChanged(visibleApps.sortedBy { it.mName })
     }
 
+    /** v3.2.34: AI 窗严格两层匹配（用户定调）——
+     *  层1「完全命中」：仅当输入与 App 英文名 / 中文名 / 数字名**完全相等**才算精确，
+     *     给压倒性 tier，永远排在最前；不再认全拼前缀、包含、英文名前缀、应用名包含等
+     *     模糊命中（这些是“输入一个字母跳出一堆应用”的噪音源）。
+     *  层2「首字母 + 积分」：其余情况走首字母匹配 + T9 兜底 + 点击积分。T9 兜底保留，
+     *     因为微信等输入法九键吐出的字母不稳定（wx/xz/xx/ww），但其 T9 码恒为 99，
+     *     与微信首字母 wx 的码一致——这是“按 99 靠积分命中微信”的关键。
+     *  横屏物理九键仍走 filterAppsByT9/handleT9Input，不受影响。 */
+    fun matchAppsFromAiQuery(letters: String) {
+        // v3.2.35: 微信输入法智能联想会自动插入空格（如 "w x" / "微 信"），
+        // 匹配前去掉所有 Unicode 空白（含空格、全角空格 U+3000、不换行空格），
+        // 让空格不干扰完全命中与首字母匹配。
+        val raw = letters.lowercase().filter { c -> !c.isWhitespace() && c != '\u3000' && c != '\u00a0' }
+        ExternalLogger.log("AppListPanel", "AI窗输入 q='$raw'(原始='${letters.trim()}')")
+        if (raw.isEmpty()) {
+            clearT9Input()
+            return
+        }
+        // 拼音库用 v 表示 ü；把输入法吐出的 ü 归一成 v。
+        val q = raw.replace('ü', 'v')
+        // T9 兜底码：输入法联想吐的字母不稳定，但同一物理键的 T9 码恒定。
+        val t9 = encodeToT9(q)
+
+        val visible = getVisibleApps()
+        if (visible.isEmpty()) {
+            // 冷启动可能尚未加载应用列表：异步拉取后回到主线程重入。
+            coroutineScope.launch(Dispatchers.IO) {
+                try {
+                    val manager = WorkbenchManager.getInstance()
+                    val apps = manager?.getCachedApps() ?: emptyList()
+                    withContext(Dispatchers.Main) {
+                        if (apps.isNotEmpty()) {
+                            allApps = apps
+                            pinyinCache.clear()
+                            matchAppsFromAiQuery(q)
+                        } else {
+                            onAppsChanged(emptyList())
+                        }
+                    }
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) { onAppsChanged(emptyList()) }
+                }
+            }
+            return
+        }
+        try {
+            if (pinyinCache.isEmpty()) for (app in visible) getPinyinCache(app)
+            if (clickHistory.isEmpty()) loadClickHistory()
+
+            // v5.0: 匹配候选 = 真实应用 + 快捷(0-9 绑定) + 收藏任务，统一走同一套
+        // 完全命中/首字母/T9 打分。虚拟项用特殊包名前缀标记，点击时由工作台分流执行。
+        val candidates = mutableListOf<App>()
+            candidates.addAll(visible)
+            try {
+                val binds = KeyboardKeyBindings.getInstance(context).getAllBindings()
+                for ((digit, b) in binds) {
+                    val label = b.label.ifEmpty { b.value }
+                    if (label.isNotEmpty())
+                        candidates.add(App("快捷·$label", "cxsc:$digit", 0))
+                }
+                val replays = ru.queuejw.lumetro.web.TaskReplayStore.getInstance(context).list()
+                for (tr in replays) {
+                    if (tr.title.isNotEmpty())
+                        candidates.add(App("任务·${tr.title}", "cxtask:${tr.id}", 0))
+                }
+            } catch (e: Exception) {}
+            ExternalLogger.log("AppListPanel", "  AI窗候选=${candidates.size}(应用=${visible.size}+快捷/任务=${candidates.size - visible.size})")
+
+            val scored = mutableListOf<SearchResult>()
+            var exactHits = 0
+            var firstHits = 0
+            var t9Hits = 0
+            for (app in candidates) {
+                val cache = getPinyinCache(app)
+                val fl = cache.firstLetters          // 真实拼音首字母，如 weixin → wx
+                val nameLow = app.mName.lowercase()
+
+                val clickCount = getClickCount(app.mPackage ?: "")
+                val clickBonus = when {
+                    clickCount >= 20 -> 1500
+                    clickCount >= 10 -> 1000
+                    clickCount >= 5 -> 500
+                    clickCount >= 3 -> 300
+                    clickCount >= 1 -> 100
+                    else -> 0
+                }
+
+                // —— 层1：完全命中（英文名 / 中文名 / 数字名 完全相等）——
+                // tier 100000 保证任何完全命中都压过所有首字母层结果。
+                val nameExactly = nameLow == q
+                val englishExactly = extractEnglishParts(app.mName).any { it.lowercase() == q }
+                if (nameExactly || englishExactly) {
+                    exactHits++
+                    scored.add(SearchResult(app, 100000 + clickBonus, "完全命中"))
+                    continue
+                }
+
+                // —— 层2：首字母 + T9 兜底 + 积分 ——
+                // tier 10000；真实首字母分高于 T9 兜底，二者取高，再叠加积分排序。
+                val firstBase = when {
+                    fl == q -> 900                            // 首字母精确：wx → 微信
+                    fl.startsWith(q) -> 700 + (q.length * 10) // 首字母前缀
+                    else -> 0
+                }
+                val t9Base = when {
+                    cache.firstEncoded == t9 -> 600            // T9 首字母精确：xz→99→微信
+                    cache.firstEncoded.startsWith(t9) -> 450  // T9 首字母前缀（短输入）
+                    else -> 0
+                }
+                val base = maxOf(firstBase, t9Base)
+                if (base > 0) {
+                    if (firstBase >= t9Base) firstHits++ else t9Hits++
+                    scored.add(SearchResult(app, 10000 + base + clickBonus, ""))
+                }
+            }
+
+            val results = scored.sortedByDescending { it.score }.take(50).map { it.app }
+            ExternalLogger.log("AppListPanel",
+                "  → 命中=${results.size} q='$q' t9='$t9' 完全=$exactHits 首字母=$firstHits T9=$t9Hits")
+            if (results.isEmpty()) {
+                onAppsChanged(visible.sortedBy { it.mName })
+            } else {
+                onAppsChanged(results)
+            }
+        } catch (e: Exception) {
+            ExternalLogger.log("AppListPanel", "  → 匹配异常 ${e.message}")
+            clearT9Input()
+        }
+    }
+
+    /** v3.2.18: 竖屏由宿主调用，弹出/收起取代九键的原生 AI 窗 */
+    fun showAiWindow() { aiChatOverlay?.show() }
+    fun hideAiWindow() { aiChatOverlay?.hide() }
+    fun isAiWindowVisible(): Boolean = aiChatOverlay?.isVisible() == true
+
     fun clearSearch() {
         clearT9Input()
         searchEditTextRef?.get()?.text = ""
@@ -2464,5 +2594,98 @@ class AppListPanel(
 
     private fun Int.dpToPx(): Int {
         return (this * context.resources.displayMetrics.density).toInt()
+    }
+
+    companion object {
+        /**
+         * v4.4: 供「本机搜索槽快捷界面」点击九键长按绑定时复用——等价于实例方法
+         * launchBinding 的各分支，但不依赖面板实例/onHidePanel。保持 Kotlin 侧实现，
+         * 避开 BUILTIN 分支里 PinPoolFloating(默认参数)/TriggerSide(object) 的 Java 互操作坑。
+         */
+        @JvmStatic
+        fun executeBindingForShortcut(ctx: android.content.Context, binding: KeyboardKeyBindings.Binding) {
+            when (binding.type) {
+                KeyboardKeyBindings.BindingType.APP -> {
+                    try {
+                        // v6.0: 冻结应用先解冻再拉起（Shizuku），失败不阻断后续 startActivity
+                        ru.queuejw.lumetro.components.freeze.FreezeManager.ensureUnfrozenForLaunch(ctx, binding.value)
+                        val intent = ctx.packageManager.getLaunchIntentForPackage(binding.value)
+                        if (intent != null) {
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            ctx.startActivity(intent)
+                        } else {
+                            Toast.makeText(ctx, "应用未安装", Toast.LENGTH_SHORT).show()
+                        }
+                    } catch (e: Exception) {
+                        Toast.makeText(ctx, "启动失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                KeyboardKeyBindings.BindingType.SHORTCUT -> {
+                    try {
+                        val parts = binding.value.split("|")
+                        val intent = Intent(parts[0])
+                        if (parts.size > 1) {
+                            val extra = parts[1]
+                            if (extra.startsWith("http")) intent.data = android.net.Uri.parse(extra)
+                            else intent.addCategory(extra)
+                        }
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        ctx.startActivity(intent)
+                    } catch (e: Exception) {
+                        Toast.makeText(ctx, "启动快捷方式失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                KeyboardKeyBindings.BindingType.CUSTOM -> {
+                    try {
+                        val custom = KeyboardKeyBindings.CustomIntent.fromJson(binding.value)
+                        val intent = Intent()
+                        if (custom.action.isNotEmpty()) intent.action = custom.action
+                        if (custom.data.isNotEmpty()) intent.data = android.net.Uri.parse(custom.data)
+                        if (custom.packageName.isNotEmpty()) intent.setPackage(custom.packageName)
+                        if (custom.category.isNotEmpty()) intent.addCategory(custom.category)
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (intent.action == null && intent.data == null && custom.packageName.isEmpty()) {
+                            Toast.makeText(ctx, "自定义 Intent 缺少 action/data/package", Toast.LENGTH_SHORT).show()
+                            return
+                        }
+                        ctx.startActivity(intent)
+                    } catch (e: Exception) {
+                        Toast.makeText(ctx, "启动自定义 Intent 失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                KeyboardKeyBindings.BindingType.BUILTIN -> {
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        when (binding.value) {
+                            KeyboardKeyBindings.BuiltinAction.SCREEN_CONTENT -> {
+                                if (!SidebarAccessibilityService.startScreenContent()) {
+                                    Toast.makeText(ctx, "请先开启 Lumetro 无障碍服务", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            KeyboardKeyBindings.BuiltinAction.CLIPBOARD_CONTENT -> {
+                                try {
+                                    ctx.startActivity(
+                                        Intent(ctx, ClipboardContentActivity::class.java)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                                    )
+                                } catch (e: Exception) {
+                                    Toast.makeText(ctx, "启动失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            KeyboardKeyBindings.BuiltinAction.PIN_POOL -> {
+                                try {
+                                    ru.queuejw.lumetro.pin.PinPoolFloating.start(
+                                        ctx.applicationContext,
+                                        side = ru.queuejw.lumetro.gesture.TriggerSide.peek()
+                                    )
+                                } catch (e: Exception) {
+                                    Toast.makeText(ctx, "启动失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    }, 200L)
+                }
+                else -> {}
+            }
+        }
     }
 }

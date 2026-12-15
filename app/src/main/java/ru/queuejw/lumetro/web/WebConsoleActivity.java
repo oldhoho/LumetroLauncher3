@@ -1,5 +1,6 @@
 package ru.queuejw.lumetro.web;
 
+import ru.queuejw.lumetro.R;
 import ru.queuejw.lumetro.components.freeform.util.ExternalLogger;
 import ru.queuejw.lumetro.ai.AiConsoleClient;
 
@@ -36,6 +37,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -58,8 +60,118 @@ public class WebConsoleActivity extends Activity {
     // v131: origins the page has explicitly registered for the embedded box
     // console iframe. Only these (plus our own backend) may navigate in-frame.
     private final Set<String> boxOrigins = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
-    private WebView web;
+    private WebView web;   // v4.1: 指向当前活动槽的 WebView（= slotWebs[activeSlot]）
     private final Handler ui = new Handler(Looper.getMainLooper());
+
+    // ===== v4.1 四槽真隔离：四个独立 WebView，各自持有会话/模式/SSE，切槽只改可见性 =====
+    private static final int SLOT_COUNT = 4;
+    private WebView[] slotWebs = new WebView[SLOT_COUNT];
+    private boolean[] slotLoaded = new boolean[SLOT_COUNT];   // 是否已 loadUrl（懒加载）
+    private String[] slotSids = new String[SLOT_COUNT];       // 各槽当前绑定的会话 id
+    private String currentBackendUrl;                          // 后端入口 URL（含 token），供懒加载槽复用
+    // v4.2: 槽0 本机搜索=原生面板(无会话)；槽2 手机控制=上半原生任务面板+下半WebView对话。
+    // 仅槽2 仍有 Web 会话，但离开时改为 clear（保留会话、只清对话内容），不再 delete 重建。
+    private static final boolean[] SLOT_EPHEMERAL = {false, false, false, false};
+    // 各槽容器（承载 WebView + 底部按钮条），用于切可见性。
+    private android.widget.FrameLayout[] slotContainers = new android.widget.FrameLayout[SLOT_COUNT];
+
+    // ===== v4.2 原生专用面板 =====
+    private SlotPanels.SearchPanel searchPanel;      // 槽0 本机搜索
+    private SlotPanels.TaskPanel taskPanel;          // 槽2 上半部任务复用
+    private final SlotPanels.Host slotHost = new SlotPanels.Host() {
+        @Override public Context context() { return WebConsoleActivity.this; }
+        @Override public void launchApp(String pkg, String name) {
+            ui.post(() -> {
+                try {
+                    Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
+                    if (i != null) { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(i); }
+                    else Toast.makeText(WebConsoleActivity.this, "无法启动 " + name, Toast.LENGTH_SHORT).show();
+                } catch (Throwable t) {
+                    Toast.makeText(WebConsoleActivity.this, "启动失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+        @Override public void reusePrompt(String text) {
+            ui.post(() -> injectPromptText(text));
+        }
+        @Override public void openSession(String sid) {
+            ui.post(() -> {
+                WebView w = slotWebs[2];
+                if (w == null) return;
+                try {
+                    w.evaluateJavascript("(function(){try{openSession(" + JSONObject.quote(sid)
+                            + ",true);}catch(e){}})()", null);
+                } catch (Throwable ignored) {}
+            });
+        }
+        @Override public void runShortcut(JSONObject skill) {
+            ui.post(() -> runShortcutViaWeb(skill));
+        }
+        @Override public void requestData() {
+            ui.postDelayed(WebConsoleActivity.this::fetchPanelData, 300);
+        }
+        @Override public void submitAppQuery(String token) {
+            // v4.4: 本机搜索框末尾 token → 工作台底部浮层实时应用匹配。
+            try { AiConsoleClient.INSTANCE.submitAppQuery(token); } catch (Throwable ignored) {}
+        }
+        /** v5.1: 当前本地搜索筛选 token（收藏回写后保留快捷栏排序）。 */
+        private String pendingFilter() {
+            try { return searchPanel == null ? "" : searchPanel.currentFilter(); } catch (Throwable e) { return ""; }
+        }
+        @Override public void openShortcutEditor() {
+            // v4.5: 九键长按快捷能力迁移而来——打开自包含编辑器，写操作后刷新快捷栏。
+            ui.post(() -> {
+                try {
+                    new ShortcutBindingEditor(WebConsoleActivity.this).show(
+                            () -> { if (searchPanel != null) searchPanel.renderShortcuts(); });
+                } catch (Throwable t) {
+                    logD("WebConsole", "openShortcutEditor failed: " + t.getMessage());
+                }
+            });
+        }
+        @Override public void replayTask(String id) {
+            ui.post(() -> showTaskReplay(id));
+        }
+        @Override public void executeTaskFlow(String id) {
+            ui.post(() -> executeTaskFlowById(id));
+        }
+        @Override public void reviewTaskFlow(String id) {
+            ui.post(() -> showTaskReview(id));
+        }
+        @Override public void renameTask(String id, String newTitle) {
+            ui.post(() -> {
+                try {
+                    ru.queuejw.lumetro.web.TaskReplayStore.getInstance(WebConsoleActivity.this).rename(id, newTitle);
+                    if (searchPanel != null) searchPanel.renderShortcuts(pendingFilter());
+                    Toast.makeText(WebConsoleActivity.this, "已重命名", Toast.LENGTH_SHORT).show();
+                } catch (Throwable t) { logD("WebConsole", "renameTask failed: " + t.getMessage()); }
+            });
+        }
+        @Override public void renameShortcut(String key, boolean free, String newTitle) {
+            ui.post(() -> {
+                try {
+                    ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings kb =
+                            ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Companion
+                                    .getInstance(WebConsoleActivity.this);
+                    if (free) {
+                        for (ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b : kb.listFree()) {
+                            if (key.equals(b.getId())) {
+                                kb.updateFree(key, new ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding(
+                                        b.getType(), b.getValue(), newTitle, b.getId()));
+                                break;
+                            }
+                        }
+                    } else {
+                        ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b = kb.getBinding(key);
+                        kb.setBinding(key, new ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding(
+                                b.getType(), b.getValue(), newTitle, b.getId()));
+                    }
+                    if (searchPanel != null) searchPanel.renderShortcuts(pendingFilter());
+                    Toast.makeText(WebConsoleActivity.this, "已重命名", Toast.LENGTH_SHORT).show();
+                } catch (Throwable t) { logD("WebConsole", "renameShortcut failed: " + t.getMessage()); }
+            });
+        }
+    };
 
     // v165: 悬浮日志层"点击=紧急刹车"用。同进程静态弱引用持有当前 WebView，
     // 让原生侧能直接 evaluateJavascript("doStop()") —— 走前端已验证可用的
@@ -77,9 +189,25 @@ public class WebConsoleActivity extends Activity {
         try {
             w.post(() -> {
                 try {
+                    // v5.9.0 根因修复：四个 UI 的 doStop 都定义在 (function(){...})() 的 IIFE
+                    // 闭包内，全局作用域根本访问不到——旧版 evaluateJavascript("typeof doStop...")
+                    // 恒返回 no-doStop 空转，且无回调检查、不触发 fallback，所以"点工作台指示刹不住、
+                    // 只能在 Web 页里手动点停止按钮"（按钮 onclick 绑定的正是闭包内的 doStop）。
+                    // 改为点击各槽都存在、且已在 IIFE 内绑定 onclick=doStop 的停止按钮，走前端
+                    // 已验证的完整链路；btnStop/rmStop/全局 doStop 三重探测，全拿不到才回退原生。
                     w.evaluateJavascript(
-                        "(typeof doStop==='function') ? (doStop(),'doStop-ok') : 'no-doStop'", null);
-                    ExternalLogger.INSTANCE.log("EmergencyStop", "evaluateJavascript doStop dispatched");
+                        "(function(){"
+                        + "try{var b=document.getElementById('btnStop');if(b&&b.onclick){b.click();return 'btnStop-ok';}}catch(e){}"
+                        + "try{var r=document.getElementById('rmStop');if(r&&r.onclick){r.click();return 'rmStop-ok';}}catch(e){}"
+                        + "try{if(typeof doStop==='function'){doStop();return 'doStop-ok';}}catch(e){}"
+                        + "return 'no-stop-handle';})()",
+                        value -> {
+                            String v = value == null ? "" : value.replace("\"", "");
+                            ExternalLogger.INSTANCE.log("EmergencyStop", "front stop result=" + v);
+                            if (v.contains("no-stop-handle")) {
+                                AiConsoleClient.INSTANCE.stopWebJob(null);
+                            }
+                        });
                 } catch (Throwable t) {
                     ExternalLogger.INSTANCE.log("EmergencyStop", "eval failed: " + t.getMessage());
                     AiConsoleClient.INSTANCE.stopWebJob(null);
@@ -114,6 +242,8 @@ public class WebConsoleActivity extends Activity {
     public static final String EXTRA_PREFILL_ONLY = "ai_prefill_only";
     /** 设置页传入：打开即停留在原生服务控制台（重启/停止/远程WEB），不直接进对话。 */
     public static final String EXTRA_OPEN_CONSOLE = "cx_open_console";
+    /** v5.0: 工作台字母匹配命中收藏任务时，从 Service 启动本 Activity 请求离线回放。 */
+    public static final String EXTRA_REPLAY_TASK = "cx_replay_task";
     private String pendingPrefill = null;
     private boolean prefillAutoSend = true;
 
@@ -131,6 +261,9 @@ public class WebConsoleActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // v3.2.32: 进入淡入改由 theme 的 windowAnimationStyle 承担（onCreate 里调
+        // overridePendingTransition 对“进入”无效）。WebView 本体在内容就绪后才淡入，
+        // 把首帧空底 + 键盘 adjustResize 重排都掩盖在淡入期，消除"呼出闪一下"。
         logD("WebConsole", "onCreate enter");
         pendingPrefill = getIntent().getStringExtra(EXTRA_PREFILL);
         prefillAutoSend = !getIntent().getBooleanExtra(EXTRA_PREFILL_ONLY, false);
@@ -172,10 +305,121 @@ public class WebConsoleActivity extends Activity {
             logD("WebConsole", "fallback openConfiguredBackend (local disabled)");
             openConfiguredBackend();
         }
+        // v4.3: 默认槽0——把启动器 prefill（工作台拼音/应用 token）导入原生搜索框，
+        // 触发本地应用匹配；无 prefill 则聚焦搜索框弹键盘。
+        if (pendingPrefill != null && activeSlot == 0 && searchPanel != null) {
+            searchPanel.setQuery(pendingPrefill);
+            pendingPrefill = null;
+        }
+        ui.postDelayed(this::focusActiveSlotInput, 120);
     }
 
     private static void logD(String tag, String msg) {
         try { ExternalLogger.INSTANCE.log(tag, msg); } catch (Throwable ignored) {}
+    }
+
+    /**
+     * v3.2.31: 每次进入 AI 窗都把焦点对准 Web 端输入框并弹出键盘，
+     * 让它像九键一样"呼出即输入"。Actvity 有 IME token + adjustResize，
+     * 这里只负责让 WebView 与 #prompt 拿到焦点、再请求软键盘。
+     * 用重试等待 #prompt 就绪（后端首次加载可能还没注入 DOM）。
+     */
+    private void focusPromptAndShowKeyboard(final int attempt) {
+        if (web == null || showingConsole) return;
+        String js = "(function(){var e=document.getElementById('prompt');"
+                + "if(!e)return false;"
+                + "try{e.focus();}catch(_){}"
+                + "try{e.setSelectionRange(e.value.length,e.value.length);}catch(_){}"
+                + "return document.activeElement===e;})()";
+        try {
+            web.evaluateJavascript(js, value -> {
+                boolean focused = "true".equals(value);
+                if (focused) {
+                    showKeyboardFor(web);
+                    // v3.2.32: 键盘弹起后淡入 Web，重排过程不可见。
+                    ui.postDelayed(WebConsoleActivity.this::revealWeb, 60);
+                } else if (attempt < 24) {
+                    ui.postDelayed(() -> focusPromptAndShowKeyboard(attempt + 1), 250);
+                }
+            });
+        } catch (Throwable t) {
+            if (attempt < 24) ui.postDelayed(() -> focusPromptAndShowKeyboard(attempt + 1), 250);
+        }
+    }
+
+    /** 让 WebView 持有焦点并显示软键盘；IME token 来自前台 Activity。 */
+    private void showKeyboardFor(WebView target) {
+        try {
+            target.requestFocus();
+            target.setFocusable(true);
+            target.setFocusableInTouchMode(true);
+            showIme(target);
+        } catch (Throwable t) {
+            logD("WebConsole", "showKeyboardFor failed: " + t.getMessage());
+        }
+    }
+
+    /** v4.2: 原生输入框（本机搜索）弹键盘。 */
+    private void showKeyboardFor(EditText target) {
+        try {
+            target.requestFocus();
+            showIme(target);
+        } catch (Throwable t) {
+            logD("WebConsole", "showKeyboardFor(edit) failed: " + t.getMessage());
+        }
+    }
+
+    private void showIme(View target) {
+        try {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showSoftInput(target, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * v3.2.36: 离开 AI 窗时清空 #prompt 里残留的拼音匹配字母。
+     * 微信输入法九键输入时拼音字母会留在输入框；匹配完点应用切走后仍残留，
+     * 下次 singleTask 复用呼出就带着旧内容，很影响体验。这里在失焦/暂停时清空。
+     * 仅当内容是纯 ASCII 字母/数字/空格（明显是匹配 token）时清空；
+     * 含中文/标点/换行的按对话草稿保留，避免误删用户真正想发给 AI 的内容。
+     * 清空同时回传空串让工作台恢复常驻应用列表；幂等，重复调用读到空串即返回。
+     */
+    private void clearPromptMatchToken() {
+        if (web == null) return;
+        String js = "(function(){"
+                + "var el=document.getElementById('prompt');"
+                + "if(!el)return false;"
+                + "var v=el.value||'';"
+                + "if(!v)return false;"
+                + "if(!/^[A-Za-z0-9 ]+$/.test(v))return false;"
+                + "try{el.blur();}catch(_){}"
+                + "el.value='';"
+                + "el.dispatchEvent(new Event('input',{bubbles:true}));"
+                + "try{CXNative.aiAppQuery('');}catch(e){}"
+                + "return true;})()";
+        try {
+            web.evaluateJavascript(js, value -> {
+                if ("true".equals(value)) logD("WebConsole", "cleared leftover match token from #prompt");
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * v3.2.32: 键盘已就位、页面已绘制后，把 WebView 从透明淡入。
+     * 这样冷启动的空底 + 键盘 adjustResize 造成的高度重排都发生在透明期，
+     * 用户看到的只有一次干净的淡入，不再"闪一下"。幂等，可重复调用。
+     */
+    private void revealWeb() {
+        if (web == null) return;
+        try {
+            if (Float.compare(web.getAlpha(), 1f) == 0) return;
+            web.animate().alpha(1f).setDuration(200)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                    .start();
+        } catch (Throwable t) {
+            try { web.setAlpha(1f); } catch (Throwable ignored) {}
+        }
     }
 
     /** 是否使用内置后端：默认开，仅当用户显式关闭时走外部地址。 */
@@ -214,6 +458,11 @@ public class WebConsoleActivity extends Activity {
                     String url = "http://127.0.0.1:8123/?token=" + token;
                     backendHost = "127.0.0.1";
                     backendPort = 8123;
+                    // v4.1: 懒加载槽用可复用的 cxkey（token 一次性会被首槽消费），
+                    // 没有 key 时回退 token（此时首槽可能已换到 Cookie，同源仍可用）。
+                    String key = BackendService.extract(state, "launch_key");
+                    currentBackendUrl = "http://127.0.0.1:8123/?cxkey="
+                            + (key != null && !key.isEmpty() ? key : token);
                     logD("WebConsole", "loadUrl local backend");
                     web.loadUrl(url);
                 } else if (attempt < LOCAL_BOOT_MAX_ATTEMPTS) {
@@ -232,21 +481,289 @@ public class WebConsoleActivity extends Activity {
     }
 
     /**
-     * 全屏 WebView + 叠加的原生服务控制台。控制台默认隐藏，正常从 AI 栏进入时
-     * 只看到 WebView；侧边栏「退出到控制台」或设置页入口会把控制台显示出来。
+     * v4.0.0: 四槽容器 —— WebView(weight=1) + 底部四槽切换按钮条
+     * （本机搜索 / AI对话 / 手机控制 / 全能模式）。每个槽独立绑定一个 Web 会话+模式，
+     * 点按钮经 JS 切槽，互不干扰。控制台仍叠加在上层，默认隐藏。
      */
     private View buildUi() {
-        android.widget.FrameLayout root = new android.widget.FrameLayout(this);
-        web = new WebView(this);
-        sLiveWeb = new WeakReference<>(web);   // v165: 供悬浮层紧急刹车直连前端 doStop
-        configureWeb(web);
-        root.addView(web, new android.widget.FrameLayout.LayoutParams(
+        // 根：纵向 = 槽显示区(weight=1) + 底部按钮条；再叠控制台。
+        android.widget.LinearLayout content = new android.widget.LinearLayout(this);
+        content.setOrientation(android.widget.LinearLayout.VERTICAL);
+        content.setBackgroundColor(0xFF151517);
+
+        // 槽显示区：FrameLayout 内叠 4 个 slotContainer，只显示 active。
+        android.widget.FrameLayout stage = new android.widget.FrameLayout(this);
+        stage.setBackgroundColor(0xFF151517);
+        for (int i = 0; i < SLOT_COUNT; i++) {
+            android.widget.FrameLayout c = new android.widget.FrameLayout(this);
+            c.setVisibility(i == activeSlot ? View.VISIBLE : View.GONE);
+            slotContainers[i] = c;
+            // v4.2: 槽0 本机搜索=纯原生面板；槽2 手机控制=上半原生任务面板+下半WebView。
+            // 面板在 ensureSlotLoaded 里挂载（懒加载），容器此时先建好。
+            stage.addView(c, new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        content.addView(stage, new android.widget.LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        content.addView(buildSlotBar(), new android.widget.LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        android.widget.FrameLayout frame = new android.widget.FrameLayout(this);
+        frame.addView(content, new android.widget.FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         consoleView = buildConsole();
         consoleView.setVisibility(View.GONE);
-        root.addView(consoleView, new android.widget.FrameLayout.LayoutParams(
+        frame.addView(consoleView, new android.widget.FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        return root;
+        // v4.3: 默认槽改为 0（本机搜索，原生面板无 WebView）。但后端启动链
+        // startLocalBackendAndOpen 依赖 web.loadUrl，故预载槽1(AI对话)作为后端载体，
+        // 并让 web 指针指向它；可见性不变（槽0 仍显示）。其余槽首次切到时懒加载。
+        ensureSlotLoaded(activeSlot);
+        if (activeSlot == 0) {
+            preloadBackendCarrier();
+        }
+        return frame;
+    }
+
+    /** v4.3: 预载槽1 WebView 作为后端鉴权载体（槽0 原生面板无 WebView），web 指针指向它。 */
+    private void preloadBackendCarrier() {
+        if (slotWebs[1] == null) ensureSlotLoaded(1);
+        web = slotWebs[1];
+        if (web != null) sLiveWeb = new WeakReference<>(web);
+        logD("WebConsole", "preloadBackendCarrier slot1 web=" + (web != null));
+    }
+
+    /** v4.3: 默认槽0 时聚焦原生搜索框；否则聚焦 Web 输入框。 */
+    private void focusActiveSlotInput() {
+        if (showingConsole) return;
+        if (activeSlot == 0) {
+            if (searchPanel != null) {
+                ui.postDelayed(() -> {
+                    EditText e = searchPanel.input();
+                    e.requestFocus();
+                    showKeyboardFor(e);
+                }, 80);
+            }
+        } else if (web != null) {
+            focusPromptAndShowKeyboard(0);
+        }
+    }
+
+    /** v4.2: 懒加载指定槽——槽0纯原生面板；槽2上半原生面板+下半WebView；其余纯WebView。 */
+    private void ensureSlotLoaded(int idx) {
+        if (idx < 0 || idx >= SLOT_COUNT || slotLoaded[idx]) return;
+        slotLoaded[idx] = true;
+
+        // ---- 槽0 本机搜索：纯原生面板，不加载 WebView / 无会话 / 零 token ----
+        if (idx == 0) {
+            searchPanel = new SlotPanels.SearchPanel(this, slotHost);
+            View panel = searchPanel.build();
+            slotContainers[idx].addView(panel, new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            // v4.4: 应用匹配改由输入框 token → 工作台底部浮层实时显示；本面板只渲染快捷界面，
+            // 不再喂应用列表。快捷绑定数据在 SearchPanel.build 里从 KeyboardKeyBindings 读取。
+            logD("WebConsole", "ensureSlotLoaded[0] native search + shortcuts panel");
+            return;
+        }
+
+        WebView w = new WebView(this);
+        w.setAlpha(0f);
+        configureWeb(w, idx);
+        slotWebs[idx] = w;
+
+        if (idx == 2) {
+            // v4.8: 移除上半部原生任务面板（局促）——手机控制槽改为 WebView 占满，
+            // 对话空间不再被收藏/历史/快捷 tab 挤压。原面板数据回调保留但 taskPanel=null，
+            // 全部有 null 守卫，不会报错；快捷指令能力已迁至「模块 DIY」与本地搜索「快捷」栏。
+            slotContainers[idx].addView(w, new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else {
+            slotContainers[idx].addView(w, new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+
+        // 默认槽即当前 web 指针；设实时弱引用供紧急刹车。
+        if (idx == activeSlot) {
+            web = w;
+            sLiveWeb = new WeakReference<>(w);
+        }
+        String url = currentBackendUrl;
+        if (url != null && !url.isEmpty()) {
+            // 后端已就绪（切到新槽）：直接加载该槽。
+            w.loadUrl(url);
+        }
+        // url 为 null（首个默认槽）：onCreate 随后走 startLocalBackendAndOpen，
+        // 它会 web.loadUrl(web 即本槽)，避免重复启动后端。
+        logD("WebConsole", "ensureSlotLoaded[" + idx + "] " + SLOT_LABELS[idx] + " url=" + (url != null ? url : "pending, wait onCreate"));
+    }
+
+    /**
+     * v4.0.0: 底部四槽按钮条。四个固定槽：搜索/对话/控制/全能。
+     * 点击走 CXNative.switchSlot(index) → 原生 evaluateJavascript 调 Web 端切槽。
+     * 按钮 tag 为槽索引，选中态由 updateSlotUi(index) 更新。
+     */
+    private static final String[] SLOT_LABELS = {"本机搜索", "AI对话", "手机控制", "自定义模式"};
+    // v4.3: 槽3（自定义模式）名称可由用户长按底部按钮修改，存本地。
+    private static final String KEY_CUSTOM_SLOT_NAME = "custom_slot_name";
+    private String slotLabel(int i) {
+        if (i == 3) {
+            try {
+                String n = getSharedPreferences(PREFS_AI, MODE_PRIVATE).getString(KEY_CUSTOM_SLOT_NAME, "");
+                if (n != null && !n.trim().isEmpty()) return n.trim();
+            } catch (Throwable ignored) {}
+        }
+        return SLOT_LABELS[i];
+    }
+    private android.widget.LinearLayout slotBar;
+    private View buildSlotBar() {
+        android.widget.LinearLayout bar = new android.widget.LinearLayout(this);
+        slotBar = bar;
+        bar.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        bar.setBackgroundColor(0xFF1E1E20);
+        bar.setPadding(0, dp(6), 0, dp(6) + getNavigationBarSafeBottom());
+        int count = SLOT_LABELS.length;
+        for (int i = 0; i < count; i++) {
+            TextView b = new TextView(this);
+            b.setText(slotLabel(i));
+            b.setTag(i);
+            b.setGravity(android.view.Gravity.CENTER);
+            b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f);
+            b.setPadding(dp(4), dp(9), dp(4), dp(9));
+            android.widget.LinearLayout.LayoutParams lp =
+                    new android.widget.LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            b.setLayoutParams(lp);
+            b.setOnClickListener(v -> {
+                int idx = (Integer) v.getTag();
+                try { switchSlot(idx); } catch (Throwable ignored) {}
+            });
+            // v4.3: 仅槽3（自定义模式）支持长按重命名。
+            if (i == 3) b.setOnLongClickListener(v -> { showRenameSlot3Dialog(); return true; });
+            bar.addView(b);
+        }
+        updateSlotUi(activeSlot);
+        return bar;
+    }
+
+    /** 底部安全区（手势条）高度，避免按钮被系统手势条遮挡。 */
+    private int getNavigationBarSafeBottom() {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            try {
+                android.view.WindowInsets insets = getWindow().getDecorView().getRootWindowInsets();
+                if (insets != null) {
+                    android.graphics.Insets nav = insets.getInsets(android.view.WindowInsets.Type.navigationBars());
+                    return Math.max(0, nav.bottom);
+                }
+            } catch (Throwable ignored) {}
+        }
+        return 0;
+    }
+
+    /** 更新四槽按钮选中态（选中=品牌色实心，其余=灰底）。 */
+    private void updateSlotUi(final int active) {
+        ui.post(() -> {
+            if (slotBar == null) return;
+            for (int i = 0; i < slotBar.getChildCount(); i++) {
+                View c = slotBar.getChildAt(i);
+                if (!(c instanceof TextView)) continue;
+                TextView b = (TextView) c;
+                boolean on = (i == active);
+                b.setBackgroundColor(on ? 0xFF4A7DFF : 0xFF2A2A2E);
+                b.setTextColor(on ? 0xFFFFFFFF : 0xFFB8B8BE);
+                b.setTypeface(null, on ? (android.graphics.Typeface.BOLD) : android.graphics.Typeface.NORMAL);
+            }
+        });
+    }
+
+    /** v4.3: 长按槽3按钮重命名自定义模式（本地保存 + 同步 Web 侧 modeDefs.custom.name）。 */
+    private void showRenameSlot3Dialog() {
+        final EditText et = new EditText(this);
+        et.setSingleLine(true);
+        et.setHint("自定义模式");
+        et.setText(slotLabel(3));
+        et.setSelection(et.getText().length());
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("重命名模式")
+                .setMessage("给第 4 个槽的模式起个名字")
+                .setView(et)
+                .setPositiveButton("保存", (d, w) -> {
+                    String name = et.getText().toString().trim();
+                    if (name.isEmpty()) name = "自定义模式";
+                    try {
+                        getSharedPreferences(PREFS_AI, MODE_PRIVATE).edit()
+                                .putString(KEY_CUSTOM_SLOT_NAME, name).apply();
+                    } catch (Throwable ignored) {}
+                    updateSlotUi(activeSlot);
+                    applyCustomSlotNameToWeb(name);
+                    Toast.makeText(this, "已重命名为：" + name, Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /**
+     * v4.3: 把自定义模式名同步到 Web 侧 modeDefs.custom.name（不改 index.html）。
+     * 槽3 WebView 已加载时立即注入；未加载时也在其 onPageFinished 补注入。
+     */
+    private void applyCustomSlotNameToWeb(String name) {
+        WebView w = slotWebs[3];
+        if (w == null) return;
+        String js = "(function(){try{if(typeof modeDefs!=='undefined'&&modeDefs.custom){"
+                + "modeDefs.custom.name=" + JSONObject.quote(name) + ";"
+                + "if(typeof saveModeDefs==='function')saveModeDefs();"
+                + "if(typeof renderMode==='function')renderMode();"
+                + "if(typeof renderPrompts==='function')renderPrompts();"
+                + "}}catch(e){}})()";
+        try { w.evaluateJavascript(js, null); } catch (Throwable ignored) {}
+        logD("WebConsole", "applyCustomSlotNameToWeb=" + name);
+    }
+
+    /**
+     * v4.0.0: 切到指定槽。四个槽各自绑定一个 Web 会话 + 模式：
+     *   0 本机搜索=原生搜索页（九键/拼音匹配，零 token）
+     *   1 AI对话  =chat（锁定纯对话）
+     *   2 手机控制=device（锁定手机控制）
+     *   3 自定义模式=custom（完整 Web 端，可改名）
+     * v4.1: 真隔离——每槽一个独立 WebView，切槽仅可见性切换，不 reload、不中断后台任务。
+     * v4.3: 默认槽改为 0（本机搜索）。
+     */
+    private volatile int activeSlot = 0; // v4.3 默认本机搜索槽
+    // v4.3: 槽1锁 chat、槽2锁 device、槽3改 custom（完整 Web，名字可自定义）。
+    // 槽0 无 WebView（原生面板），mode 占位不生效。
+    private static final String[] SLOT_MODES = {"chat", "chat", "device", "custom"};
+
+    private void switchSlot(int idx) {
+        if (idx < 0 || idx >= SLOT_COUNT || idx == activeSlot) return;
+        int prev = activeSlot;
+        // v4.7: 本机搜索槽一旦不在前台（被切走）立即清空输入框 + 清工作台匹配。
+        if (prev == 0 && searchPanel != null) searchPanel.clearInput();
+        activeSlot = idx;
+        // v4.1: 真隔离切槽 = 懒加载目标槽 + 可见性切换，不 reload、不 openSession，
+        // 原槽的会话/SSE/滚动位置原样保留在它自己的 WebView 里。
+        ensureSlotLoaded(idx);
+        web = slotWebs[idx];
+        if (web != null) sLiveWeb = new WeakReference<>(web);
+        for (int i = 0; i < SLOT_COUNT; i++) {
+            if (slotContainers[i] != null) slotContainers[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
+        }
+        updateSlotUi(idx);
+        try { AiConsoleClient.INSTANCE.submitAppQuery(""); } catch (Throwable ignored) {}
+        if (idx == 0) {
+            // v4.2: 本机搜索槽——聚焦原生搜索框并弹键盘。
+            if (searchPanel != null && !showingConsole) {
+                ui.postDelayed(() -> {
+                    EditText e = searchPanel.input();
+                    e.requestFocus();
+                    showKeyboardFor(e);
+                }, 80);
+            }
+        } else if (web != null && !showingConsole) {
+            // 切回对话槽时重新聚焦输入并弹键盘（真隔离下各槽 DOM 已就绪）。
+            revealWeb();   // v4.3: 后台预载槽 alpha=0，切到即淡入，避免短暂黑屏。
+            ui.postDelayed(() -> focusPromptAndShowKeyboard(0), 80);
+        }
+        logD("WebConsole", "switchSlot " + prev + " -> " + idx + " " + slotLabel(idx)
+                + " (visibility swap, no reload)");
     }
 
     /** 原生服务控制台：两个终端入口 + 服务控制 + 状态 + 运行日志。 */
@@ -434,7 +951,7 @@ public class WebConsoleActivity extends Activity {
         }));
     }
 
-    private void configureWeb(WebView w) {
+    private void configureWeb(final WebView w, final int slotIdx) {
         WebSettings s = w.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);      // localStorage (session id)
@@ -453,6 +970,38 @@ public class WebConsoleActivity extends Activity {
             CookieManager.getInstance().setAcceptThirdPartyCookies(w, false);
         }
         w.setWebViewClient(new WebViewClient() {
+            /**
+             * v4.6/v4.8: 物理隔离——槽1/槽2/槽3 的主文档从 assets 里的独立前端提供
+             * （chat.html/device.html/normal.html），而非后端 index.html。请求 URL 仍是
+             * http://127.0.0.1:8123/?cxkey=...（同源，前端 token/cxkey 鉴权与 /api/ 请求照常），
+             * 仅把主 HTML 内容换成对应版本。normal.html 与 index.html 功能一致，仅会话列表/搜索
+             * 排除 cx/ 域特殊会话。API 请求一律放行到后端，不碰 codexd.py / RuntimePayload / 缓存逻辑。
+             */
+            @Override
+            public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view,
+                    WebResourceRequest req) {
+                try {
+                    Uri u = req.getUrl();
+                    if (u == null || !"GET".equalsIgnoreCase(req.getMethod())) return null;
+                    if (!req.isForMainFrame()) return null; // 只拦主文档，iframe 子框架放行
+                    String path = u.getPath();
+                    if (path == null || !(("/".equals(path)) || ("/index.html".equals(path)))) return null;
+                    // 用 configureWeb 捕获的 slotIdx 判断，不依赖 slotWebs 数组赋值时机。
+                    // v4.8: 槽3（正常/自定义完整 Web 端）也走派生前端 normal.html——
+                    // 与后端 index.html 功能一致，仅会话列表/搜索排除 cx/ 域特殊会话，
+                    // 实现"特殊会话不出现在正常会话管理"。红线 index.html 不动。
+                    String asset = null;
+                    if (slotIdx == 1) asset = "payload/codexweb/ui/chat.html";
+                    else if (slotIdx == 2) asset = "payload/codexweb/ui/device.html";
+                    else if (slotIdx == 3) asset = "payload/codexweb/ui/normal.html";
+                    if (asset == null) return null;
+                    java.io.InputStream is = getAssets().open(asset);
+                    return new android.webkit.WebResourceResponse("text/html", "UTF-8", is);
+                } catch (Throwable t) {
+                    logD("WebConsole", "front intercept failed: " + t.getMessage());
+                    return null; // 兜底：放行到后端原始页面
+                }
+            }
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 Uri u = req.getUrl();
@@ -484,7 +1033,22 @@ public class WebConsoleActivity extends Activity {
                     clean = clean.replaceAll("[?&]$", "");
                     view.loadUrl("javascript:history.replaceState(null,'','" + clean + "')");
                 }
+                // v4.2: 槽0 已是原生面板，无 WebView；此处只处理 1/2/3。
+                // 每个 WebView 绑定自己的会话+模式（真隔离核心）。
+                injectSlotBinding(view, slotIdx, 0);
                 injectPrefill(view, 0);
+                injectNativeShortcuts(view, 0);
+                // v4.3: 槽1锁chat/槽2锁device/槽3锁custom——隐藏模式切换入口 +
+                // 精简界面（移除与本槽无关的工具按钮），纯运行时 JS，不改 index.html。
+                injectSlotChrome(view, slotIdx, 0);
+                // v4.3: 槽3 恢复用户自定义的显示名到 Web 侧。
+                if (slotIdx == 3) applyCustomSlotNameToWeb(slotLabel(3));
+                // v4.2: 槽2 页面就绪后，经 WebView api() 拉取收藏/历史/快捷指令数据。
+                if (slotIdx == 2) fetchPanelData();
+                // v3.2.31: 页面就绪后聚焦输入框并弹键盘（仅活动槽，呼出即可输入）。
+                if (slotIdx == activeSlot) focusPromptAndShowKeyboard(0);
+                // v3.2.32: 兜底淡入（仅活动槽）。
+                if (slotIdx == activeSlot) ui.postDelayed(WebConsoleActivity.this::revealWeb, 500);
             }
         });
         w.setWebChromeClient(new WebChromeClient() {
@@ -642,6 +1206,23 @@ public class WebConsoleActivity extends Activity {
             }
         }
 
+        /* ===== v6.1.2: 手机控制任务草稿桥——供紧急刹车(native stopWebJob，前端收不到 end)兜底归档失败记录 ===== */
+        @JavascriptInterface
+        public void cacheFailDraft(String title, String turnsJson, String stepsJson) {
+            try { AiConsoleClient.INSTANCE.cacheFailDraft(title, turnsJson, stepsJson); }
+            catch (Throwable t) { logD("WebConsole", "cacheFailDraft failed: " + t.getMessage()); }
+        }
+        @JavascriptInterface
+        public void clearFailDraft() {
+            try { AiConsoleClient.INSTANCE.clearFailDraft(); }
+            catch (Throwable t) { logD("WebConsole", "clearFailDraft failed: " + t.getMessage()); }
+        }
+        @JavascriptInterface
+        public boolean archiveFailDraftNative(String reason) {
+            try { return AiConsoleClient.INSTANCE.archiveFailDraftNative(reason); }
+            catch (Throwable t) { return false; }
+        }
+
         /** v131: register the box bridge origin so its hosted console iframe can
          *  navigate inside the WebView instead of being sent to the browser. */
         @JavascriptInterface
@@ -694,11 +1275,343 @@ public class WebConsoleActivity extends Activity {
             ui.post(WebConsoleActivity.this::openRemote);
         }
 
+        /** 侧栏「启动器设置」：打开工作台设置页（AI 窗/九键/图标包等）。 */
+        @JavascriptInterface
+        public void openLauncherSettings() {
+            ui.post(() -> {
+                try {
+                    Intent i = new Intent(WebConsoleActivity.this,
+                            ru.queuejw.lumetro.components.freeform.WorkbenchSettingsActivity.class);
+                    startActivity(i);
+                } catch (Throwable t) {
+                    Toast.makeText(WebConsoleActivity.this, "无法打开设置：" + t.getMessage(),
+                            Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        /** 侧栏「控制台」：切到原生服务控制台（重启/停止/远程 WEB/显示 PIN）。 */
+        @JavascriptInterface
+        public void openNativeConsole() {
+            ui.post(WebConsoleActivity.this::showConsole);
+        }
+
+        /**
+         * v3.2.29: 输入框正在拼的字母 → 转发给工作台做 T9 应用匹配（工作台常驻底部）。
+         * 经 AiConsoleClient 单例 sink 跨组件传递，避免 Activity 与浮层相互持有引用。
+         */
+        @JavascriptInterface
+        public void aiAppQuery(String q) {
+            // @JavascriptInterface 运行在 WebView 的 JavaBridge 后台线程，
+            // 而下游 sink 要操作工作台浮层的 View（removeAllViews/addView），
+            // 必须切回主线程，否则 CalledFromWrongThreadException 被 runCatching
+            // 吞掉 → 应用槽位被清空且不再重建 → 工作台空白。
+            final String query = q == null ? "" : q;
+            ui.post(() -> {
+                try {
+                    AiConsoleClient.INSTANCE.submitAppQuery(query);
+                } catch (Throwable ignored) {}
+            });
+        }
+
+        /** v4.1: 槽绑定脚本回传该槽会话 id，原生持有以便一次性槽离开时销毁。 */
+        @JavascriptInterface
+        public void cxSlotSid(int idx, String sid) {
+            if (idx < 0 || idx >= SLOT_COUNT) return;
+            slotSids[idx] = sid;
+            logD("WebConsole", "cxSlotSid[" + idx + "]=" + (sid == null ? "" : sid));
+        }
+
+        // ===== v4.8: 收藏任务（离线完整回放）——由前端整段对话回传，纯本地入库 =====
+        @JavascriptInterface
+        public void saveTaskReplay(final String title, final String turnsJson) {
+            saveTaskReplayFlow(title, turnsJson, "[]");
+        }
+
+        /** v5.1: 收藏任务流程——连同编排的确定性步骤一起入库，按指令去重。 */
+        @JavascriptInterface
+        public void saveTaskReplayFlow(final String title, final String turnsJson, final String stepsJson) {
+            ui.post(() -> {
+                try {
+                    String id = TaskReplayStore.getInstance(WebConsoleActivity.this)
+                            .add(title == null ? "任务" : title,
+                                 turnsJson == null ? "[]" : turnsJson,
+                                 stepsJson == null ? "[]" : stepsJson);
+                    if (searchPanel != null) searchPanel.renderShortcuts(
+                            activeSlot == 0 ? searchPanel.currentFilter() : "");
+                    if (id.isEmpty()) {
+                        Toast.makeText(WebConsoleActivity.this, "该任务已收藏，未重复添加", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(WebConsoleActivity.this,
+                                "已收藏任务流程（" + TaskReplayStore.getInstance(WebConsoleActivity.this).list().size() + "）",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                    logD("WebConsole", "saveTaskReplayFlow id=" + id);
+                } catch (Throwable t) {
+                    logD("WebConsole", "saveTaskReplayFlow failed: " + t.getMessage());
+                }
+            });
+        }
+
+        /** v5.2: 任务完成后自动归档——静默入库（去重+上限10 FIFO），刷新快捷栏，无 Toast 打扰。
+         *  返回是否真正新增（供前端决定是否提示）。零 token、不联网。 */
+        @JavascriptInterface
+        public boolean archiveAutoTask(final String title, final String turnsJson, final String stepsJson) {
+            final boolean[] added = {false};
+            ui.post(() -> {
+                try {
+                    String id = TaskReplayStore.getInstance(WebConsoleActivity.this)
+                            .add(title == null || title.trim().isEmpty() ? "任务" : title,
+                                 turnsJson == null ? "[]" : turnsJson,
+                                 stepsJson == null ? "[]" : stepsJson);
+                    added[0] = !id.isEmpty();
+                    // v5.3: 归档任务不再进快捷栏，无需 renderShortcuts；历史面板由前端自行刷新。
+                    logD("WebConsole", "archiveAutoTask added=" + added[0]
+                            + " total=" + TaskReplayStore.getInstance(WebConsoleActivity.this).list().size());
+                } catch (Throwable t) {
+                    logD("WebConsole", "archiveAutoTask failed: " + t.getMessage());
+                }
+            });
+            return added[0];
+        }
+
+        // ===== v5.3: 手机控制槽「历史记录」面板——归档任务统一管理，纯本地零 token =====
+        /** 同步返回归档任务列表 JSON：[{id,title,ts,steps}]，供 device.html 渲染历史面板。 */
+        @JavascriptInterface
+        public String listArchivedTasks() {
+            try {
+                org.json.JSONArray arr = new org.json.JSONArray();
+                for (ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr
+                        : ru.queuejw.lumetro.web.TaskReplayStore.getInstance(WebConsoleActivity.this).list()) {
+                    org.json.JSONObject o = new org.json.JSONObject();
+                    o.put("id", tr.getId());
+                    o.put("title", tr.getTitle());
+                    o.put("ts", tr.getTs());
+                    int n = 0;
+                    try { n = new JSONArray(tr.getStepsJson()).length(); } catch (Throwable ig) {}
+                    o.put("steps", n);
+                    arr.put(o);
+                }
+                return arr.toString();
+            } catch (Throwable t) { return "[]"; }
+        }
+
+        /** 点击归档任务：真实执行其流程（复用 v5.2 的 flow 回放）。 */
+        @JavascriptInterface
+        public void runArchivedTask(final String id) {
+            ui.post(() -> executeTaskFlowById(id));
+        }
+
+        /** 长按/更多：流程审查——原生可编辑步骤列表，支持手动调整后保存/执行。 */
+        @JavascriptInterface
+        public void reviewArchivedTask(final String id) {
+            ui.post(() -> showTaskReview(id));
+        }
+
+        /** 重命名归档任务：原生输入框，回调写库。 */
+        @JavascriptInterface
+        public void renameArchivedTask(final String id, final String current) {
+            ui.post(() -> showArchiveRename(id, current));
+        }
+
+        /** 删除归档任务。 */
+        @JavascriptInterface
+        public void removeArchivedTask(final String id) {
+            ui.post(() -> {
+                try {
+                    TaskReplayStore.getInstance(WebConsoleActivity.this).remove(id);
+                    Toast.makeText(WebConsoleActivity.this, "已删除该历史任务", Toast.LENGTH_SHORT).show();
+                    if (slotWebs[2] != null) slotWebs[2].evaluateJavascript(
+                            "window.__cxHistoryDirty && window.__cxHistoryDirty()", null);
+                } catch (Throwable t) { logD("WebConsole", "removeArchivedTask failed: " + t.getMessage()); }
+            });
+        }
+
+        /** v5.6: 收藏归档任务到本地搜索快捷栏——转成 AI_TASK 类型自由快捷，点按直接真实执行流程。 */
+        @JavascriptInterface
+        public void favoriteArchivedTask(final String id) {
+            ui.post(() -> {
+                try {
+                    ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr =
+                            TaskReplayStore.getInstance(WebConsoleActivity.this).get(id);
+                    if (tr == null) {
+                        Toast.makeText(WebConsoleActivity.this, "任务已不存在", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    String title = tr.getTitle();
+                    // v5.7: 去重——同一历史任务只允许收藏一次。按 AI_TASK 类型 + value=任务id 判定，
+                    // 已存在则只提示、不再 addFree（addFree 每次生成新 id 会重复追加）。
+                    boolean exists = false;
+                    for (ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding fb
+                            : ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Companion
+                                    .getInstance(WebConsoleActivity.this).listFree()) {
+                        if (fb.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK
+                                && id.equals(fb.getValue())) { exists = true; break; }
+                    }
+                    if (exists) {
+                        Toast.makeText(WebConsoleActivity.this, "该任务已在快捷栏，请勿重复收藏", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding binding =
+                            new ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding(
+                                    ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK,
+                                    id, title, "");
+                    ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Companion
+                            .getInstance(WebConsoleActivity.this).addFree(binding);
+                    String filter = searchPanel == null ? "" : searchPanel.currentFilter();
+                    if (searchPanel != null) searchPanel.renderShortcuts(filter);
+                    Toast.makeText(WebConsoleActivity.this, "已收藏至快捷栏：" + title, Toast.LENGTH_SHORT).show();
+                } catch (Throwable t) { logD("WebConsole", "favoriteArchivedTask failed: " + t.getMessage()); }
+            });
+        }
+
+        // ===== v6.0: 失败/未完成任务记录（手机控制槽，纯本地零 token）=====
+        /** 失败任务入库（含指令原文、对话轮次、闭环步骤、失败原因），不入成功归档、不可回放。 */
+        @JavascriptInterface
+        public boolean archiveFailedTask(final String title, final String turnsJson,
+                                         final String stepsJson, final String reason) {
+            try {
+                ru.queuejw.lumetro.web.FailedTaskStore.getInstance(WebConsoleActivity.this).add(
+                        title == null || title.trim().isEmpty() ? "任务" : title,
+                        turnsJson == null ? "[]" : turnsJson,
+                        stepsJson == null ? "[]" : stepsJson,
+                        reason == null ? "" : reason);
+                logD("WebConsole", "archiveFailedTask reason=" + reason);
+                return true;
+            } catch (Throwable t) {
+                logD("WebConsole", "archiveFailedTask failed: " + t.getMessage());
+                return false;
+            }
+        }
+
+        /** 同步返回失败记录列表 JSON：[{id,title,ts,steps,reason}]，供 device.html 渲染。 */
+        @JavascriptInterface
+        public String listFailedTasks() {
+            try {
+                org.json.JSONArray arr = new org.json.JSONArray();
+                for (ru.queuejw.lumetro.web.FailedTaskStore.FailedTask f
+                        : ru.queuejw.lumetro.web.FailedTaskStore.getInstance(WebConsoleActivity.this).list()) {
+                    org.json.JSONObject o = new org.json.JSONObject();
+                    o.put("id", f.getId());
+                    o.put("title", f.getTitle());
+                    o.put("ts", f.getTs());
+                    o.put("reason", f.getReason());
+                    int n = 0;
+                    try { n = new JSONArray(f.getStepsJson()).length(); } catch (Throwable ig) {}
+                    o.put("steps", n);
+                    arr.put(o);
+                }
+                return arr.toString();
+            } catch (Throwable t) { return "[]"; }
+        }
+
+        /** 查看失败记录详情：原生弹窗展示指令原文+失败原因+对话轮次（只读，可复制）。 */
+        @JavascriptInterface
+        public void showFailedTask(final String id) {
+            ui.post(() -> {
+                try {
+                    ru.queuejw.lumetro.web.FailedTaskStore.FailedTask f =
+                            ru.queuejw.lumetro.web.FailedTaskStore.getInstance(WebConsoleActivity.this)
+                                    .list().stream().filter(x -> id.equals(x.getId())).findFirst().orElse(null);
+                    if (f == null) {
+                        Toast.makeText(WebConsoleActivity.this, "记录已不存在", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    StringBuilder sb = new StringBuilder();
+                    sb.append("失败原因：").append(f.getReason()).append("\n\n");
+                    sb.append("指令：").append(f.getTitle()).append("\n\n");
+                    int n = 0;
+                    try { n = new JSONArray(f.getTurnsJson()).length(); } catch (Throwable ig) {}
+                    sb.append("对话轮次：").append(n).append("\n\n");
+                    try {
+                        org.json.JSONArray turns = new org.json.JSONArray(f.getTurnsJson());
+                        for (int i = 0; i < turns.length(); i++) {
+                            org.json.JSONObject t = turns.optJSONObject(i);
+                            if (t == null) continue;
+                            sb.append("【").append(t.optString("role", "?")).append("】")
+                              .append(t.optString("text", "")).append("\n\n");
+                        }
+                    } catch (Throwable ig) { sb.append(f.getTurnsJson()); }
+                    ScrollView sv = new ScrollView(WebConsoleActivity.this);
+                    TextView tv = new TextView(WebConsoleActivity.this);
+                    tv.setText(sb.toString());
+                    tv.setTextIsSelectable(true);
+                    tv.setTextSize(13);
+                    tv.setPadding(28, 20, 28, 20);
+                    sv.addView(tv);
+                    new AlertDialog.Builder(WebConsoleActivity.this)
+                            .setTitle("失败任务详情")
+                            .setView(sv)
+                            .setPositiveButton("关闭", null)
+                            .show();
+                } catch (Throwable t) {
+                    logD("WebConsole", "showFailedTask failed: " + t.getMessage());
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void removeFailedTask(final String id) {
+            ui.post(() -> {
+                try {
+                    ru.queuejw.lumetro.web.FailedTaskStore.getInstance(WebConsoleActivity.this).remove(id);
+                    Toast.makeText(WebConsoleActivity.this, "已删除该失败记录", Toast.LENGTH_SHORT).show();
+                    refreshFailPanel();
+                } catch (Throwable t) { logD("WebConsole", "removeFailedTask failed: " + t.getMessage()); }
+            });
+        }
+
+        @JavascriptInterface
+        public void clearFailedTasks() {
+            ui.post(() -> {
+                try {
+                    ru.queuejw.lumetro.web.FailedTaskStore.getInstance(WebConsoleActivity.this).clear();
+                    Toast.makeText(WebConsoleActivity.this, "失败记录已清空", Toast.LENGTH_SHORT).show();
+                    refreshFailPanel();
+                } catch (Throwable t) { logD("WebConsole", "clearFailedTasks failed: " + t.getMessage()); }
+            });
+        }
+
+        private void refreshFailPanel() {
+            if (slotWebs[2] != null) slotWebs[2].evaluateJavascript(
+                    "window.__cxFailDirty && window.__cxFailDirty()", null);
+        }
+
+        // ===== v4.2: WebView api() 拉到的面板数据回传原生（JavaBridge 线程 → 主线程）=====
+        @JavascriptInterface
+        public void panelFavorites(String json) {
+            ui.post(() -> { if (taskPanel != null) taskPanel.feedFavorites(json); });
+        }
+        @JavascriptInterface
+        public void panelHistory(String json) {
+            ui.post(() -> { if (taskPanel != null) taskPanel.feedHistory(json); });
+        }
+        @JavascriptInterface
+        public void panelShortcuts(String json) {
+            ui.post(() -> { if (taskPanel != null) taskPanel.feedShortcuts(json); });
+        }
+
         @JavascriptInterface
         public String batteryState() {
             if (android.os.Build.VERSION.SDK_INT < 23) return "unsupported";
             android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
             return pm.isIgnoringBatteryOptimizations(getPackageName()) ? "ignored" : "optimized";
+        }
+
+        /**
+         * v5.8: 本地应用名→包名参考。同步返回，运行在 JavaBridge 后台线程；
+         * AppNameResolver 只读 PackageManager/SharedPreferences，不碰 View，线程安全。
+         * 零 token、不联网、不改后端。前端在手机控制 send 前调用，把真实包名附到指令尾。
+         */
+        @JavascriptInterface
+        public String resolveAppHint(String query) {
+            try {
+                return ru.queuejw.lumetro.web.AppNameResolver.resolve(
+                        WebConsoleActivity.this, query == null ? "" : query);
+            } catch (Throwable t) {
+                logD("WebConsole", "resolveAppHint failed: " + t.getMessage());
+                return "";
+            }
         }
 
         @JavascriptInterface
@@ -772,6 +1685,107 @@ public class WebConsoleActivity extends Activity {
                 } catch (Exception e) {
                     shareDone(false, "无法调起系统分享：" + safeMsg(e));
                     appendLog("share bundle failed: " + safeMsg(e));
+                } finally {
+                    if (out != null) try { out.close(); } catch (IOException ignored) {}
+                }
+            });
+        }
+
+        /** v6.0: 导出调试反馈包——ExternalLogger 日志 + 失败任务记录，
+         *  写成 txt 文件经 ExportFileProvider 走系统分享，供用户反馈粘贴。纯本地零 token。 */
+        @JavascriptInterface
+        public void exportDebugLog() {
+            ui.post(() -> {
+                OutputStream out = null;
+                try {
+                    StringBuilder sb = new StringBuilder();
+                    sb.append("===== Lumetro 调试反馈包 =====\n");
+                    try {
+                        android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+                        sb.append("版本：").append(pi.versionName).append(" (")
+                          .append(android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P
+                                  ? pi.getLongVersionCode() : pi.versionCode).append(")\n");
+                    } catch (Exception ignored) {}
+                    sb.append("设备：").append(android.os.Build.MANUFACTURER).append(" ")
+                      .append(android.os.Build.MODEL).append(" / Android ")
+                      .append(android.os.Build.VERSION.RELEASE).append("\n");
+                    sb.append("时间：").append(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+                            java.util.Locale.getDefault()).format(new java.util.Date())).append("\n\n");
+
+                    sb.append("===== 失败/未完成任务记录（最近） =====\n");
+                    try {
+                        java.util.List<ru.queuejw.lumetro.web.FailedTaskStore.FailedTask> fails =
+                                ru.queuejw.lumetro.web.FailedTaskStore.getInstance(WebConsoleActivity.this).list();
+                        if (fails.isEmpty()) sb.append("（无失败记录）\n");
+                        for (ru.queuejw.lumetro.web.FailedTaskStore.FailedTask f : fails) {
+                            sb.append("\n[").append(new java.text.SimpleDateFormat("MM-dd HH:mm",
+                                    java.util.Locale.getDefault()).format(new java.util.Date(f.getTs())))
+                              .append("] ").append(f.getTitle()).append("\n")
+                              .append("原因：").append(f.getReason()).append("\n");
+                            try {
+                                org.json.JSONArray turns = new org.json.JSONArray(f.getTurnsJson());
+                                for (int i = 0; i < turns.length(); i++) {
+                                    org.json.JSONObject t = turns.optJSONObject(i);
+                                    if (t == null) continue;
+                                    sb.append("  <").append(t.optString("role", "?")).append("> ")
+                                      .append(t.optString("text", "")).append("\n");
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    } catch (Throwable t) { sb.append("（读取失败记录出错：").append(t.getMessage()).append("）\n"); }
+
+                    sb.append("\n===== 运行日志 lumetro_debug.log（仅本次启动会话）=====\n");
+                    try {
+                        String path = ExternalLogger.INSTANCE.dumpPath();
+                        if (path != null) {
+                            java.io.File lf = new java.io.File(path);
+                            if (lf.isFile()) {
+                                java.io.BufferedReader br = new java.io.BufferedReader(
+                                        new java.io.FileReader(lf));
+                                String line;
+                                /* v6.0.3: 只导出本次启动会话的日志，不夹带历史会话旧日志。
+                                   每次进程启动 ExternalLogger.install() 会写一行
+                                   "===== SESSION START ====="；遍历时遇到就清空缓冲，
+                                   最终 tail 只剩最后一个 SESSION START 及其后的内容。
+                                   仍保留 2000 行安全上限，防单次会话异常过长。*/
+                                java.util.ArrayDeque<String> tail = new java.util.ArrayDeque<>();
+                                while ((line = br.readLine()) != null) {
+                                    if (line.contains("===== SESSION START =====")) tail.clear();
+                                    tail.add(line);
+                                    if (tail.size() > 2000) tail.removeFirst();
+                                }
+                                br.close();
+                                for (String s : tail) sb.append(s).append("\n");
+                            } else sb.append("（日志文件不存在）\n");
+                        } else sb.append("（日志路径不可用）\n");
+                    } catch (Throwable t) { sb.append("（读取日志出错：").append(t.getMessage()).append("）\n"); }
+
+                    File dir = new File(getFilesDir(), "exports");
+                    if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdir exports failed");
+                    File[] old = dir.listFiles((d, n) -> n != null && n.startsWith("debug-") && n.endsWith(".txt"));
+                    if (old != null) {
+                        java.util.Arrays.sort(old, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+                        for (int i = 2; i < old.length; i++) old[i].delete();
+                    }
+                    String name = "debug-" + System.currentTimeMillis() + ".txt";
+                    File f = new File(dir, name);
+                    out = new FileOutputStream(f);
+                    out.write(sb.toString().getBytes("UTF-8"));
+                    out.close();
+                    out = null;
+
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType("text/plain");
+                    send.putExtra(Intent.EXTRA_STREAM, ExportFileProvider.uriFor(name));
+                    send.putExtra(Intent.EXTRA_SUBJECT, "Lumetro 调试反馈 " + new java.text.SimpleDateFormat(
+                            "MMdd-HHmm", java.util.Locale.getDefault()).format(new java.util.Date()));
+                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(send, "导出调试反馈"));
+                    shareDone(true, "已导出调试包（" + (f.length() / 1024) + " KB）");
+                    appendLog("exportDebugLog " + name + " " + f.length() + "B");
+                } catch (Exception e) {
+                    shareDone(false, "导出失败：" + safeMsg(e));
+                    appendLog("exportDebugLog failed: " + safeMsg(e));
                 } finally {
                     if (out != null) try { out.close(); } catch (IOException ignored) {}
                 }
@@ -874,10 +1888,149 @@ public class WebConsoleActivity extends Activity {
             backendHost = u.getHost();
             backendPort = effectivePort(u);
         }
+        currentBackendUrl = url;   // v4.1: 供懒加载槽复用。
+        if (web == null) preloadBackendCarrier();   // v4.3: 默认槽0时确保有载体。
         web.loadUrl(url);
     }
 
     /** 把启动器入口带来的文本注入前端输入框；最多重试若干次等待 #prompt 就绪。 */
+    /**
+     * 在 Web 端侧栏「系统」组注入两个原生入口：控制台 / 启动器设置。
+     * Web 端本身只有 Web 设置，没有原生的启动器设置与服务控制台；这两个入口
+     * 通过 CXNative 桥接回到原生 Activity。用运行时注入，不改前端文件、不碰 codexd.py。
+     */
+    private void injectNativeShortcuts(final WebView view, final int attempt) {
+        String js = "(function(){"
+                + "if(!window.CXNative||typeof CXNative.openLauncherSettings!=='function')return false;"
+                + "var sider=document.getElementById('sider');"
+                + "if(!sider)return false;"
+                + "var groups=sider.querySelectorAll('.navGroup');"
+                + "var sys=null;"
+                + "for(var i=0;i<groups.length;i++){"
+                + "  var lb=groups[i].querySelector('.navLabel');"
+                + "  if(lb&&/系统/.test(lb.textContent)){sys=groups[i];break;}"
+                + "}"
+                + "if(!sys)return false;"
+                + "if(sys.querySelector('.cxNativeEntry'))return true;"
+                + "function mk(label,fn){"
+                + "  var b=document.createElement('button');"
+                + "  b.className='navItem cxNativeEntry';"
+                + "  b.innerHTML='<svg class=\"ic\"><use href=\"#i-settings\"/></svg>'+label;"
+                + "  b.onclick=function(){try{fn();}catch(e){}};"
+                + "  return b;"
+                + "}"
+                + "sys.appendChild(mk('启动器设置',function(){CXNative.openLauncherSettings();}));"
+                + "sys.appendChild(mk('控制台',function(){CXNative.openNativeConsole();}));"
+                + "return true;})()";
+        view.evaluateJavascript(js, value -> {
+            if ("true".equals(value)) return;
+            if (attempt < 20) ui.postDelayed(() -> injectNativeShortcuts(view, attempt + 1), 300);
+        });
+    }
+
+    /**
+     * v4.1: 槽绑定注入（真隔离核心）。每个 WebView 加载完成后调用一次：
+     * 等前端 boot 就绪 → 为该槽绑定会话 + 模式，并把 sid 回传原生持有。
+     *   持久槽(1/3)：优先复用 localStorage['cx.slot.sid.i']，否则接管 boot 会话。
+     *   一次性槽(0/2)：每次进入新建会话（POST /api/sessions），离开 AI 窗时原生删除。
+     * 各 WebView 的 session 变量在各自 JS 堆内存，切槽不 reload → SSE/会话天然隔离。
+     * 不修改 index.html / codexd.py，纯运行时注入，缓存红线不碰。
+     */
+    private void injectSlotBinding(final WebView view, final int slotIdx, final int attempt) {
+        String mode = SLOT_MODES[slotIdx];
+        boolean ephemeral = SLOT_EPHEMERAL[slotIdx];
+        String js = "(function(){"
+                + "if(window.__cxSlotBound" + slotIdx + ")return true;"
+                + "if(typeof api!=='function'||typeof openSession!=='function'||typeof setWorkMode!=='function')return false;"
+                + "var IDX=" + slotIdx + ";var MODE=" + JSONObject.quote(mode) + ";var EPH=" + ephemeral + ";"
+                + "var SIDK='cx.slot.sid.'+IDX;"
+                + "window.__cxSlotBound" + slotIdx + "=true;"
+                + "(async function(){"
+                + "  var sid='';"
+                + "  try{"
+                + "    if(!EPH){sid=localStorage.getItem(SIDK)||'';}"
+                + "    if(!sid){"
+                + "      var r=await api('POST','/api/sessions',{});"
+                + "      sid=(r&&(r.id||r.session))||'';"
+                + "    }"
+                + "    if(!sid&&typeof session!=='undefined'&&session){sid=session;}"
+                + "    if(sid){"
+                + "      if(!EPH)localStorage.setItem(SIDK,sid);"
+                + "      try{await openSession(sid,true);}catch(e){}"
+                + "    }"
+                + "    try{setWorkMode(MODE,true);}catch(e){}"
+                + "    try{CXNative.cxSlotSid(IDX,sid||'');}catch(e){}"
+                + "  }catch(e){}"
+                + "})();"
+                + "return true;})()";
+        view.evaluateJavascript(js, value -> {
+            if ("true".equals(value)) return;
+            if (attempt < 30) ui.postDelayed(() -> injectSlotBinding(view, slotIdx, attempt + 1), 250);
+        });
+    }
+
+    /**
+     * v4.3: 槽位界面精简 + 模式锁定。锁定的槽隐藏模式切换入口（modeBtn/modeMenu），
+     * 让 setWorkMode 无法被页面 UI 改走；槽3（自定义/完整Web）保留全部能力。
+     * 用一次性 <style> + 覆盖 setWorkMode，纯运行时注入，不碰 index.html。
+     */
+    private void injectSlotChrome(final WebView view, final int slotIdx, final int attempt) {
+        // slot1/chat、slot2/device 锁定模式；slot3/custom 完整 Web 不锁。
+        boolean locked = (slotIdx == 1 || slotIdx == 2);
+        String lockMode = slotIdx == 1 ? "chat" : "device";
+        String js = "(function(){"
+                + "if(window.__cxChrome" + slotIdx + ")return true;"
+                + "var mb=document.getElementById('modeBtn');"
+                + "if(!mb)return false;"
+                + "window.__cxChrome" + slotIdx + "=true;"
+                + (locked
+                   ? ("var st=document.createElement('style');st.textContent='"
+                      + "#modeBtn,#modeMenu,#promptModeSeg,#customCapsBar{display:none!important}"
+                      + "';document.head.appendChild(st);"
+                      // 覆盖模式切换：锁定槽只允许本槽模式（不要用 // 行注释，会吞掉同行后续 JS）
+                      + "try{var orig=window.setWorkMode;"
+                      + "window.setWorkMode=function(m,q){return orig.call(window,"
+                      + JSONObject.quote(lockMode) + ",q===undefined?true:q);};}catch(e){}")
+                   : "")
+                + "return true;})()";
+        view.evaluateJavascript(js, value -> {
+            if ("true".equals(value)) return;
+            if (attempt < 30) ui.postDelayed(() -> injectSlotChrome(view, slotIdx, attempt + 1), 250);
+        });
+    }
+
+    /**
+     * v3.2.35: 监听 #prompt 输入框 composing，把末尾连续 token（字母/数字/汉字）经
+     * CXNative.aiAppQuery 回传给工作台做两层匹配（完全命中优先，其余首字母+T9+积分）。
+     * v3.2.35: 微信输入法智能联想会自动插入空格（如 "w x" / "微 信"），token 正则改为
+     * 允许 token 中间夹空格，并在 JS 去掉所有空白后再回传，避免空格把拼音截断。
+     * flag 升 __cxAppQueryHook4，确保 singleTask 复用时重新注入。不改前端、不碰 codexd.py。
+     */
+    private void injectAppQueryHook(final WebView view, final int attempt) {
+        String js = "(function(){"
+                + "if(window.__cxAppQueryHook4)return true;"
+                + "if(!window.CXNative||typeof CXNative.aiAppQuery!=='function')return false;"
+                + "var el=document.getElementById('prompt');if(!el)return false;"
+                + "function token(s){var m=(s||'').match(/[A-Za-z0-9\\u4e00-\\u9fff][A-Za-z0-9\\u4e00-\\u9fff\\s]*$/);return m?m[0].replace(/\\s/g,'').toLowerCase():'';}"
+                + "function push(e){"
+                + "  try{"
+                // v4.1: hook 只注入本机搜索槽(0)的 WebView，无需再判 slot。
+                + "    var a=token(el.value||'');"
+                + "    var b=(e&&e.type==='compositionupdate')?token(e.data):'';"
+                + "    CXNative.aiAppQuery(a||b);"
+                + "  }catch(err){}"
+                + "}"
+                + "el.addEventListener('compositionupdate',push);"
+                + "el.addEventListener('input',push);"
+                + "el.addEventListener('compositionend',function(){setTimeout(function(){push();},0);});"
+                + "el.addEventListener('blur',function(){try{CXNative.aiAppQuery('');}catch(e){}});"
+                + "window.__cxAppQueryHook4=true;return true;})()";
+        view.evaluateJavascript(js, value -> {
+            if ("true".equals(value)) return;
+            if (attempt < 20) ui.postDelayed(() -> injectAppQueryHook(view, attempt + 1), 300);
+        });
+    }
+
     private void injectPrefill(final WebView view, final int attempt) {
         final String text = pendingPrefill;
         if (text == null || text.isEmpty()) return;
@@ -922,8 +2075,15 @@ public class WebConsoleActivity extends Activity {
     // 兼容旧调用点
     private void showLan() { }
 
+    /** v4.7: 本机搜索槽不在前台时清空输入框（切槽/失焦/暂停/进控制台统一入口，幂等）。 */
+    private void clearSearchWhenBackground() {
+        if (activeSlot == 0 && searchPanel != null) searchPanel.clearInput();
+    }
+
     private void showConsole() {
         showingConsole = true;
+        // v4.7: 进控制台→本机搜索不在前台→清空输入框。
+        clearSearchWhenBackground();
         if (consoleView != null) consoleView.setVisibility(View.VISIBLE);
         if (web != null) web.setVisibility(View.GONE);
         refreshConsoleStatus();
@@ -932,7 +2092,13 @@ public class WebConsoleActivity extends Activity {
     private void showWeb() {
         showingConsole = false;
         if (consoleView != null) consoleView.setVisibility(View.GONE);
-        if (web != null) web.setVisibility(View.VISIBLE);
+        if (web != null) {
+            web.setVisibility(View.VISIBLE);
+            // v3.2.32: 从控制台返回时页面早已绘制，直接淡入，不重复走首帧透明。
+            revealWeb();
+            // v3.2.31: 从控制台返回对话时重新聚焦输入框并弹键盘。
+            focusPromptAndShowKeyboard(0);
+        }
     }
 
     /** 从控制台「手机 Web 端」进入：确保后端起来后加载本机 Web UI。 */
@@ -986,6 +2152,414 @@ public class WebConsoleActivity extends Activity {
         }
     }
 
+    /** v4.8: 离线回放收藏任务的完整对话——纯本地读 SharedPreferences，弹窗展示，零 token/零网络。 */
+    private void showTaskReplay(String id) {
+        ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr =
+                ru.queuejw.lumetro.web.TaskReplayStore.getInstance(this).get(id);
+        if (tr == null) {
+            Toast.makeText(this, "收藏任务已不存在", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String stepsJson = tr.getStepsJson();
+        final String title = tr.getTitle();
+        int _sc = 0;
+        try { _sc = new JSONArray(stepsJson).length(); } catch (Throwable e) { _sc = 0; }
+        final int stepCount = _sc;
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(16);
+        box.setPadding(pad, pad, pad, pad);
+        TextView hint = new TextView(this);
+        hint.setText(stepCount > 0
+                ? "▶ 已录制 " + stepCount + " 步确定性动作流程，点下方「真实执行」可重放（如打开应用）。"
+                : "（本任务未录制动作流程，仅对话文本回放）");
+        hint.setTextColor(0xFF4A7DFF);
+        hint.setTextSize(12f);
+        hint.setPadding(0, 0, 0, dp(8));
+        box.addView(hint);
+        try {
+            JSONArray turns = new JSONArray(tr.getTurnsJson());
+            if (turns.length() == 0) {
+                TextView empty = new TextView(this);
+                empty.setText("（无对话内容）");
+                box.addView(empty);
+            }
+            for (int i = 0; i < turns.length(); i++) {
+                JSONObject t = turns.optJSONObject(i);
+                if (t == null) continue;
+                String role = t.optString("role", "");
+                String text = t.optString("text", "");
+                TextView who = new TextView(this);
+                who.setText("— " + ("user".equals(role) ? "我" : "AI") + " —");
+                who.setTextColor(0xFF5686FE);
+                who.setTextSize(12f);
+                who.setPadding(0, dp(8), 0, dp(2));
+                box.addView(who);
+                TextView body = new TextView(this);
+                body.setText(text);
+                body.setTextColor(0xFFE8E8EC);
+                body.setTextSize(14f);
+                body.setPadding(dp(8), 0, dp(8), dp(6));
+                box.addView(body);
+            }
+        } catch (Throwable e) {
+            TextView err = new TextView(this);
+            err.setText("回放数据损坏：" + e.getMessage());
+            box.addView(err);
+        }
+        sv.addView(box);
+        AlertDialog.Builder dlg = new AlertDialog.Builder(this)
+                .setTitle("任务回放 · " + title)
+                .setView(sv)
+                .setNegativeButton("关闭", null);
+        if (stepCount > 0) {
+            dlg.setPositiveButton("▶ 真实执行流程", (d, w) -> executeReplayFlow(stepsJson, title));
+        }
+        dlg.show();
+    }
+
+    /** v5.1: 真实执行回放流程——把编排的确定性步骤经原生白名单执行器逐步执行。
+     *  零 token、不联网、不消耗 API；经 Shizuku。与手机控制真机运行同一套执行器。 */
+    private void executeReplayFlow(String stepsJson, String title) {
+        final java.util.List<String[]> steps = new java.util.ArrayList<>();
+        try {
+            JSONArray arr = new JSONArray(stepsJson);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject s = arr.optJSONObject(i);
+                if (s == null) continue;
+                steps.add(new String[]{
+                        s.optString("action", ""), s.optString("arg", ""),
+                        s.optString("label", ""), s.optString("type", "")
+                });
+            }
+        } catch (Throwable e) {
+            Toast.makeText(this, "动作流程解析失败：" + e.getMessage(), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (steps.isEmpty()) {
+            Toast.makeText(this, "无可执行步骤", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, "开始真实执行 · " + steps.size() + " 步", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            int ok = 0, fail = 0;
+            for (String[] s : steps) {
+                String action = s[0], arg = s[1], type = s[3];
+                try {
+                    if ("wait".equals(type)) {
+                        long ms = 300L;
+                        try { ms = Long.parseLong(arg.trim()); } catch (Throwable ignored) {}
+                        Thread.sleep(Math.max(0, Math.min(ms, 10000L)));
+                        ok++;
+                        continue;
+                    }
+                    if (action == null || action.isEmpty()) continue;
+                    String result = ru.queuejw.lumetro.web.DeviceBridge.execute(WebConsoleActivity.this, action, arg);
+                    boolean stepOk = true;
+                    try { stepOk = new JSONObject(result).optBoolean("ok", false); } catch (Throwable ignored) {}
+                    if (stepOk) ok++; else fail++;
+                    final String label = (s[2] == null || s[2].isEmpty()) ? (action + " " + arg) : s[2];
+                    final boolean thisOk = stepOk;
+                    ui.post(() -> logD("WebConsole", "replay step " + (thisOk ? "OK" : "FAIL") + ": " + label));
+                } catch (Throwable t) {
+                    fail++;
+                }
+            }
+            final int fOk = ok, fFail = fail;
+            ui.post(() -> Toast.makeText(WebConsoleActivity.this,
+                    "流程执行完成 · 成功 " + fOk + " / 失败 " + fFail,
+                    Toast.LENGTH_LONG).show());
+        }, "cx-replay-flow").start();
+    }
+
+    /** v5.2: 任务条目「点击直接执行」——读归档流程并真实执行；无步骤时退回对话回放弹窗。 */
+    private void executeTaskFlowById(String id) {
+        ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr =
+                ru.queuejw.lumetro.web.TaskReplayStore.getInstance(this).get(id);
+        if (tr == null) { Toast.makeText(this, "任务已不存在", Toast.LENGTH_SHORT).show(); return; }
+        String steps = tr.getStepsJson();
+        int n = 0;
+        try { n = new JSONArray(steps).length(); } catch (Throwable ignored) {}
+        if (n > 0) executeReplayFlow(steps, tr.getTitle());
+        else showTaskReplay(id); // 无录制流程的旧收藏：仍给对话回放
+    }
+
+    /** v5.2: 流程审查——可逐条编辑动作/参数/标签/类型/等待，增删步骤，保存后可直接执行。零 token。 */
+    private void showTaskReview(final String id) {
+        final ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr =
+                ru.queuejw.lumetro.web.TaskReplayStore.getInstance(this).get(id);
+        if (tr == null) { Toast.makeText(this, "任务已不存在", Toast.LENGTH_SHORT).show(); return; }
+        final String finalId = id;
+        final ScrollView sv = new ScrollView(this);
+        final LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(16);
+        box.setPadding(pad, pad, pad, pad);
+        TextView hint = new TextView(this);
+        hint.setText("逐条调整动作流程（打开应用/等待等），保存后点条目即按此执行。零联网、零 token。");
+        hint.setTextColor(0xFF4A7DFF);
+        hint.setTextSize(12f);
+        hint.setPadding(0, 0, 0, dp(10));
+        box.addView(hint);
+
+        final LinearLayout stepsBox = new LinearLayout(this);
+        stepsBox.setOrientation(LinearLayout.VERTICAL);
+        box.addView(stepsBox);
+
+        TextView addBtn = new TextView(this);
+        addBtn.setText("＋ 添加步骤");
+        addBtn.setTextColor(0xFF4A7DFF);
+        addBtn.setTextSize(14f);
+        addBtn.setPadding(dp(10), dp(12), dp(10), dp(12));
+        addBtn.setOnClickListener(v -> addReviewStepRow(stepsBox, null));
+        box.addView(addBtn);
+
+        // 载入现有步骤
+        try {
+            JSONArray arr = new JSONArray(tr.getStepsJson());
+            for (int i = 0; i < arr.length(); i++) addReviewStepRow(stepsBox, arr.optJSONObject(i));
+        } catch (Throwable ignored) {}
+
+        sv.addView(box);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("流程审查 · " + tr.getTitle())
+                .setView(sv)
+                .setPositiveButton("保存流程", (d, w) -> {
+                    JSONArray out = new JSONArray();
+                    for (int i = 0; i < stepsBox.getChildCount(); i++) {
+                        View row = stepsBox.getChildAt(i);
+                        if (!(row instanceof LinearLayout)) continue;
+                        String action = ((android.widget.EditText) row.findViewWithTag("action")).getText().toString().trim();
+                        String arg = ((android.widget.EditText) row.findViewWithTag("arg")).getText().toString().trim();
+                        String label = ((android.widget.EditText) row.findViewWithTag("label")).getText().toString().trim();
+                        String type = ((android.widget.EditText) row.findViewWithTag("type")).getText().toString().trim();
+                        String wait = ((android.widget.EditText) row.findViewWithTag("wait")).getText().toString().trim();
+                        if (action.isEmpty() && type.isEmpty()) continue;
+                        JSONObject s = new JSONObject();
+                        try {
+                            s.put("action", action); s.put("arg", arg); s.put("label", label);
+                            s.put("type", type);
+                            long ms = 300L; try { ms = Long.parseLong(wait); } catch (Throwable ignored2) {}
+                            s.put("wait_ms", ms);
+                        } catch (Throwable ignored2) {}
+                        out.put(s);
+                    }
+                    ru.queuejw.lumetro.web.TaskReplayStore.getInstance(WebConsoleActivity.this)
+                            .updateSteps(finalId, out.toString());
+                    Toast.makeText(WebConsoleActivity.this, "已保存 " + out.length() + " 步流程", Toast.LENGTH_SHORT).show();
+                })
+                .setNeutralButton("▶ 保存并执行", (d, w) -> {
+                    // 复用保存逻辑后直接执行最新流程
+                    JSONArray out = new JSONArray();
+                    for (int i = 0; i < stepsBox.getChildCount(); i++) {
+                        View row = stepsBox.getChildAt(i);
+                        if (!(row instanceof LinearLayout)) continue;
+                        String action = ((android.widget.EditText) row.findViewWithTag("action")).getText().toString().trim();
+                        String arg = ((android.widget.EditText) row.findViewWithTag("arg")).getText().toString().trim();
+                        String label = ((android.widget.EditText) row.findViewWithTag("label")).getText().toString().trim();
+                        String type = ((android.widget.EditText) row.findViewWithTag("type")).getText().toString().trim();
+                        String wait = ((android.widget.EditText) row.findViewWithTag("wait")).getText().toString().trim();
+                        if (action.isEmpty() && type.isEmpty()) continue;
+                        JSONObject s = new JSONObject();
+                        try {
+                            s.put("action", action); s.put("arg", arg); s.put("label", label); s.put("type", type);
+                            long ms = 300L; try { ms = Long.parseLong(wait); } catch (Throwable ignored2) {}
+                            s.put("wait_ms", ms);
+                        } catch (Throwable ignored2) {}
+                        out.put(s);
+                    }
+                    ru.queuejw.lumetro.web.TaskReplayStore.getInstance(WebConsoleActivity.this)
+                            .updateSteps(finalId, out.toString());
+                    executeReplayFlow(out.toString(), tr.getTitle());
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** v5.3: 手机控制历史面板——重命名归档任务（原生输入框，回调写库）。 */
+    private void showArchiveRename(final String id, String current) {
+        final android.widget.EditText et = new android.widget.EditText(this);
+        et.setText(current == null ? "" : current);
+        et.setSelection(et.getText().length());
+        et.setSingleLine(true);
+        et.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("重命名历史任务")
+                .setView(et)
+                .setPositiveButton("确定", (d, w) -> {
+                    String v = et.getText().toString().trim();
+                    if (v.isEmpty()) return;
+                    try {
+                        TaskReplayStore.getInstance(WebConsoleActivity.this).rename(id, v);
+                        Toast.makeText(WebConsoleActivity.this, "已重命名", Toast.LENGTH_SHORT).show();
+                        // 通知前端历史面板刷新（同步桥会重新读取库）
+                        if (slotWebs[2] != null) slotWebs[2].evaluateJavascript(
+                                "window.__cxHistoryDirty && window.__cxHistoryDirty()", null);
+                    } catch (Throwable t) { logD("WebConsole", "showArchiveRename failed: " + t.getMessage()); }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** v5.2: 流程审查的单行——5 个输入框（动作/参数/标签/类型/等待ms）+ 删除本行。 */
+    private void addReviewStepRow(final LinearLayout container, JSONObject step) {
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setBackgroundColor(0xFF1E1E20);
+        row.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, dp(8));
+        row.setLayoutParams(lp);
+        String a = "", g = "", l = "", t = "", w = "300";
+        if (step != null) {
+            a = step.optString("action", ""); g = step.optString("arg", "");
+            l = step.optString("label", ""); t = step.optString("type", "");
+            long wms = step.optLong("wait_ms", 300); w = String.valueOf(wms);
+        }
+        String[][] fields = {
+                {"action", "动作(如 openapp)", a}, {"arg", "参数(如包名/URL)", g},
+                {"label", "标签(显示名)", l}, {"type", "类型(wait 可留空)", t},
+                {"wait", "等待ms(wait步)", w}
+        };
+        for (String[] f : fields) {
+            android.widget.EditText et = new android.widget.EditText(this);
+            et.setTag(f[0]);
+            et.setHint(f[1]);
+            et.setText(f[2]);
+            et.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
+            et.setTextColor(0xFFE8E8EC);
+            et.setHintTextColor(0xFF9A9AA2);
+            et.setSingleLine(true);
+            row.addView(et, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        TextView rm = new TextView(this);
+        rm.setText("✕ 删除此步");
+        rm.setTextColor(0xFFFF6B6B);
+        rm.setTextSize(12f);
+        rm.setPadding(0, dp(6), 0, 0);
+        rm.setOnClickListener(v -> container.removeView(row));
+        row.addView(rm);
+        container.addView(row);
+    }
+
+    /**
+     * v4.2: 经槽2 WebView 的同源 api() 拉取收藏/历史/快捷指令数据，回传原生面板。
+     * 原生 HTTP 无凭证会被 401，必须借 WebView 已鉴权的 api()。
+     */
+    private void fetchPanelData() {
+        WebView w = slotWebs[2];
+        if (w == null) return;
+        String js = "(function(){try{if(typeof api!=='function')return;"
+                + "Promise.all(["
+                + "  api('GET','/api/config'),"
+                + "  api('GET','/api/sessions'),"
+                + "  api('GET','/api/skills')"
+                + "]).then(function(R){"
+                + "  try{CXNative.panelFavorites(JSON.stringify((R[0]&&R[0].config&&R[0].config.favorites)||[]));}catch(e){}"
+                + "  try{CXNative.panelHistory(JSON.stringify((R[1]&&R[1].sessions)||[]));}catch(e){}"
+                + "  try{CXNative.panelShortcuts(JSON.stringify((R[2]&&R[2].skills)||[]));}catch(e){}"
+                + "}).catch(function(e){});"
+                + "}catch(e){}})()";
+        try { w.evaluateJavascript(js, null); } catch (Throwable ignored) {}
+    }
+
+    /** v4.2: 把复用任务文本注入槽2 WebView 的 #prompt（不自动发送，用户确认后回车）。 */
+    private void injectPromptText(String text) {
+        WebView w = slotWebs[2];
+        if (w == null) return;
+        String js = "(function(){try{var e=document.getElementById('prompt');"
+                + "if(!e)return false;"
+                + "e.value=" + JSONObject.quote(text == null ? "" : text) + ";"
+                + "e.dispatchEvent(new Event('input',{bubbles:true}));"
+                + "e.focus();e.setSelectionRange(e.value.length,e.value.length);"
+                + "return true;}catch(e){return false;}})()";
+        try {
+            w.evaluateJavascript(js, value -> {
+                if ("true".equals(value)) showKeyboardFor(w);
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    /** v4.2: 执行快捷指令模块——借槽2 WebView api() 调 /api/skills/test live（零 token）。 */
+    private void runShortcutViaWeb(JSONObject skill) {
+        WebView w = slotWebs[2];
+        if (w == null || skill == null) return;
+        String skillJson = skill.toString();
+        String js = "(function(){try{if(typeof api!=='function')return;"
+                + "var sk=" + skillJson + ";"
+                + "try{if(typeof toast==='function')toast('执行快捷指令：'+(sk.name||''));}catch(e){}"
+                + "api('POST','/api/skills/test',{skill:sk,live:true,params:{}})"
+                + "  .then(function(r){try{if(typeof toast==='function')toast('快捷指令已执行');}catch(e){}}) "
+                + "  .catch(function(e){try{if(typeof toast==='function')toast('执行失败：'+(e&&e.message||e));}catch(e){}});"
+                + "}catch(e){}})()";
+        try { w.evaluateJavascript(js, null); } catch (Throwable ignored) {}
+        logD("WebConsole", "runShortcutViaWeb dispatched");
+    }
+
+    /**
+     * v4.2: 离开 AI 窗时，槽2（手机控制）只清对话内容、保留会话——用 /api/sessions/clear。
+     * 槽0 已是原生面板无会话，不再处理。sid 与 localStorage 都保留，下次进入复用同一会话。
+     * 这样满足"只销毁对话内容，而不是重建整个会话"。用任一已加载 WebView 调同源 api。
+     */
+    private void destroyEphemeralSessions() {
+        WebView ctx = null;
+        StringBuilder ids = new StringBuilder();
+        for (int i = 0; i < SLOT_COUNT; i++) {
+            // v4.2: 仅槽2 需要在离开时清对话内容；不置空 slotSids、不删 localStorage。
+            if (i != 2) continue;
+            String sid = slotSids[i];
+            if (sid != null && !sid.isEmpty()) {
+                if (ids.length() > 0) ids.append(',');
+                ids.append(JSONObject.quote(sid));
+            }
+        }
+        if (ids.length() == 0) return;
+        for (WebView w : slotWebs) { if (w != null) { ctx = w; break; } }
+        if (ctx == null) return;
+        final String listJs = "[" + ids.toString() + "]";
+        String js = "(function(){try{if(typeof api!=='function')return;"
+                + "var L=" + listJs + ";"
+                + "for(var i=0;i<L.length;i++){"
+                + "  try{api('POST','/api/sessions/clear',{id:L[i]});}catch(e){}"
+                + "}"
+                + "}catch(e){}})()";
+        try { ctx.evaluateJavascript(js, null); } catch (Throwable ignored) {}
+        logD("WebConsole", "clearSlot2Conversation (session kept) " + listJs);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        // v3.2.36: 离开 AI 窗（点应用切走 / 锁屏 / 返回）时清掉输入框里残留的
+        // 拼音匹配字母，避免下次呼出时输入框里已有旧内容。纯对话内容不受影响。
+        clearPromptMatchToken();
+        // v4.7: 本机搜索不在前台→清空输入框。
+        clearSearchWhenBackground();
+        // v4.2: 槽2（手机控制）离开时只清对话内容、保留会话（clear 而非 delete）。
+        destroyEphemeralSessions();
+    }
+
+    @Override
+    public void finish() {
+        super.finish();
+        // v3.2.29: 淡出过渡，与.onCreate 淡入对称，返回时不"啪"地消失。
+        try { overridePendingTransition(R.anim.ai_fade_in, R.anim.ai_fade_out); } catch (Throwable ignored) {}
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        // 从浮层跳进来前工作台曾被挂起；v3.2.30 起 AI 栏不再挂起工作台（保持常驻），
+        // 但设置页等旧入口仍可能挂起，这里保留恢复以兼容，幂等无副作用。
+        try {
+            ru.queuejw.lumetro.components.freeform.WorkbenchManager.restoreWorkbenchAfterActivity();
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     public void onBackPressed() {
         // 控制台可见时：返回先回对话（WebView 已加载过），否则退出。
@@ -997,8 +2571,14 @@ public class WebConsoleActivity extends Activity {
             }
             return;
         }
-        if (web.canGoBack()) web.goBack();
-        else super.onBackPressed();
+        if (web != null && web.canGoBack()) web.goBack();
+        else {
+            // v6.7.1: 本 Activity 现为默认 HOME（主页）。主页按返回键不得 finish 自己，
+            // 否则桌面销毁、下次按 HOME 重新走 onCreate 重载后端+WebView（慢且闪）。
+            // 退到后台即可：保留后端服务/会话/四槽状态，再按 HOME 秒回。
+            // 从设置页 EXTRA_OPEN_CONSOLE 临时进来看控制台的场景仍走上面的 finish 分支。
+            try { moveTaskToBack(true); } catch (Throwable t) { super.onBackPressed(); }
+        }
     }
 
     void appendLog(String line) {
@@ -1019,7 +2599,41 @@ public class WebConsoleActivity extends Activity {
         pendingPrefill = intent.getStringExtra(EXTRA_PREFILL);
         prefillAutoSend = !intent.getBooleanExtra(EXTRA_PREFILL_ONLY, false);
         handleIntent(intent);
-        if (pendingPrefill != null) injectPrefill(web, 0);
+        // v4.3: 默认槽0（本机搜索）——prefill（工作台拼音/应用 token）导入原生搜索框，
+        // 触发本地应用匹配映射；不再切到 AI对话槽，尊重"始终默认本地搜索"。
+        if (pendingPrefill != null && activeSlot == 0 && searchPanel != null) {
+            searchPanel.setQuery(pendingPrefill);
+            pendingPrefill = null;
+            focusActiveSlotInput();
+        } else {
+            if (pendingPrefill != null && web != null) injectPrefill(web, 0);
+            if (web != null && !showingConsole) {
+                // v4.1: 槽绑定/九键 hook 已在各自 WebView 的 onPageFinished 注入，无需重复。
+                injectNativeShortcuts(web, 0);
+                updateSlotUi(activeSlot);
+                revealWeb();
+                focusPromptAndShowKeyboard(0);
+            }
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        // v3.2.31/v4.3: 每次回到 AI 窗都重新聚焦当前活动槽输入并弹键盘。
+        if (hasFocus && !showingConsole) {
+            if (activeSlot == 0) {
+                focusActiveSlotInput();
+            } else if (web != null && web.getUrl() != null
+                    && !"about:blank".equals(web.getUrl())) {
+                ui.postDelayed(() -> focusPromptAndShowKeyboard(0), 120);
+            }
+        } else if (!hasFocus) {
+            // v3.2.36: 失焦（点工作台/其他应用）也兜底清空，与 onPause 双保险。
+            clearPromptMatchToken();
+            // v4.7: 本机搜索失焦即不在前台→清空输入框。
+            clearSearchWhenBackground();
+        }
     }
 
     // Trust boundary: a content:// URI is a handle granted by the system for
@@ -1043,6 +2657,19 @@ public class WebConsoleActivity extends Activity {
                     writeInline(key, ((String) v).substring(6));
                 }
             }
+        }
+        // v5.0: 工作台字母匹配命中收藏任务/AI_TASK 快捷 → 切本地搜索槽并离线回放（零 token）。
+        final String replayTask = intent.getStringExtra(EXTRA_REPLAY_TASK);
+        if (replayTask != null && !replayTask.isEmpty()) {
+            intent.removeExtra(EXTRA_REPLAY_TASK);   // 防旋转/重建重复回放
+            ui.postDelayed(() -> {
+                try {
+                    if (activeSlot != 0) switchSlot(0);
+                    showTaskReplay(replayTask);
+                } catch (Throwable t) {
+                    logD("WebConsole", "replay task via intent failed: " + t.getMessage());
+                }
+            }, 600);
         }
     }
 

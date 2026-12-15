@@ -135,4 +135,18 @@
         <item name="materialButtonStyle">@style/Metro.Button</item>
         <item name="materialSwitchStyle">@style/Metro.Switch</item>
     </style>
+
+    <!-- v3.2.32: AI 窗冷启动窗口级淡入淡出。窗口动画不依赖 overridePendingTransition
+         （后者对 onCreate 的“进入”无效），必须在 theme 上指定 windowAnimationStyle。 -->
+    <style name="AiWindowAnim">
+        <item name="android:windowEnterAnimation">@anim/ai_fade_in</item>
+        <item name="android:windowExitAnimation">@anim/ai_fade_out</item>
+    </style>
+
+    <!-- 深色底：日/夜主题切换时 WebView 尚未绘制的第一帧不会闪白。
+         Web 就绪后由 revealWeb() 淡入覆盖。 -->
+    <style name="AiWindowTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowAnimationStyle">@style/AiWindowAnim</item>
+        <item name="android:windowBackground">@color/ai_window_bg</item>
+    </style>
 </resources>

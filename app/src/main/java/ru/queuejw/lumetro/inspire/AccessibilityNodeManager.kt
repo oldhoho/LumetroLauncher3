@@ -198,3 +198,109 @@ fun ManagedBitmap.cropByRect(rect: Rect): ManagedBitmap? =
     acquire()?.use { handle ->
         handle.requireBitmap().cropByRect(rect)?.let(ManagedBitmap::from)
     }
+
+/**
+ * v6.1.0 通用能力·看+点增强：采集当前界面【可交互控件】的精简语义，供 AI 在 OCR
+ * 文字之外"看清"哪些按钮/开关/输入框可以点，避免面对时钟滚轮/自定义控件时只看到
+ * 一堆散字而空转。可点击/可勾选取带可读标签的节点；可滚动容器（多无标签）合成标签
+ * 一并给出，让 AI 知道哪里能 swipe。限量去重，纯环境信息不夹带任何"该怎么做"的
+ * 指令——AI 自己拿主意。
+ *
+ * 返回形如：
+ *   【可交互控件】（可点击/可勾选/可滚动）
+ *   - 闹钟 @120,340 (Button)
+ *   - 确定 @640,1200 (Button)
+ *   - 可滚动区域(NumberPicker) @600,900 (Scrollable)
+ * 无控件返回空串。带标签控件优先占位，滚动容器用剩余名额补齐。
+ */
+suspend fun collectClickableHints(service: AccessibilityService, limit: Int = 24): String =
+    withAccessibilityNodes(service, readText = true, nodeLimit = 600, depthLimit = 32) { nodes ->
+        // v6.6.2: 分两个桶——带标签的可交互控件优先，合成标签的可滚动容器次之。
+        // 旧逻辑 `label ?: continue` 把无标签的 scrollable 容器（RecyclerView/ScrollView/
+        // NumberPicker/各 ROM 自定义滚轮）整批丢弃，导致 AGENT_DECIDE_PROMPT 里"参考标
+        // Scrollable 的坐标"永远落空：AI 只看得见一堆可点文字，面对长列表/滚轮只能反复
+        // tap_text 原地打转。分桶还能避免嵌套滚动容器吃满 limit 把真正的按钮挤出去。
+        val clickableLines = LinkedHashSet<String>()
+        val scrollLines = LinkedHashSet<String>()
+        for (n in nodes) {
+            if (!n.readable) continue
+            val info = n.info
+            val cls = info.className?.toString()?.substringAfterLast('.') ?: "View"
+            // 类名兜底：部分 ROM 的滚轮/列表不置 isScrollable 标志，靠类名补判。
+            val isScroll = info.isScrollable || listOf(
+                "NumberPicker", "RecyclerView", "ScrollView", "ListView",
+                "ViewPager", "Wheel", "Picker"
+            ).any { cls.contains(it, true) }
+            val interactive = info.isClickable || info.isLongClickable || info.isCheckable ||
+                    isScroll || (android.os.Build.VERSION.SDK_INT >= 30 && info.isContextClickable)
+            if (!interactive) continue
+            val explicitLabel = n.text?.toString()?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: info.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            val kind = when {
+                isScroll -> "Scrollable"
+                info.isCheckable -> "Checkable"
+                cls.contains("Button", true) -> "Button"
+                cls.contains("EditText", true) -> "Input"
+                cls.contains("Switch", true) -> "Switch"
+                else -> cls
+            }
+            if (explicitLabel != null && explicitLabel.length <= 40) {
+                if (clickableLines.size < limit) {
+                    clickableLines.add("- ${explicitLabel.replace('\n', ' ')} " +
+                            "@${n.bounds.centerX()},${n.bounds.centerY()} ($kind)")
+                }
+            } else if (isScroll) {
+                // 无标签但可滚动：合成标签，让 (Scrollable) 真正进入 AI 视野。
+                // 类名+中心坐标去重，避免同一区域多个嵌套容器刷屏。
+                scrollLines.add("- 可滚动区域($cls) " +
+                        "@${n.bounds.centerX()},${n.bounds.centerY()} (Scrollable)")
+            }
+            // 无标签且不可滚动 → 对 AI 无意义，跳过。
+        }
+        val result = ArrayList<String>(limit)
+        result.addAll(clickableLines)
+        for (line in scrollLines) {
+            if (result.size >= limit) break
+            result.add(line)
+        }
+        if (result.isEmpty()) "" else
+            buildString {
+                append("【可交互控件】（可点击/可勾选/可滚动）\n")
+                result.forEach { append(it).append('\n') }
+            }.trim()
+    }
+
+/**
+ * v6.6: 按标签精确/包含匹配找【可点击】无障碍节点，返回其屏幕坐标(x,y)。
+ * 供系统闹钟 SET_ALARM 直达后自动点"完成/保存/确定"收尾——vivo 不接受 SKIP_UI
+ * 静默写入，只能打开预填界面后点保存。纯本地无障碍读屏，零 token。
+ * 依次按 labels 顺序匹配（前面的优先级高）；同标签取第一个可见可点击节点。
+ * 找不到返回 null，调用方据此判断是否真的点到了。
+ */
+suspend fun findClickableNodeByLabel(
+    service: AccessibilityService,
+    labels: List<String>,
+): Pair<Int, Int>? = withContext(Dispatchers.Default) {
+    var result: Pair<Int, Int>? = null
+    withAccessibilityNodes(service, readText = true, nodeLimit = 600, depthLimit = 32) { nodes ->
+        outer@ for (want in labels) {
+            if (want.isBlank()) continue
+            for (n in nodes) {
+                if (!n.readable) continue
+                val info = n.info
+                val clickable = info.isClickable || info.isLongClickable || info.isCheckable
+                if (!clickable) continue
+                val label = (n.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: info.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() })
+                    ?: continue
+                if (label.length > 12) continue
+                if (label == want || label.contains(want)) {
+                    result = Pair(n.bounds.centerX(), n.bounds.centerY())
+                    break@outer
+                }
+            }
+        }
+    }
+    result
+}

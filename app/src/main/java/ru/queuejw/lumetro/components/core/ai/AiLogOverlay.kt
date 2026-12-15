@@ -32,6 +32,22 @@ class AiLogOverlay(private val service: AccessibilityService) {
 
     companion object {
         private const val TAG = "AiLogOverlay"
+
+        /** v6.6.1: 任务结束后完成态停留时长。v6.6.8: 用户要求缩短到 0.5 秒，避免遮挡工作台。 */
+        private const val FINISH_VISIBLE_MS = 500L
+
+        /** 当前存活的日志浮层实例（弱引用），供外部操作（跳 Web/控制台/设置）统一收起。 */
+        private var activeRef: java.lang.ref.WeakReference<AiLogOverlay>? = null
+
+        /** 收起当前日志浮层，若不存在则空操作。线程安全：切到主线程执行。 */
+        fun hideActive() {
+            val overlay = activeRef?.get() ?: return
+            overlay.main.post { overlay.hide() }
+        }
+    }
+
+    init {
+        activeRef = java.lang.ref.WeakReference(this)
     }
 
     private val wm = service.getSystemService(WindowManager::class.java)
@@ -43,38 +59,93 @@ class AiLogOverlay(private val service: AccessibilityService) {
     private var bodyView: TextView? = null
     private var scrollerView: ScrollView? = null
 
+    /** v6.6.1: 上一帧的运行态，用于识别"刚结束"的边沿，空闲重复通知不再误弹完成态。 */
+    private var wasRunning = false
+    /** v6.6.1: 完成态是否正在展示。结束往往连发多帧 false，展示期间只刷新正文不再收起。 */
+    private var finishShown = false
+    /** v6.6.1: 结束边沿那一刻锁定的成败判定，后续帧刷新正文时不改图标，避免闪烁。 */
+    private var finishFailed = false
+    /** v6.6.1: 完成态自动收起的定时任务；新任务/主动收起时撤销。 */
+    private var finishHideRunnable: Runnable? = null
+
     /** 同进程监听器驱动：更新状态与日志。线程安全，切主线程操作窗口。 */
     fun onState(running: Boolean, statusText: String?, step: String?, process: String?, logText: String?) {
         main.post {
             ExternalLogger.log(TAG, "onState running=$running status=$statusText step=$step bodyLen=${process?.length ?: 0}")
-            if (!running) {
-                hide()
-                return@post
-            }
             val st = statusText.orEmpty()
             val stp = step.orEmpty()
             val body = if (!process.isNullOrBlank()) process else logText.orEmpty()
-            show(st, stp, body)
+            if (running) {
+                // 新任务开始：撤销任何待执行的完成态收起，正常展示运行日志。
+                cancelFinishHide()
+                wasRunning = true
+                finishShown = false
+                show(st, stp, body, finishing = false)
+                return@post
+            }
+            if (finishShown) {
+                // 完成态展示期间的后续 false 帧（归档等触发）：只刷新正文到最终结果，
+                // 成败图标与收起计时保持不变——绝不再 hide，否则又变成"闪一下就没"。
+                show(st, stp, body, finishing = true)
+                return@post
+            }
+            // running=false 且未在展示完成态，有两类：(1) 刚从 true 跳到 false 的真实
+            // 结束边沿；(2) 空闲期监听器被其他事件反复触发。只有 (1) 才展示完成态。
+            if (!wasRunning) {
+                hide()
+                return@post
+            }
+            wasRunning = false
+            finishShown = true
+            finishFailed = looksFailed(body, stp)
+            ExternalLogger.log(TAG, "finish edge locked failed=$finishFailed step=$stp bodyLen=${body.length}")
+            show(st, stp, body, finishing = true)
+            scheduleFinishHide()
         }
     }
 
-    fun release() {
-        main.post { hide() }
+    /** v6.6.1: 完成态停留 FINISH_VISIBLE_MS 后收起；重复调用先撤旧任务。 */
+    private fun scheduleFinishHide() {
+        finishHideRunnable?.let { main.removeCallbacks(it) }
+        val r = Runnable {
+            ExternalLogger.log(TAG, "finish state visible timeout -> hide")
+            hide()
+        }
+        finishHideRunnable = r
+        main.postDelayed(r, FINISH_VISIBLE_MS)
     }
 
-    private fun show(statusText: String, step: String, log: String) {
+    private fun cancelFinishHide() {
+        finishHideRunnable?.let { main.removeCallbacks(it) }
+        finishHideRunnable = null
+    }
+
+    fun release() {
+        main.post {
+            cancelFinishHide()
+            hide()
+        }
+    }
+
+    private fun show(statusText: String, step: String, log: String, finishing: Boolean = false) {
         val c = container ?: buildView().also { container = it }
         val head = statusView ?: return
         val body = bodyView ?: return
 
-        // v166: 左侧图标随当前步骤类型切换（不再固定眼睛）：
-        //   🔵 运行/思考(decide) · 🔍 搜索(appsearch/text) · 👁 看屏(observe/ocr) · ✅ 结束(finish)。
-        // 状态文案与 step 分行，单行单步、不换行不溢出；step 仍走 flat 去 emoji。
-        val (icon, phase) = phaseIcon(step)
-        head.text = buildString {
-            append(icon).append(' ').append(phase)
-            val s = flat(step)
-            if (s.isNotBlank()) append("\n↳ " + s.take(30))
+        if (finishing) {
+            // v6.6.1: 结束边沿不再直接 removeView。给出明确终态：成败在结束边沿锁定，
+            // 后续帧只刷新正文不改图标。正文保留最近几行（通常含最终"回复 › …"或错误原因）。
+            head.text = if (finishFailed) "❌ 任务未完成\n↳ 已记入失败记录" else "✅ 任务已完成\n↳ 结果见对话"
+        } else {
+            // v166: 左侧图标随当前步骤类型切换（不再固定眼睛）：
+            //   🔵 运行/思考(decide) · 🔍 搜索(appsearch/text) · 👁 看屏(observe/ocr) · ✅ 结束(finish)。
+            // 状态文案与 step 分行，单行单步、不换行不溢出；step 仍走 flat 去 emoji。
+            val (icon, phase) = phaseIcon(step)
+            head.text = buildString {
+                append(icon).append(' ').append(phase)
+                val s = flat(step)
+                if (s.isNotBlank()) append("\n↳ " + s.take(30))
+            }
         }
         // v163: 只显示最近 3 行，内容不超出 46dp 视口 → 内层垂直居中生效；
         // 同时始终露出最新日志，自动滚底兜底。
@@ -103,6 +174,9 @@ class AiLogOverlay(private val service: AccessibilityService) {
     }
 
     private fun hide() {
+        cancelFinishHide()
+        finishShown = false
+        wasRunning = false
         val c = container ?: return
         if (c.parent == null) return
         try {
@@ -173,21 +247,29 @@ class AiLogOverlay(private val service: AccessibilityService) {
             // WebView 静态引用直接 evaluateJavascript("doStop()")，走前端已验证链路；
             // native stopWebJob/stopJob 作兜底（万一 WebView 已销毁）。
             setOnClickListener {
-                ExternalLogger.log(TAG, "clicked -> emergency brake (front doStop + native fallback)")
-                // 首选：经 WebView 直连前端 doStop（带凭证，真正能停）
+                ExternalLogger.log(TAG, "clicked -> emergency brake (native latch first + front doStop + fallback)")
+                // v6.6.3: 第一步同步闩住 native 运行态——不依赖 SSE end（doStop 故意不发），
+                // 也不等 evaluateJavascript 回调。闩锁后所有迟到 observe 帧被 pushWebLog
+                // 丢弃，浮层立即进入 ❌ 完成态并停留，不再"表面停了又复活"。
+                try {
+                    AiConsoleClient.latchEmergencyStop()
+                } catch (e: Exception) {
+                    ExternalLogger.log(TAG, "latchEmergencyStop FAILED: ${e.message}")
+                }
+                // 首选：经 WebView 直连前端 doStop（真正停后端 + 写失败归档）
                 try {
                     ru.queuejw.lumetro.web.WebConsoleActivity.emergencyStop()
                 } catch (e: Exception) {
                     ExternalLogger.log(TAG, "front doStop dispatch FAILED: ${e.message}")
                 }
-                // 兜底：原生 HTTP 链路。doStop 走前端；若 WebView 已不在，emergencyStop
-                // 内部已回退 stopWebJob。这里再兜一层 stopJob 覆盖原生 AI 窗任务。
+                // 兜底：原生 HTTP 链路，覆盖原生 AI 窗任务。
                 try {
                     AiConsoleClient.stopJob { _, _ -> }
                 } catch (e: Exception) {
                     ExternalLogger.log(TAG, "stopJob fallback FAILED: ${e.message}")
                 }
-                hide()
+                // 不再直接 hide()：由闩锁触发的 running=false → ❌ 完成态停留
+                // FINISH_VISIBLE_MS 后自动收起；直接 hide 会让用户看不到终态、误以为没停。
             }
             // 不设 NOT_TOUCHABLE：图层区域内由自身消费点击(停止任务)，
             // 窗口 flag 已带 NOT_TOUCH_MODAL，区域外触摸仍穿透给下层。
@@ -254,6 +336,24 @@ class AiLogOverlay(private val service: AccessibilityService) {
             // v167: 运行中改用中性白圆 ⚪（此前 🔵 蓝色圆点突兀），与 Web 对话一致。
             else -> "⚪" to "运行中"
         }
+    }
+
+    /**
+     * v6.6.1: 从结束时的累积日志判断本次任务是成功还是失败。零 token、纯字符串匹配。
+     * 只认高置信失败信号，避免把正常的"完成任务/回复"文案误判成失败。
+     */
+    private fun looksFailed(log: String, step: String): Boolean {
+        val low = (log + "\n" + step).lowercase()
+        if (low.isBlank()) return false
+        // "退出码 0" 是成功；"退出码 1/非0" 才是失败。
+        val badExit = Regex("退出码\\s*([1-9]\\d*)").find(low)?.groupValues?.get(1)?.let { it != "0" } == true
+        if (badExit) return true
+        return listOf("失败记录", "任务未完成", "编排结果无法解析", "技能编排请求失败",
+            "技能参数有误", "出错", "error", "exception", "failed", "归档失败",
+            // v6.6.3: 点击日志浮层急停——闩锁写入"用户急停/用户已停止"，必须判 ❌，
+            // 否则会被误显示成"✅ 任务已完成"，让用户以为急停失败。
+            "用户急停", "用户已停止", "用户主动停止")
+            .any { low.contains(it) }
     }
 
     private fun flat(s: String): String {

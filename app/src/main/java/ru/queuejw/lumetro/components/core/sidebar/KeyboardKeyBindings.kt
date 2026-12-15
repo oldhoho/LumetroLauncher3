@@ -38,7 +38,8 @@ class KeyboardKeyBindings(context: Context) {
     data class Binding(
         val type: BindingType,
         val value: String,       // 应用：包名 / 快捷方式：action|extra / 自定义：JSON
-        val label: String        // 显示名称
+        val label: String,       // 显示名称
+        val id: String = ""      // v5.1: 自由快捷的稳定 id（数字绑定为空，用 key_0..9）
     )
 
     fun getBinding(digit: String): Binding {
@@ -78,6 +79,78 @@ class KeyboardKeyBindings(context: Context) {
             }
         }
         return result
+    }
+
+    // ============================================================
+    // ========== v5.1: 自由快捷（无限新增，不占数字键） ==========
+    // ============================================================
+    private val freeKey = "free_bindings"
+
+    /** 新增一个自由快捷，返回其稳定 id。 */
+    fun addFree(binding: Binding): String {
+        val id = "f_" + System.currentTimeMillis() + "_" + (Math.random() * 100000).toInt()
+        val arr = allFree()
+        val o = JSONObject()
+        o.put("id", id)
+        o.put("type", binding.type.name)
+        o.put("value", binding.value)
+        o.put("label", binding.label)
+        arr.put(o)
+        saveFree(arr)
+        return id
+    }
+
+    fun updateFree(id: String, binding: Binding) {
+        val arr = allFree()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optString("id", "") == id) {
+                o.put("type", binding.type.name)
+                o.put("value", binding.value)
+                o.put("label", binding.label)
+                break
+            }
+        }
+        saveFree(arr)
+    }
+
+    fun removeFree(id: String) {
+        val arr = allFree()
+        val keep = org.json.JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optString("id", "") != id) keep.put(o)
+        }
+        saveFree(keep)
+    }
+
+    private fun allFree(): org.json.JSONArray = try {
+        org.json.JSONArray(prefs.getString(freeKey, "[]") ?: "[]")
+    } catch (e: Exception) {
+        org.json.JSONArray()
+    }
+
+    private fun saveFree(arr: org.json.JSONArray) {
+        prefs.edit().putString(freeKey, arr.toString()).apply()
+    }
+
+    /** 所有自由快捷（含稳定 id）。 */
+    fun listFree(): List<Binding> {
+        val arr = allFree()
+        val out = ArrayList<Binding>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            out.add(
+                Binding(
+                    type = try { BindingType.valueOf(o.optString("type", "NONE")) }
+                           catch (e: Exception) { BindingType.NONE },
+                    value = o.optString("value", ""),
+                    label = o.optString("label", ""),
+                    id = o.optString("id", "")
+                )
+            )
+        }
+        return out
     }
 
     // ============================================================

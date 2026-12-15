@@ -2344,8 +2344,81 @@ object AiConsoleClient {
     private var webStep = ""
     @Volatile
     private var webJobId = ""          // v164: WebView 当前任务的 job id（前端电流推送）
+    // v6.6.3: 急停闩锁。root cause——点击急停后前端 doStop() 关 SSE 但不再推 end
+    // 事件，native webRunning 卡在 true；且急停前那一帧 in-flight 的 observe 会在
+    // doStop 之后经 aiLog("step") 到达，把 webRunning 再次写 true → 浮层 addView
+    // 复活，用户误以为没停、二次点击（反馈包 22:30:03.699 就是这帧）。
+    // 闩锁后除"新任务 start"外一律丢弃迟到帧，直到下一次 setWebJob 解锁。
+    @Volatile
+    private var webStopLatch = false
     private val webLogLock = Any()
     private val webLog = StringBuilder()
+
+    // v6.1.2: 手机控制任务草稿——发送时前端经桥把 {title,turns,steps} 存这里。
+    // 紧急刹车走 native stopWebJob（前端 case "end" 收不到）时，用它写失败记录，
+    // 解决「失败未归档」。归档后清空，避免重复。纯本地、零 token。
+    @Volatile
+    private var failDraftTitle = ""
+    @Volatile
+    private var failDraftTurns = "[]"
+    @Volatile
+    private var failDraftSteps = "[]"
+
+    /** 前端在手机控制任务发送成功后缓存草稿，供 native 兜底归档。 */
+    fun cacheFailDraft(title: String, turnsJson: String, stepsJson: String) {
+        failDraftTitle = title
+        failDraftTurns = turnsJson
+        failDraftSteps = stepsJson
+        try {
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log("FailDraft", "cached title=" + title.take(24))
+        } catch (t: Throwable) {}
+    }
+
+    /** 任务正常结束/成功归档后清草稿，避免旧的 native 停止误归档。 */
+    fun clearFailDraft() {
+        failDraftTitle = ""
+        failDraftTurns = "[]"
+        failDraftSteps = "[]"
+    }
+
+    /** native 兜底归档：把当前草稿写进 FailedTaskStore；返回是否写入。 */
+    fun archiveFailDraftNative(reason: String): Boolean {
+        if (failDraftTitle.isBlank()) return false
+        return try {
+            val ctx = appContext
+            if (ctx == null) return false
+            val store = ru.queuejw.lumetro.web.FailedTaskStore.getInstance(ctx)
+            store.add(failDraftTitle, failDraftTurns, failDraftSteps, reason)
+            clearFailDraft()
+            try {
+                ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log("FailDraft", "native archived reason=" + reason)
+            } catch (t: Throwable) {}
+            true
+        } catch (t: Throwable) {
+            try {
+                ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log("FailDraft", "native archive failed: " + t.message)
+            } catch (ignored: Throwable) {}
+            false
+        }
+    }
+
+    /**
+     * v3.2.29: 拼音输入实时匹配应用的跨组件通道。
+     * Activity 版 WebView（WebConsoleActivity）把输入框正在拼的字母经桥接送到这里，
+     * WorkbenchOverlay 注册 sink 后转发给 onAiAppQuery → T9 匹配，工作台常驻显示匹配结果。
+     * 用 @Volatile 单例字段，两端共享同一个 AiConsoleClient，无需相互持有引用。
+     */
+    @Volatile
+    var appQuerySink: ((String) -> Unit)? = null
+
+    fun submitAppQuery(letters: String) {
+        // v3.2.31: 打点确认桥接字母到达 + sink 是否已注册；实机日志可一眼定位断链点。
+        try {
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "AppQuery", "submit q='$letters' sink=" + (appQuerySink != null))
+        } catch (_: Throwable) {}
+        runCatching { appQuerySink?.invoke(letters) }
+    }
 
     /**
      * 由 WebView 的 SSE 事件经 JS 桥调用。phase: start/step/message/end/error。
@@ -2353,6 +2426,11 @@ object AiConsoleClient {
      */
     fun pushWebLog(phase: String, label: String, detail: String) {
         synchronized(webLogLock) {
+            // v6.6.3: 急停闩锁生效期间，只有新任务的 "start" 能解锁；其余 phase
+            // （step/message/end/error）都是停止前的迟到帧，一律丢弃——否则
+            // in-flight 的 observe step 会把 webRunning 写回 true、浮层复活。
+            if (webStopLatch && phase != "start") return
+            if (phase == "start") webStopLatch = false
             when (phase) {
                 "start" -> { webLog.setLength(0); webRunning = true; webStep = "" }
                 "end", "error" -> { webRunning = false }
@@ -2367,6 +2445,21 @@ object AiConsoleClient {
                 webLog.append(line.take(160)).append('\n')
                 // 只保留尾部，防止长任务无限增长（日志层本地渲染，零 token）
                 if (webLog.length > 4000) webLog.delete(0, webLog.length - 4000)
+                // v6.6.6: 把步骤正文（尤其 observe 的完整识屏 OCR）落盘到 ExternalLogger。
+                // 此前导出反馈包的"运行日志"只来自 ExternalLogger，而 pushWebLog 只喂浮层、
+                // 从未落盘，导致导出包里 observe 只剩 AiLogOverlay 的 bodyLen 数字——
+                // 用户误以为"识屏内容不完整/日志被截断"。这里按原始 detail 落盘（不受
+                // 浮层 160 字截断影响），observe 现可看到完整屏幕文字。纯本地日志、零 token。
+                if (phase == "step" && detail.isNotBlank()) {
+                    try {
+                        // 保留识屏 OCR 的换行与 @x,y 坐标（逐行可读），仅去 \r 与长度封顶。
+                        val body = detail.replace("\r", "").let {
+                            if (it.length > 4000) it.take(4000) + "…(截断)" else it
+                        }
+                        ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                            "WebStep", body)
+                    } catch (_: Throwable) {}
+                }
             }
         }
         notifyListeners()
@@ -2379,8 +2472,36 @@ object AiConsoleClient {
     fun setWebJob(job: String) {
         synchronized(webLogLock) {
             webJobId = job.orEmpty()
-            if (webJobId.isNotBlank()) { webRunning = true; webLog.setLength(0) }
+            if (webJobId.isNotBlank()) {
+                // v6.6.3: 新 job 到达即解锁急停闩锁，并清掉闩锁时写入的失败日志，
+                // 让新一轮任务的日志从干净状态开始。
+                webStopLatch = false
+                webRunning = true
+                webLog.setLength(0)
+                webStep = ""
+            }
         }
+        notifyListeners()
+    }
+
+    /**
+     * v6.6.3: 点击工作台日志浮层急停时，第一时间同步闩住 native 运行态。
+     * 与前端 doStop() 并行执行——不依赖 SSE end（doStop 故意不发），也不依赖
+     * evaluateJavascript 回调时机。闩锁后 webRunning 恒 false，迟到帧全被
+     * pushWebLog 丢弃，浮层进入 ❌ 完成态并停留，不再"表面打断又复活"。
+     * 纯本地状态操作，零 token、不碰会话/计费。
+     */
+    fun latchEmergencyStop() {
+        synchronized(webLogLock) {
+            webStopLatch = true
+            webRunning = false
+            webStep = "用户已停止"
+            webLog.append("⛔ 用户急停 · 任务判失败\n")
+            if (webLog.length > 4000) webLog.delete(0, webLog.length - 4000)
+        }
+        // 归档交给既有链路：有 WebView 时前端 doStop() 的 archiveFailedRecord
+        // 会写失败记录并清草稿；无 WebView 时 emergencyStop fallback 的
+        // stopWebJob 会调 archiveFailDraftNative。这里不再归档，避免重复两条。
         notifyListeners()
     }
 
@@ -2390,6 +2511,11 @@ object AiConsoleClient {
      * （WebView 任务根本不走原生 sendTask，activeJob 恒为空）。
      */
     fun stopWebJob(cb: ((Boolean, String) -> Unit)? = null) {
+        // v6.1.2: 紧急刹车经 native 兜底时，前端 WebView 往往已不在（本次反馈即
+        // "no live WebView"），device.html 的 case "end" 收不到信号、唯一写失败记录
+        // 的地方不执行。这里在杀 job 前用 send() 时缓存的任务草稿补写一条失败记录，
+        // 保证"停止/失败的任务"在失败面板可见。草稿为空（无任务）则不写，避免误记。
+        archiveFailDraftNative("用户紧急停止（原生兜底，会话已离开）")
         val jid = synchronized(webLogLock) { webJobId }
         val body = JSONObject().apply { if (jid.isNotBlank()) put("job", jid) }.toString()
         api("POST", "/api/chat/stop", body) {

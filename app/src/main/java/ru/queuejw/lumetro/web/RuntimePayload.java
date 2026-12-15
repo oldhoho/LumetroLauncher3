@@ -21,6 +21,14 @@ import java.util.Locale;
 final class RuntimePayload {
     static final String ROOTFS_DIR = "rootfs";
     private static final String MARK = ".payload-version";
+    // v6.1.2: APK 轻量资源内容 hash。只覆盖安装、VERSION 不变时，也把 codexd.py /
+    // index.html / launch.sh 从 APK 刷进 files/payload，避免改了后端却因 VERSION 门控
+    // 跳过解包而永远不生效。PayloadUpdater 热推只改 member 文件、不动这个 mark，
+    // 因此下次启动见到 hash 未变就不会覆盖，热更新通道照常保留。
+    private static final String LIGHT_MARK = ".apk-light-hash";
+    private static final String[] LIGHT_ASSETS = {
+            "codexweb/codexd.py", "codexweb/ui/index.html", "codexweb/launch.sh"
+    };
     private static volatile String cached;
 
     static File root(Context ctx) {
@@ -52,7 +60,7 @@ final class RuntimePayload {
     // Bump when payload assets change: it invalidates files/payload and the
     // extracted rootfs stamp so old copies are never reused.
     // Keep in sync with src/version (the build copies that file into the APK).
-    static final String VERSION = "167";
+    static final String VERSION = "173";
     static String flat(String name) {
         return name.replace('/', '_');
     }
@@ -135,6 +143,56 @@ final class RuntimePayload {
         throw new IOException("无法写入 " + name + ": " + last, last);
     }
 
+    /**
+     * v6.1.2: 让 APK 里的轻量脚本随覆盖安装立即生效，而不必 bump VERSION。
+     *
+     * dirMatches() 只看 VERSION，导致 codexd.py/index.html 改了内容、VERSION 不动时
+     * 会被「运行时已解包，跳过」挡住，设备始终跑首次安装时的旧后端。这里对这些轻量
+     * 文件单独做内容 hash 比对：APK assets 的 hash 与 mark 不同就覆盖 files/payload
+     * 里的副本（只写轻量文件，rootfs/bin/VERSION 一概不碰）。hash 相同则跳过，
+     * 于是 PayloadUpdater 通过 dev channel 写进 files/payload 的热更新不会被冲掉
+     * （它不动 mark，hash 保持一致）。
+     */
+    private static void refreshLightAssets(Context ctx, File dir) throws IOException {
+        StringBuilder combined = new StringBuilder();
+        byte[][] blobs = new byte[LIGHT_ASSETS.length][];
+        for (int i = 0; i < LIGHT_ASSETS.length; i++) {
+            try (InputStream in = ctx.getAssets().open(PAYLOAD + "/" + LIGHT_ASSETS[i])) {
+                java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                byte[] b = new byte[262144];
+                int n;
+                while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+                blobs[i] = bo.toByteArray();
+            }
+            combined.append(md5Hex(blobs[i])).append('\n');
+        }
+        String apkHash = md5Hex(combined.toString().getBytes(StandardCharsets.UTF_8));
+        File mark = new File(dir, LIGHT_MARK);
+        String prev = readText(mark).trim();
+        if (apkHash.equals(prev)) return;  // 内容未变 or dev 热更新中，保持现状
+        for (int i = 0; i < LIGHT_ASSETS.length; i++) {
+            File dst = new File(dir, flat(LIGHT_ASSETS[i]));
+            long written = writeAsset(ctx, LIGHT_ASSETS[i], dst);
+            BackendService.log("[boot] 轻量资源刷新 " + LIGHT_ASSETS[i] + " " + written + " B");
+        }
+        writeText(mark, apkHash);
+        BackendService.log("[boot] APK 轻量资源 hash=" + apkHash.substring(0, Math.min(12, apkHash.length())));
+    }
+
+    private static String md5Hex(byte[] b) throws IOException {
+        final java.security.MessageDigest md;
+        try {
+            md = java.security.MessageDigest.getInstance("MD5");
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IOException("MD5 unavailable", e);
+        }
+        md.update(b);
+        byte[] d = md.digest();
+        StringBuilder s = new StringBuilder(d.length * 2);
+        for (byte x : d) s.append(String.format(Locale.US, "%02x", x & 0xff));
+        return s.toString();
+    }
+
     /** Version mark plus every member present and non-empty. */
     private static boolean dirMatches(File out) {
         if (!VERSION.equals(readText(new File(out, MARK)).trim())) return false;
@@ -186,6 +244,7 @@ final class RuntimePayload {
     private static File stage(Context ctx) throws IOException {
         File dir = payloadDir(ctx);
         stageFiles(ctx, dir);
+        refreshLightAssets(ctx, dir);
         for (String name : LAYOUT) {
             File f = new File(dir, flat(name));
             if (!visible(f, f.length()) || f.length() == 0) {
