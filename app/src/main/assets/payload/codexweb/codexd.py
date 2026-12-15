@@ -818,6 +818,16 @@ _INTENT_PROXY_RE = re.compile(
     r"发送|发给|发到|发出|输入|键入|填写|回复|"
     r"告诉|转发|分享|消息|短信|[“\"']")
 
+# v6.7.8: "必须真的输入文字"类目标识别。反馈包 FILE_1797321968741 实证——
+# "打开蓝心小v发送消息：设置一个十分钟后的闹钟"只 openapp 就 finish、
+# "打开并在输入框输入…"只点开输入框就 finish，goal_achieved 返回 unknown
+# 且首次放行 -> 假成功（用户看到"任务已结束"但消息根本没发）。命中这些词的
+# 目标，闭环里必须至少成功执行过一次 text 输入动作才算达成；纯"打开/进入/
+# 切到"这类导航不在其列，不误伤导航型任务。零 token、不碰 system 前缀。
+_SEND_TEXT_INTENT_RE = re.compile(
+    r"发送|发消息|发.{0,2}消息|发.{0,2}短信|发给|发到|发出|"
+    r"输入|键入|填写|回复|转发|告诉")
+
 
 def detect_system_intent(prompt):
     """v6.4: 返回 ('alarm'|'timer', arg) 若指令是明确的设闹钟/计时意图，否则 None。
@@ -1106,13 +1116,15 @@ _GOAL_TRANSIENT_HINT = (
 )
 
 
-def goal_achieved(goal, screen, media_playing=False, confirm_seen=False):
+def goal_achieved(goal, screen, media_playing=False, confirm_seen=False, did_text=False):
     """通用达成校验三态：achieved / not_yet / unknown。
 
     - achieved：系统媒体确认在播，或屏幕出现播放成功强信号。
     - not_yet：明确停在搜索/列表中间态（硬信号），还没进入目标内容。
     - unknown：无可靠证据（既无强信号也无中间态特征），交给现有逻辑，不误伤。
     零 token、不调用模型、不改任何 system 前缀。
+    v6.7.8: 新增 did_text（本轮是否成功输入过文字），堵"发送/输入类只开 App
+    就 finish"的假成功；命中发送/输入意图但从未 text 的，判 not_yet 驳回。
     """
     s = str(screen or "")
     if not s.strip():
@@ -1151,7 +1163,20 @@ def goal_achieved(goal, screen, media_playing=False, confirm_seen=False):
             _still = [t for t in _targets if t in s]
             if _targets and not _still:
                 return "achieved", "删除确认框已消失且目标时间已从列表移除"
+        # v6.7.8: 确认框正停在屏幕上时，驳回话术必须点明"点框内删除"，
+        # 否则 AI 会按旧话术去滚动/长按，甚至把"取消"当"确认"点掉。
+        if "删除此闹钟" in s or "删除此" in s or "确认删除" in s:
+            return "not_yet", "删除确认框已弹出，请直接 tap_text 点框内的『删除』按钮确认（不要点『取消』，也不要滚动列表）"
         return "not_yet", "未见删除成功确认，目标列表仍在屏幕（需滚动找到目标项、长按弹出菜单并点删除）"
+    # v6.7.8: 发送/输入类目标——用户要的是"把文字发出去/输入进去"，光打开 App
+    # 或点开输入框不算完成。本轮从未成功执行 text 输入动作就 finish，判 not_yet
+    # 驳回，逼 AI 真正输入文字。只约束"发送/输入"意图，纯导航/播放/删除零影响。
+    try:
+        _is_send_text = bool(_SEND_TEXT_INTENT_RE.search(goal))
+    except Exception:
+        _is_send_text = False
+    if _is_send_text and not did_text:
+        return "not_yet", "目标是把文字发送/输入出去，但本轮还没有输入过任何文字（只打开应用或点开输入框不算完成）；请先 tap_text 点输入框，再用 text 输入要发送的内容"
     transient = [h for h in _GOAL_TRANSIENT_HINT if h in s]
     if transient:
         return "not_yet", "仍在搜索/列表页(%s)，未进入目标内容" % "/".join(transient[:2])
@@ -1250,7 +1275,9 @@ def _delete_op_hint(goal):
             "本系统没有 long_press 动作，但可用 swipe 实现长按："
             "arg 填「x y x y 2000」——起点终点相同、第5个数是毫秒，按住目标条目约2秒（vivo等机型阈值更高、1.2秒常不够，务必给足2000ms）；"
             "长按弹出菜单后再 tap_text 点「删除/移除」，看到目标条目从列表消失后才可报完成。"
-            "不要反复 tap_text 点列表项（不会触发删除），也不要在未删除成功时报任务结束。")
+            "关键：弹出删除确认框（出现『删除此闹钟？』或『删除』+『取消』两个按钮）时，"
+            "必须 tap_text 点框内的『删除』按钮确认，绝不点『取消』（点了取消就白删了），"
+            "也不要再去滚动列表。不要反复 tap_text 点列表项（不会触发删除），也不要在未删除成功时报任务结束。")
 
 
 def device_poll():
@@ -4372,6 +4399,8 @@ class Runner:
         goal_unconfirmed = [False]
         # v6.6.10: 本轮是否见过删除确认框（供 goal_achieved 判定"确认框消失=删除成功"）
         delete_confirm_seen = [False]
+        # v6.7.8: 本轮是否成功执行过 text 输入动作（供发送/输入类达成校验）
+        did_text = [False]
         self._va_goal_unconfirmed = False
         # v6.2.0: 失败后才求助——首次不发辅助信息, 让 AI 自由发挥。
         # appHint 由前端随 injections 传来并存进 ctx; 这里取出缓存, 仅在闭环出现
@@ -4549,7 +4578,7 @@ class Runner:
                 # 本轮若已被搜索页/停滞护栏驳回过则跳过，避免一次 finish 连驳多次。
                 _already_rejected = (finish_rejected[0] + stall_rejected[0]) > 0
                 if not _already_rejected and goal_reject_count[0] < 2:
-                    _verdict, _why = goal_achieved(goal, screen, media_playing[0], confirm_seen=delete_confirm_seen[0])
+                    _verdict, _why = goal_achieved(goal, screen, media_playing[0], confirm_seen=delete_confirm_seen[0], did_text=did_text[0])
                     if _verdict == "not_yet":
                         goal_reject_count[0] += 1
                         emit_vstep("finish-reject", "", False,
@@ -4623,6 +4652,9 @@ class Runner:
                     # v6.4 P0-1: 统计真实交互动作（供 finish 停滞校验）。
                     if action in ("tap_text", "tap", "swipe", "text"):
                         interact_count[0] += 1
+                    # v6.7.8: 记录本轮已成功输入过文字（发送/输入类达成门槛）。
+                    if action == "text":
+                        did_text[0] = True
                     last_fail_sig[0] = ""
                     fail_streak[0] = 0
                     fail_line_idx[0] = -1
