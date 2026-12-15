@@ -1,6 +1,7 @@
 package ru.queuejw.lumetro.web
 
 import android.content.Context
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -24,6 +25,49 @@ class TaskReplayStore(context: Context) {
             instance ?: synchronized(this) {
                 instance ?: TaskReplayStore(c.applicationContext).also { instance = it }
             }
+
+        /** v6.7.9: 自包含收藏快捷——把标题/步骤/对话数据烘焙进 value，
+         *  使快捷不再依赖归档库（归档 FIFO 挤出或手动删除后仍可执行）。
+         *  格式："SC1:" + Base64(JSON{id,t,s,u})。纯本地，零 token。 */
+        private const val SC_PREFIX = "SC1:"
+
+        @JvmStatic
+        fun packForShortcut(tr: TaskReplay): String {
+            val o = JSONObject()
+            o.put("id", tr.id)
+            o.put("t", tr.title)
+            o.put("s", tr.stepsJson)
+            o.put("u", tr.turnsJson)
+            val raw = o.toString().toByteArray(Charsets.UTF_8)
+            return SC_PREFIX + Base64.encodeToString(raw, Base64.NO_WRAP)
+        }
+
+        /** 从快捷 value 解出自包含数据；非 SC1 格式（旧纯 id）返回 null，调用方回退按 id 查库。 */
+        @JvmStatic
+        fun unpackShortcut(value: String?): TaskReplay? {
+            if (value == null || !value.startsWith(SC_PREFIX)) return null
+            return try {
+                val json = String(Base64.decode(value.substring(SC_PREFIX.length), Base64.NO_WRAP), Charsets.UTF_8)
+                val o = JSONObject(json)
+                TaskReplay(
+                    o.optString("id", ""),
+                    o.optString("t", ""),
+                    o.optString("u", "[]"),
+                    0L,
+                    o.optString("s", "[]")
+                )
+            } catch (e: Exception) {
+                null
+            }
+        }
+
+        /** 取快捷 value 里烘焙的任务 id（自包含或旧纯 id），供去重比较。 */
+        @JvmStatic
+        fun shortcutId(value: String?): String? {
+            if (value == null) return null
+            val unpacked = unpackShortcut(value)
+            return unpacked?.id?.takeIf { it.isNotEmpty() } ?: value
+        }
     }
 
     private val prefs = context.getSharedPreferences("task_replays", Context.MODE_PRIVATE)

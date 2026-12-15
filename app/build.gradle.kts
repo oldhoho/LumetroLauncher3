@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 126
-        versionName = "6.7.8-goal-guard"
+        versionCode = 127
+        versionName = "6.7.9-shortcut-selfsave"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

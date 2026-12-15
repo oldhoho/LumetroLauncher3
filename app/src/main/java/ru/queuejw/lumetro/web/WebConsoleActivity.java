@@ -132,8 +132,22 @@ public class WebConsoleActivity extends Activity {
         @Override public void replayTask(String id) {
             ui.post(() -> showTaskReplay(id));
         }
-        @Override public void executeTaskFlow(String id) {
-            ui.post(() -> executeTaskFlowById(id));
+        @Override public void executeTaskFlow(String value) {
+            ui.post(() -> {
+                // v6.7.9: 收藏快捷已自包含——优先用 value 里烘焙的步骤/对话数据执行，
+                // 归档任务被删除或 FIFO 挤出后仍能跑；解不出再回退旧的按 id 查库。
+                ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay baked =
+                        ru.queuejw.lumetro.web.TaskReplayStore.unpackShortcut(value);
+                if (baked != null) {
+                    String steps = baked.getStepsJson();
+                    int n = 0;
+                    try { n = new JSONArray(steps).length(); } catch (Throwable ignored) {}
+                    if (n > 0) executeReplayFlow(steps, baked.getTitle());
+                    else showTaskReplayData(baked.getTitle(), baked.getTurnsJson(), steps);
+                    return;
+                }
+                executeTaskFlowById(value);
+            });
         }
         @Override public void reviewTaskFlow(String id) {
             ui.post(() -> showTaskReview(id));
@@ -1439,14 +1453,17 @@ public class WebConsoleActivity extends Activity {
                         return;
                     }
                     String title = tr.getTitle();
-                    // v5.7: 去重——同一历史任务只允许收藏一次。按 AI_TASK 类型 + value=任务id 判定，
-                    // 已存在则只提示、不再 addFree（addFree 每次生成新 id 会重复追加）。
+                    // v6.7.9: 收藏即烘焙——把标题/步骤/对话数据打包进快捷 value，自包含保存，
+                    // 删除归档任务或 FIFO 挤出后快捷仍可执行（不再依赖 TaskReplayStore）。
+                    String baked = TaskReplayStore.packForShortcut(tr);
+                    // v5.7: 去重——同一历史任务只允许收藏一次。兼容旧 value(纯id)与新 value(SC1:...)，
+                    // 统一用 shortcutId 取出任务 id 比较。
                     boolean exists = false;
                     for (ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding fb
                             : ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Companion
                                     .getInstance(WebConsoleActivity.this).listFree()) {
                         if (fb.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK
-                                && id.equals(fb.getValue())) { exists = true; break; }
+                                && id.equals(TaskReplayStore.shortcutId(fb.getValue()))) { exists = true; break; }
                     }
                     if (exists) {
                         Toast.makeText(WebConsoleActivity.this, "该任务已在快捷栏，请勿重复收藏", Toast.LENGTH_SHORT).show();
@@ -1455,7 +1472,7 @@ public class WebConsoleActivity extends Activity {
                     ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding binding =
                             new ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding(
                                     ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK,
-                                    id, title, "");
+                                    baked, title, "");
                     ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Companion
                             .getInstance(WebConsoleActivity.this).addFree(binding);
                     String filter = searchPanel == null ? "" : searchPanel.currentFilter();
@@ -2160,8 +2177,11 @@ public class WebConsoleActivity extends Activity {
             Toast.makeText(this, "收藏任务已不存在", Toast.LENGTH_SHORT).show();
             return;
         }
-        final String stepsJson = tr.getStepsJson();
-        final String title = tr.getTitle();
+        showTaskReplayData(tr.getTitle(), tr.getTurnsJson(), tr.getStepsJson());
+    }
+
+    /** v6.7.9: 按数据直接回放（自包含收藏快捷在归档已删时走这里），逻辑与 showTaskReplay 共用。 */
+    private void showTaskReplayData(final String title, final String turnsJson, final String stepsJson) {
         int _sc = 0;
         try { _sc = new JSONArray(stepsJson).length(); } catch (Throwable e) { _sc = 0; }
         final int stepCount = _sc;
@@ -2180,7 +2200,7 @@ public class WebConsoleActivity extends Activity {
         hint.setPadding(0, 0, 0, dp(8));
         box.addView(hint);
         try {
-            JSONArray turns = new JSONArray(tr.getTurnsJson());
+            JSONArray turns = new JSONArray(turnsJson);
             if (turns.length() == 0) {
                 TextView empty = new TextView(this);
                 empty.setText("（无对话内容）");

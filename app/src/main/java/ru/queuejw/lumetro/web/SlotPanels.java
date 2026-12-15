@@ -517,7 +517,7 @@ public final class SlotPanels {
                     .executeBindingForShortcut(c, b);
         }
 
-        /** v4.8: 把一个收藏任务绑定到数字键（AI_TASK 类型，value=taskId）。仅本地快捷栏管理。 */
+        /** v4.8: 把一个收藏任务绑定到数字键（AI_TASK 类型）。v6.7.9: value 改为自包含烘焙数据。 */
         private void bindTaskToDigit(final ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr) {
             final String[] digits = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"};
             new android.app.AlertDialog.Builder(c)
@@ -528,7 +528,7 @@ public final class SlotPanels {
                                 .getInstance(c)
                                 .setBinding(digit, new ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding(
                                         ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK,
-                                        tr.getId(), tr.getTitle(), ""));
+                                        ru.queuejw.lumetro.web.TaskReplayStore.packForShortcut(tr), tr.getTitle(), ""));
                         Toast.makeText(c, digit + " 键已绑定：" + tr.getTitle(), Toast.LENGTH_SHORT).show();
                         renderShortcuts();
                     })
