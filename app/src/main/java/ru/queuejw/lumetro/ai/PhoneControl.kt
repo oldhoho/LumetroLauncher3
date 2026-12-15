@@ -1,5 +1,6 @@
 package ru.queuejw.lumetro.ai
 
+import android.view.accessibility.AccessibilityWindowInfo
 import android.content.Context
 import android.content.pm.PackageManager
 import kotlinx.coroutines.Dispatchers
@@ -10,6 +11,7 @@ import ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService
 import ru.queuejw.lumetro.inspire.ManagedBitmap
 import ru.queuejw.lumetro.inspire.collectClickableHints
 import ru.queuejw.lumetro.inspire.findClickableNodeByLabel
+import ru.queuejw.lumetro.inspire.withAccessibilityNodes
 import ru.queuejw.lumetro.utils.MlKitOcr
 import java.net.URLEncoder
 import java.util.Calendar
@@ -119,7 +121,7 @@ object PhoneControl {
         if (action == "text" && arg.any { it.code > 127 }) {
             return@withContext executeUnicodeText(arg)
         }
-        val cmd = validate(action, arg)
+        var cmd = validate(action, arg)
         if (cmd == null) {
             o.put("ok", false); o.put("error", "动作或参数不合法：$action $arg")
             // v6.1.6: 非法动作也记一条，反馈包能看到 AI 到底下了什么、被拒原因。
@@ -127,11 +129,20 @@ object PhoneControl {
                 "DeviceCmd", "REJECT action=$action arg=${arg.take(120)}") } catch (ignored: Throwable) {}
             return@withContext o
         }
+        // v6.7.7: swipe 起点避让按钮——若 AI 给的起点压在明确的按钮类控件上（手势会被
+        // 按钮吞掉、滑动不生效），纯本地把起点挪到按钮边界外、重建命令。终点/方向/时长不变。
+        // 只对 swipe 生效，其它动作零开销；幂等，起点不在按钮上时原样返回。
+        if (action == "swipe") {
+            val adjusted = sanitizeSwipeStart(action, arg)
+            if (adjusted != arg) {
+                validate(action, adjusted)?.let { cmd = it }
+            }
+        }
         // v6.1.6: 原生实际执行的命令写入公共日志——反馈包能直接看到每个动作
         // 翻译成什么 shell 命令（如 openapp/appsearch 到底走 monkey 还是 intent），
         // 彻底消除「只记 step 名不记命令行」的诊断盲区。截断防刷屏。
         try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
-            "DeviceCmd", "$action arg=${arg.take(80)} => ${cmd.take(300)}") } catch (ignored: Throwable) {}
+            "DeviceCmd", "$action arg=${arg.take(80)} => ${(cmd ?: "").take(300)}") } catch (ignored: Throwable) {}
         // v164: 拉起应用前先解冻目标（若被冻结），再跑 monkey/am start。
         ensureUnfrozen(action, arg)
         val granted = runCatching {
@@ -640,6 +651,20 @@ object PhoneControl {
             if (withCoord) {
                 val hints = runCatching { collectClickableHints(svc) }.getOrDefault("")
                 if (hints.isNotEmpty()) text += "\n\n" + hints
+                // v6.7.7: 软键盘弹出时给一条"发送键"提示——反馈包实证 AI 会把
+                // Gboard 字母键（如 @978,1797 的键盘按键）误当"发送按钮"去点，
+                // 实际既不发送也不收键盘。这里只报"键盘已弹出"这一客观环境事实
+                // + 两种正确的发送方式，不指挥具体动作、不进 system 前缀/缓存。
+                // 用 IME 窗口存在性判断，比在 OCR 文本里猜"换行/符号/中英"可靠。
+                val imeVisible = runCatching {
+                    svc.windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
+                }.getOrDefault(false)
+                if (imeVisible) {
+                    text += "\n\n【软键盘已弹出】键盘区字母/符号键不是发送键，点它只会输入字符。" +
+                        "发送文字请优先用 key ENTER（多数聊天/搜索 App 支持回车发送）；" +
+                        "若该 App 需要按钮，请找输入框【外侧】的发送按钮（键盘上方/右下角），" +
+                        "不要点键盘字母键。"
+                }
             }
             o.put("ok", true)
             o.put("cmd", if (withCoord) "ocr_xy" else "ocr")
@@ -681,6 +706,57 @@ object PhoneControl {
                 items.forEachIndexed { i, pair -> append("${i + 1}. ").append(pair.first).append('\n') }
             }
         }.trim()
+    }
+
+    /**
+     * v6.7.7: 滑动起点避让明显的按钮控件——纯本地纠偏，零 token、不碰提示词/缓存前缀。
+     * 反馈包实证：AI 连续 7 次下 `swipe 540 1800 540 800`，起点 (540,1800) 正好压在
+     * "新建闹钟 @540,1875 (Button)" 上，手势被按钮吞掉、列表纹丝不动（每轮 OCR 完全相同）。
+     * 这里在原生执行前扫一遍无障碍节点：若起点落在【明确的按钮类控件】bounds 内，
+     * 把起点沿滑动反方向挪到该按钮边界外，终点保持不变（滑动方向/幅度大体不变）。
+     * 只纠偏 Button/Image/Check/Switch 等明确按钮，不动 Scrollable 容器与 EditText，
+     * 也不动原地长按（起终点相同）——避免误伤列表项滑动与删除长按。
+     */
+    private suspend fun sanitizeSwipeStart(action: String, arg: String): String {
+        if (action != "swipe") return arg
+        val v = arg.trim().split(Regex("\\s+"))
+        if (v.size !in 4..5 || !v.all { it.toIntOrNull() != null }) return arg
+        val x1 = v[0].toInt(); val y1 = v[1].toInt()
+        val x2 = v[2].toInt(); val y2 = v[3].toInt()
+        if (x1 == x2 && y1 == y2) return arg // 原地长按：不动
+        val svc = SidebarAccessibilityService.getInstance() ?: return arg
+        val dm = runCatching { svc.resources.displayMetrics }.getOrNull() ?: return arg
+        val sw = dm.widthPixels; val sh = dm.heightPixels
+        return withAccessibilityNodes(svc, readText = false, nodeLimit = 400, depthLimit = 24) { nodes ->
+            val hitRect = nodes.firstOrNull { n ->
+                if (!n.readable) return@firstOrNull false
+                val info = n.info
+                val clickable = info.isClickable || info.isLongClickable || info.isCheckable
+                if (!clickable || info.isScrollable) return@firstOrNull false
+                val cls = info.className?.toString()?.substringAfterLast('.') ?: ""
+                val buttonLike = cls.contains("Button", true) || cls.contains("Image", true) ||
+                        cls.contains("Check", true) || cls.contains("Switch", true) ||
+                        cls.contains("Radio", true) || cls.contains("Toggle", true)
+                buttonLike && x1 in n.bounds.left..n.bounds.right && y1 in n.bounds.top..n.bounds.bottom
+            }?.bounds?.let { android.graphics.Rect(it) }
+            if (hitRect == null) return@withAccessibilityNodes arg
+            val b = hitRect
+            val pad = 14
+            var nx = x1; var ny = y1
+            when {
+                y2 > y1 -> ny = b.top - pad      // 下滑：起点上移出按钮
+                y2 < y1 -> ny = b.bottom + pad  // 上滑：起点下移出按钮
+                x2 > x1 -> nx = b.left - pad    // 右滑：起点左移
+                x2 < x1 -> nx = b.right + pad   // 左滑：起点右移
+            }
+            nx = nx.coerceIn(0, sw - 1)
+            ny = ny.coerceIn(0, sh - 1)
+            val adjusted = listOf(nx, ny, x2, y2).joinToString(" ") +
+                    (if (v.size == 5) " " + v[4] else "")
+            try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "DeviceCmd", "swipe起点避让按钮 @${b.centerX()},${b.centerY()} -> $nx,$ny") } catch (_: Throwable) {}
+            adjusted
+        }
     }
 
     /** v6.6: 经 Shizuku 反射通道执行 `input tap x y`，返回是否正常下发。供 tap_text 两路径复用。 */

@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 124
-        versionName = "6.7.6-intent-tighten"
+        versionCode = 125
+        versionName = "6.7.7-swipe-send-fix"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
