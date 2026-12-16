@@ -180,4 +180,16 @@ v6.9.0(框架骨架) → v6.10.x(解析守卫/提示词瘦身/图标进视野/�
 
 - 远端：`https://github.com/oldhoho/LumetroLauncher3.git`（注意 oldhoho，README 里旧文写的是 queuejw 移植来源）。
 - 推送前需获取 token（skill 脚本，禁止明文）：`source /root/.codebuddy/skills/github-connector/scripts/get_token.sh github`，然后用 `git push https://oauth2:${GITHUB_TOKEN}@github.com/oldhoho/LumetroLauncher3.git`。
-- 本次已把 main 更新到 v6.19 最新状态，新窗口 clone 后即为当前进度。
+- **推送状态（2026-12-17 07:12）**：本地已 commit `f189718`（含全部 v6.10–v6.19 + HANDOFF.md + 同步后的 WORKLOG，15 files），但**推送远端 main 失败**——当前 OAuth token（`ghu_` 开头，来自 agent-gateway）scope 为空，git push / git refs API / Contents API 三条写路径全部 403 `Resource not accessible by integration`。**需用户重新授权 GitHub 连接器（授予仓库写权限）后重推**。重推命令见 §11。
+- 远端 main 目前仍停在 v6.9.0（`29cb664`）；clone 读权限可用，但新窗口 clone 到的是旧版，务必先重推。
+
+---
+
+## 11. 恢复推送（用户重新授权后执行）
+
+```bash
+cd /workspace/LumetroLauncher3
+source /root/.codebuddy/skills/github-connector/scripts/get_token.sh github
+git push https://oauth2:${GITHUB_TOKEN}@github.com/oldhoho/LumetroLauncher3.git fix-ocr-bridge:main
+```
+若授权后仍 403，在 CodeBuddy 设置页「连接器」处重新授权 GitHub，确认授予 `oldhoho/LumetroLauncher3` 写权限。
