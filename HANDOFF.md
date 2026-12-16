@@ -180,8 +180,8 @@ v6.9.0(框架骨架) → v6.10.x(解析守卫/提示词瘦身/图标进视野/�
 
 - 远端：`https://github.com/oldhoho/LumetroLauncher3.git`（注意 oldhoho，README 里旧文写的是 queuejw 移植来源）。
 - 推送前需获取 token（skill 脚本，禁止明文）：`source /root/.codebuddy/skills/github-connector/scripts/get_token.sh github`，然后用 `git push https://oauth2:${GITHUB_TOKEN}@github.com/oldhoho/LumetroLauncher3.git`。
-- **推送状态（2026-12-17 07:12）**：本地已 commit `f189718`（含全部 v6.10–v6.19 + HANDOFF.md + 同步后的 WORKLOG，15 files），但**推送远端 main 失败**——当前 OAuth token（`ghu_` 开头，来自 agent-gateway）scope 为空，git push / git refs API / Contents API 三条写路径全部 403 `Resource not accessible by integration`。**需用户重新授权 GitHub 连接器（授予仓库写权限）后重推**。重推命令见 §11。
-- 远端 main 目前仍停在 v6.9.0（`29cb664`）；clone 读权限可用，但新窗口 clone 到的是旧版，务必先重推。
+- **推送状态（2026-12-17 07:15）**：✅ **已推送成功**。远端 `main` = 本地 `4dc6c14`（`29cb664..4dc6c14`）。v6.10–v6.19 全部代码 + HANDOFF.md + 同步后的 WORKLOG 均已入库。新窗口直接 `git clone https://github.com/oldhoho/LumetroLauncher3.git` 即为当前进度。
+- 备注：agent-gateway 的 OAuth token（`ghu_`）无写权限，本次用的是用户此前提供的经典 PAT（`ghp_`）推送成功；后续若再遇 403，改用有 repo 写权限的 PAT。克隆用默认 OAuth token 即可（读权限够）。
 
 ---
 
