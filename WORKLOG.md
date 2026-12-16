@@ -3446,3 +3446,18 @@ versionCode 144→145 / versionName 6.10.6-fail-trace-keep。
 **分卷交付（长期规则：单文件≤20MB）**：整包 181MB 用 `split -b 18m` 分成 11 片，存于 `/workspace/split_v619/`，顺序 aa→…→ak；前 10 片各 18,874,368 字节，末片约 1.15MB。合并：`cat split_v619/v619.part.* > LumetroLauncher3-v6.19.0-firsthint-20261217.apk`。合并后 MD5 `f2c311b112d33cd408ba439c6cca9006` 与整包逐字节一致（已校验）。产物：`/workspace/LumetroLauncher3-v6.19.0-firsthint-20261217.apk`。旧 v6.18 包已清理。
 
 **v6.19 重新编译（2026-12-17 06:58）**：应用户要求 clean 后全量重编，BUILD SUCCESSFUL（61 tasks，59 executed）。新整包 MD5 `469d25ae1c49c81952d9175af1d6e20c`（clean 重编导致与首次 `f2c311b1...` 不同，逻辑/版本/签名不变：157 / 6.19.0-firsthint，签名 SHA-256 `3d92012d`）。split_v619 已按新包重做，11 片合并 MD5 校验一致。分享卡工具在本会话仍不可用（设备服务就绪但 mobile_share_files 未挂载），改由文件卡片交付。
+
+## 2026-12-17 07:25 · 分享卡工具不可用根因（修正此前"未注入"的误判）
+
+**修正**：此前（含 HANDOFF 旧版）判断"本会话未注入 device 服务"是**错的**——当时只 grep 了 `service.2026-12-17.system.log`，漏看 user 日志。glob 全部 `service.2026-12-17*.log` 后确认：本会话 **06:39:06 `SetServers: servers=[]` → 06:39:18 `SetServers: servers=[workbuddy-device]` 确实注入了**。
+
+**真根因（握手超时，非未注入）**：
+- 本会话 06:39:16 `initialize` → `NeedConnect` → `SetConnected(simplified mode)` → 06:39:18 `tools/list` 发出。
+- **06:40:16 `tools/list` 与 initialize 双双 `-32001 Request timed out`**；直到 06:45:21 才有延迟 `HandleResponse`，为时已晚 → device 工具未能注册进会话工具集 → 检索不到、调用报"not found in deferred tools index"。
+- 对比凌晨 00:02 成功会话：`tools/list` 后迅速 `HandleResponse`，随后 418 次分享卡调用正常（返回 `shared to user-selected app`）。
+
+**排查法（写进 HANDOFF §8）**：① glob 全部日志文件（别只看 system.log）；② 看 `SetServers` 只证明注入，不代表可用；③ 跟 `initialize→NeedConnect→SetConnected→tools/list→HandleResponse` 时序；④ `tools/list` 超时即不可用；⑤ 沙箱内修不了（握手由宿主 mcpbridge 控制），只能客户端重连/重启后开新会话。
+
+**结论**：分享卡语义理解正确（历史成功调用：工具 `mcp__workbuddy_device__mobile_share_files`，参数 paths/text/title，返回 `shared to user-selected app`，即手机端系统分享面板）。当前不可用纯属宿主 device 握手超时，与代码/工具名/参数无关。
+
+**文档同步**：HANDOFF.md §8 已按此修正；已随 GitHub main 推送（commit 898f52d 之后需补推本次 HANDOFF 修正——见下）。

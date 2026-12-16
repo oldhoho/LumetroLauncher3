@@ -152,15 +152,28 @@ v6.9.0(框架骨架) → v6.10.x(解析守卫/提示词瘦身/图标进视野/�
 
 ## 8. 分享卡工具问题（开新窗口的直接原因）
 
-- **现象**：当前会话分享卡工具 `mcp__workbuddy_device__mobile_share_files` 不可用。设备服务显示就绪，但工具集检索不到该工具；直调/延迟调用/命名变体全部返回"工具不存在"。
-- **根因（日志已证实）**：该工具由宿主在会话启动时**动态注入**（`SetServers: servers=[workbuddy-device]`）。凌晨会话注入成功（历史调用 418 次）；当前沙箱 06:39 重启后这个新会话宿主没注入。`.mcp.json` 里本就没有 device 配置，不归它管。沙箱内无法让宿主重新注入。
-- **新会话要做的**：先确认工具是否挂载。若可用，推送：
+- **现象**：某些会话分享卡工具 `mcp__workbuddy_device__mobile_share_files` 不可用。设备服务显示就绪，但工具集检索不到；直调/延迟调用/命名变体全部返回"工具不存在 / not found in deferred tools index"。
+
+### 根因与排查法（日志实证，务必按此查，别猜"没注入"）
+分享卡由宿主在**会话启动时动态注入**的 `workbuddy-device` MCP 服务提供（`.mcp.json` 里没有它，不归该文件管）。可用与否取决于启动握手是否成功，**不是看日志里有没有 `SetServers`**。
+
+完整排查（在沙箱内 `grep`/`python` 日志即可），日志在 `/root/proxy/data/logs/service.2026-12-17*.log`（注意：**要 glob 所有 user/system 日志，只看 system.log 会漏**）：
+1. **看注入**：`grep 'SetServers.*device' 日志*` → 会话启动时应有 `servers=[]` 紧接 `servers=[workbuddy-device]`。**有注入不代表可用**。
+2. **看握手时序**：grep `workbuddy-device`，跟 `initialize` → `NeedConnect` → `SetConnected` → `tools/list` → `HandleResponse`。
+   - ✅ 成功（凌晨 00:02）：`tools/list` 后很快有 `HandleResponse`，随后再无超时。
+   - ❌ 失败（本会话 06:39）：`06:39:18 tools/list` 发出 → **`06:40:16 -32001 Request timed out`**（initialize 也超时），直到 `06:45:21` 才有延迟 `HandleResponse`，为时已晚 → 工具没注册进会话 → 检索不到、调用报"不在索引"。
+3. **判定**：`tools/list` 超时 = device 工具不可用，与工具名/参数无关（历史成功调用参数就是 paths/text/title）。
+4. **沙箱内修不了**：握手由宿主侧 mcpbridge 控制（`control_request`/`NeedConnect`/`SetServers` 都是宿主行为），沙箱内无法让宿主重做握手。唯一办法是**客户端侧重连设备/重启客户端后开新会话**，让宿主重新注入并完成握手。
+
+快速自检一句话：让我"**试着推一下分享卡**"，我真调一次——返回 `shared to user-selected app` 即成功；返回"not found in index"即握手失败（按上面排查）。
+
+- **新会话要做的**：先按上面确认工具可用。若可用，推送：
   ```
   paths: ["/workspace/LumetroLauncher3-v6.19.0-firsthint-20261217.apk"]
   title: "LumetroLauncher3 v6.19.0-firsthint"
   text: "v6.19：从二轮开始——本机真实包名(appHint)前移到主编排首轮，打开蓝心小V直接 com.vivo.ai.copilot，不再猜错。5块缓存红线不变、token净降。签名与旧版一致，可直接覆盖安装。"
   ```
-  若仍不可用，说明这个新会话也没注入 device 服务，需用户在客户端重连设备/重启客户端后再开会话。
+  若仍不可用，说明这个新会话 device 握手也超时（见上排查法），需用户在客户端重连设备/重启客户端后再开会话。
 - **兜底交付**：APK 可通过产物卡片直接下载安装（内容与分享卡一致）。
 
 ---
