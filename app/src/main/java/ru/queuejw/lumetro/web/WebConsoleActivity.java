@@ -269,6 +269,9 @@ public class WebConsoleActivity extends Activity {
     private static final String PREFS_AI = "ai_console";
     private static final String KEY_SERVER = "server_url";
     private static final String KEY_LOCAL_BACKEND = "use_local_backend";
+    // v6.9.9: 全局调试记录开关（默认开）。SharedPreferences 为 UI 真相源，
+    // 同步写 home/debug_enabled.json 供 proot 后端 Python 读取（共享目录映射）。
+    private static final String KEY_DEBUG_RECORD = "debug_record_enabled";
     private static final String DEFAULT_BACKEND = "http://127.0.0.1:8123/";
     private String backendHost = "127.0.0.1";
     private int backendPort = 8123;
@@ -287,6 +290,15 @@ public class WebConsoleActivity extends Activity {
         try {
             setContentView(buildUi());
             logD("WebConsole", "setContentView done");
+            // v6.9.9: 启动时把调试记录开关同步到 home/debug_enabled.json，
+            // 保证后端 Python 读到的值与 UI/SharedPreferences 一致（含首次安装）。
+            try {
+                boolean dbg = getSharedPreferences(PREFS_AI, MODE_PRIVATE).getBoolean(KEY_DEBUG_RECORD, true);
+                java.io.File home = new java.io.File(getFilesDir(), "home");
+                if (!home.isDirectory()) home.mkdirs();
+                java.io.FileWriter fw = new java.io.FileWriter(new java.io.File(home, "debug_enabled.json"));
+                try { fw.write("{\"enabled\":" + dbg + "}"); fw.flush(); } finally { fw.close(); }
+            } catch (Throwable ignored) {}
             handleIntent(getIntent());
             logD("WebConsole", "handleIntent done");
         } catch (Throwable t) {
@@ -1592,9 +1604,83 @@ public class WebConsoleActivity extends Activity {
             });
         }
 
+        // ===== v6.9.9: 全局调试记录开关 + 彻底清空调试数据 =====
+        /** 读取当前调试记录开关（默认开）。UI 与后端共用此值。 */
+        @JavascriptInterface
+        public boolean getDebugRecord() {
+            try {
+                return getSharedPreferences(PREFS_AI, MODE_PRIVATE).getBoolean(KEY_DEBUG_RECORD, true);
+            } catch (Throwable t) { return true; }
+        }
+
+        /** 切换调试记录开关：写 SharedPreferences（UI 真相源）+ 同步 home/debug_enabled.json 给 proot 后端。 */
+        @JavascriptInterface
+        public void setDebugRecord(final boolean enabled) {
+            try {
+                getSharedPreferences(PREFS_AI, MODE_PRIVATE).edit().putBoolean(KEY_DEBUG_RECORD, enabled).apply();
+                writeDebugRecordFile(enabled);
+                Toast.makeText(WebConsoleActivity.this, enabled ? "调试记录已开启" : "调试记录已关闭（不再写入往返/备份）", Toast.LENGTH_SHORT).show();
+            } catch (Throwable t) { logD("WebConsole", "setDebugRecord failed: " + t.getMessage()); }
+        }
+
+        /** v6.10: 清空调试数据——删所有会话备份 + 各会话 .cxweb 下的 turn 记录。
+         *  【失败记录不再动】——由独立「清空失败记录」按钮控制，失败任务日志正常保留，
+         *  不随调试数据一起被清掉。会话本体/meta/topic/compact 保留，不影响对话与归档回放。 */
+        @JavascriptInterface
+        public void clearDebugData() {
+            ui.post(() -> {
+                int n = 0;
+                // v6.10: 不再清 FailedTaskStore——失败记录属正常日志，需保留。
+                // 删所有备份 stamp 目录（home/backups/<sid>/<stamp>）
+                try {
+                    File bk = new File(getFilesDir(), "home/backups");
+                    File[] sids = bk.listFiles(File::isDirectory);
+                    if (sids != null) for (File sd : sids) {
+                        File[] stamps = sd.listFiles(File::isDirectory);
+                        if (stamps != null) for (File st : stamps) { deleteRecursively(st); n++; }
+                    }
+                } catch (Throwable ignored) {}
+                // 删各会话 .cxweb 下的 turn json（排除 meta/topic/compact/inbox 等非诊断文件）
+                try {
+                    File ss = new File(getFilesDir(), "home/sessions");
+                    File[] dirs = ss.listFiles(File::isDirectory);
+                    if (dirs != null) for (File sd : dirs) {
+                        File cx = new File(sd, ".cxweb");
+                        File[] js = cx.listFiles((d, name) -> name != null && name.endsWith(".json")
+                                && !name.equals("meta.json") && !name.contains("topic")
+                                && !name.contains("compact"));
+                        if (js != null) for (File f : js) { if (f.delete()) n++; }
+                    }
+                } catch (Throwable ignored) {}
+                try { Toast.makeText(WebConsoleActivity.this, "已清空调试数据（" + n + " 项）", Toast.LENGTH_SHORT).show(); }
+                catch (Throwable ignored) {}
+                refreshFailPanel();
+            });
+        }
+
         private void refreshFailPanel() {
             if (slotWebs[2] != null) slotWebs[2].evaluateJavascript(
                     "window.__cxFailDirty && window.__cxFailDirty()", null);
+        }
+
+        /** 同步开关到 home/debug_enabled.json（proot 后端 Python 读取，共享目录映射）。 */
+        private void writeDebugRecordFile(boolean enabled) {
+            try {
+                java.io.File home = new java.io.File(getFilesDir(), "home");
+                if (!home.isDirectory()) home.mkdirs();
+                String json = "{\"enabled\":" + enabled + "}";
+                java.io.FileWriter fw = new java.io.FileWriter(new java.io.File(home, "debug_enabled.json"));
+                try { fw.write(json); fw.flush(); } finally { fw.close(); }
+            } catch (Throwable t) { logD("WebConsole", "writeDebugRecordFile failed: " + t.getMessage()); }
+        }
+
+        /** 递归删除文件/目录（用于清空备份 stamp）。 */
+        private void deleteRecursively(java.io.File f) {
+            try {
+                java.io.File[] ch = f.listFiles();
+                if (ch != null) for (java.io.File c : ch) deleteRecursively(c);
+            } catch (Throwable ignored) {}
+            try { f.delete(); } catch (Throwable ignored) {}
         }
 
         // ===== v4.2: WebView api() 拉到的面板数据回传原生（JavaBridge 线程 → 主线程）=====
@@ -1711,7 +1797,214 @@ public class WebConsoleActivity extends Activity {
             });
         }
 
-        /** v6.0: 导出调试反馈包——ExternalLogger 日志 + 失败任务记录，
+        /** v6.9.4: 导出本次会话的用户↔AI 完整往返（含 system 前缀、每轮 token），
+         *  本地处理（设备动作/本地判定）显式标注。数据源为后端落盘的 .cxweb/*.json，
+         *  Java 与 proot 共享 getFilesDir()/home 映射，可直接读取。纯本地零 token。 */
+        private void appendConversationTrace(StringBuilder sb) {
+            sb.append("\n===== 本次会话 用户↔AI 完整往返（含前缀/token/本地标注）=====\n");
+            sb.append("标注约定：[本地]=设备动作/本地判定/降噪/漂移等不耗 token 的原生处理；")
+              .append("未标注段=发给 DeepSeek 的模型往返。\n");
+            try {
+                // v6.9.6 修复：用户要的是【手机控制槽】日志。之前 v6.9.5 用 slotSids[activeSlot]
+                // 命中了对话槽(11:59的"今天天气")——取错槽。改为用记录内容特征精确锁定 device 槽：
+                // 设备任务 rec 有 mode=="device" 或 va_trace 非空（对话任务两者都没有）。
+                // 收集所有候选目录（device槽 sid / 全部 sessions / 全部 backups），
+                // 优先选【含 device 特征且 turn 最新】的目录；确无 device 记录才回退最新 turn 目录。
+                java.io.FilenameFilter turnFilter = (d, n) -> n != null && n.endsWith(".json")
+                        && !n.equals("meta.json") && !n.contains("topic") && !n.contains("compact");
+                File sessionsRoot = new File(getFilesDir(), "home/sessions");
+                java.util.List<File> candidates = new java.util.ArrayList<>();
+                // ① device 槽真实 sid（绑定时 cxSlotSid(2) 回传）
+                for (String s : slotSids) {
+                    if (s != null && !s.isEmpty()) candidates.add(new File(sessionsRoot, s + "/.cxweb"));
+                }
+                // ② 全部 session 的 .cxweb
+                File[] sds = sessionsRoot.listFiles(File::isDirectory);
+                if (sds != null) for (File sd : sds) candidates.add(new File(sd, ".cxweb"));
+                // ③ 全部 backup 的 .cxweb（槽2离开触发 clear_session 前会备份再删）
+                File bkRoot = new File(getFilesDir(), "home/backups");
+                File[] sidDirs = bkRoot.listFiles(File::isDirectory);
+                if (sidDirs != null) for (File sd : sidDirs) {
+                    File[] stamps = sd.listFiles(File::isDirectory);
+                    if (stamps == null) continue;
+                    for (File st : stamps) candidates.add(new File(st, ".cxweb"));
+                }
+                // v6.9.7: 跨所有候选目录聚合 device turn 文件（多次任务可能落在不同 session
+                // 或 backup），按 job 文件名去重，取最新的一份，按时间全量导出。
+                java.util.LinkedHashMap<String, File> bestByJob = new java.util.LinkedHashMap<>();
+                for (File d : candidates) {
+                    File[] tf = d.listFiles(turnFilter);
+                    if (tf == null) continue;
+                    for (File f : tf) {
+                        File prev = bestByJob.get(f.getName());
+                        if (prev == null || f.lastModified() > prev.lastModified())
+                            bestByJob.put(f.getName(), f);
+                    }
+                }
+                // 只保留 device 特征记录（mode=device 或 va_trace 非空）；确无则用全部。
+                java.util.List<File> deviceFiles = new java.util.ArrayList<>();
+                for (File f : bestByJob.values()) {
+                    try {
+                        org.json.JSONObject r = new org.json.JSONObject(readTextSafe(f));
+                        if ("device".equals(r.optString("mode"))) { deviceFiles.add(f); continue; }
+                        org.json.JSONArray va = r.optJSONArray("va_trace");
+                        if (va != null && va.length() > 0) deviceFiles.add(f);
+                    } catch (Throwable ignored) {}
+                }
+                boolean deviceFound = !deviceFiles.isEmpty();
+                java.util.List<File> files = deviceFound ? deviceFiles
+                        : new java.util.ArrayList<>(bestByJob.values());
+                if (files.isEmpty()) { sb.append("（未找到含往返记录的会话目录）\n"); return; }
+                java.util.Collections.sort(files, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+                sb.append("数据来源：").append(deviceFound ? "device槽（跨会话聚合 " + files.size() + " 个任务）"
+                        : "非device-回退（" + files.size() + " 条）").append("\n");
+                boolean prefixPrinted = false;
+                for (File jf : files) {
+                    try {
+                        org.json.JSONObject rec = new org.json.JSONObject(
+                                readTextSafe(jf));
+                        // 跳过非 turn 记录（如 topic_cards/snapshot 等无对话内容的文件）。
+                        boolean hasTurn = rec.has("user_input") || rec.has("prompt_sent")
+                                || rec.has("va_trace") || rec.has("assistant_msg");
+                        if (!hasTurn) continue;
+                        long ts = rec.optLong("ts", jf.lastModified() / 1000L);
+                        String tstr = new java.text.SimpleDateFormat("MM-dd HH:mm:ss",
+                                java.util.Locale.getDefault()).format(new java.util.Date(ts * 1000L));
+                        String mode = rec.optString("mode", "");
+                        sb.append("\n------ 轮次 ").append(tstr)
+                          .append(mode.isEmpty() ? "" : " [" + mode + "]").append(" ------\n");
+                        // 用户原文
+                        String userInput = rec.optString("user_input", "");
+                        if (userInput.isEmpty()) userInput = rec.optString("effective_prompt", "");
+                        sb.append("【用户原始输入】\n").append(userInput.isEmpty() ? "（无）" : userInput).append("\n");
+                        // system 前缀：首轮完整打印一次，后续标注命中缓存
+                        String sys = rec.optString("system_prompt", "");
+                        if (!sys.isEmpty()) {
+                            if (!prefixPrinted) {
+                                sb.append("【system 前缀（后续轮次命中缓存、字节不变）】\n")
+                                  .append(sys).append("\n");
+                                prefixPrinted = true;
+                            } else {
+                                sb.append("【system 前缀】同上（缓存命中，未重发计费）\n");
+                            }
+                        }
+                        // token 汇总——后端 parse_usage 输出 key 为 input/cached/output/hit_rate
+                        // v6.11: 提前定义，供下方"主编排阶段 token"补全行计算差额（汇总−逐轮）。
+                        org.json.JSONObject usage = rec.optJSONObject("usage");
+                        // 视觉闭环每轮往返
+                        org.json.JSONArray va = rec.optJSONArray("va_trace");
+                        if (va != null && va.length() > 0) {
+                            sb.append("【视觉闭环往返】\n");
+                            // v6.13 append-only: 历史轮次以 system+user/assistant 配对逐轮累积、
+                            // 写定不改，作为 DeepSeek 前缀缓存的稳定命中区。因此下方逐轮 input
+                            // 会逐轮变大（历史在重发），但绝大部分是命中的廉价 token；真正全价
+                            // 只有「本轮新增」。加此说明避免 input 涨被误读为「更贵」。
+                            sb.append("  （说明 v6.14：视觉闭环 append-only 累积消息、历史逐轮命中缓存；"
+                                      + "下方 input 逐轮增大是历史在重发，实际全价请看每轮「本轮新增」。"
+                                      + "本版从源头+兜底双层裁掉模型尾部幻觉文字，避免其进入历史被复读；"
+                                      + "若见「模型原始输出」即被裁的尾巴）\n");
+                            long vaIn = 0, vaCached = 0, vaOut = 0;
+                            for (int i = 0; i < va.length(); i++) {
+                                org.json.JSONObject v = va.optJSONObject(i);
+                                if (v == null) continue;
+                                sb.append("  -- 决策轮 ").append(v.optInt("turn", i + 1)).append(" --\n");
+                                sb.append("  [模型输入 user 段]\n").append(v.optString("user", "")).append("\n");
+                                sb.append("  [模型输出 assistant]\n").append(v.optString("assistant", "")).append("\n");
+                                // v6.12: 命中连发防呆时展示模型原始输出；v6.14: 非 flood 但被裁
+                                // 掉尾部幻觉文字时也存原文。否则反馈包里只看得到裁完的干净 JSON，
+                                // 无法复盘"模型到底吐了什么尾巴、被裁了什么"。
+                                String rawAsst = v.optString("assistant_raw", "");
+                                if (!rawAsst.isEmpty()) {
+                                    sb.append("  [模型原始输出·含被裁尾部]\n").append(rawAsst).append("\n");
+                                }
+                                org.json.JSONObject tk = v.optJSONObject("tokens");
+                                if (tk != null) {
+                                    int ti = tk.optInt("input", 0), tc = tk.optInt("cached", 0), to = tk.optInt("output", 0);
+                                    vaIn += ti; vaCached += tc; vaOut += to;
+                                    sb.append("  [本轮 token] input=").append(ti)
+                                            .append(" cached=").append(tc)
+                                            .append(" output=").append(to)
+                                            .append(" 本轮新增(全价)=").append(Math.max(0, ti - tc))
+                                            .append("\n");
+                                }
+                            }
+                            // v6.11 token 计数补全：逐轮明细此前只列视觉闭环，而汇总 usage 还含
+                            // 主编排 planner 那次调用（实测差约 input=2067/cached=1920/output=86），
+                            // 导致"逐轮加起来对不上汇总、像漏了很多"。这里把差额单列一行，
+                            // 使逐轮 + 本行 = 汇总，账目对平。纯展示、零 token、不改任何计数逻辑。
+                            if (usage != null) {
+                                long planIn = usage.optLong("input", 0) - vaIn;
+                                long planCached = usage.optLong("cached", 0) - vaCached;
+                                long planOut = usage.optLong("output", 0) - vaOut;
+                                if (planIn != 0 || planCached != 0 || planOut != 0)
+                                    sb.append("  -- 主编排/规划阶段（token 已计入汇总、未列于上方逐轮）--\n")
+                                            .append("  [本轮 token] input=").append(planIn)
+                                            .append(" cached=").append(planCached)
+                                            .append(" output=").append(planOut).append("\n");
+                            }
+                        } else {
+                            // 纯对话/编排：prompt_sent_wire + assistant
+                            String wire = rec.optString("prompt_sent_wire", "");
+                            if (wire.isEmpty()) wire = rec.optString("prompt_sent", "");
+                            if (!wire.isEmpty()) sb.append("【实际发送 user 段】\n").append(wire).append("\n");
+                            org.json.JSONObject am = rec.optJSONObject("assistant_msg");
+                            if (am != null && !am.optString("content", "").isEmpty())
+                                sb.append("【AI 回复】\n").append(am.optString("content")).append("\n");
+                        }
+                        // token 汇总（usage 已在上方提前声明）
+                        if (usage != null) sb.append("【本轮 token 汇总】input=")
+                                .append(usage.optInt("input", 0))
+                                .append(" cached=").append(usage.optInt("cached", 0))
+                                .append(" output=").append(usage.optInt("output", 0))
+                                .append(" 命中率=").append(usage.optDouble("hit_rate", 0.0)).append("%\n");
+                        // 本地处理：events 里的 step（设备动作/本地判定）
+                        org.json.JSONArray evs = rec.optJSONArray("events");
+                        if (evs != null && evs.length() > 0) {
+                            sb.append("【本地处理记录（设备动作 / 本地判定，不耗 token）】\n");
+                            for (int i = 0; i < evs.length(); i++) {
+                                org.json.JSONObject e = evs.optJSONObject(i);
+                                if (e == null || !"step".equals(e.optString("event"))) continue;
+                                org.json.JSONObject d = e.optJSONObject("data");
+                                if (d == null) continue;
+                                boolean stepOk = d.optBoolean("ok", false);
+                                sb.append("  [本地] ").append(d.optString("label", ""))
+                                  .append(stepOk ? " ✓" : " ✗");
+                                String arg = d.optString("arg", "");
+                                if (!arg.isEmpty()) sb.append(" arg=").append(arg);
+                                // v6.17: 此前导出只写 label/ok/arg，把失败原因(error)和
+                                // 步骤输出(out)全丢了——"决策失败✗"看不到是超时/限流/
+                                // JSON解析失败，无法定位。失败带 error 优先、out 兜底；
+                                // 成功且 out 有内容也带上（截断防止刷屏）。纯导出、零 token。
+                                String serr = d.optString("error", "");
+                                String sout = d.optString("out", "");
+                                if (!stepOk) {
+                                    String why = !serr.isEmpty() ? serr : sout;
+                                    if (!why.isEmpty()) {
+                                        if (why.length() > 160) why = why.substring(0, 160);
+                                        sb.append(" 原因=").append(why.replace('\n', ' '));
+                                    }
+                                } else if (!sout.isEmpty()) {
+                                    String brief = sout.length() > 80 ? sout.substring(0, 80) : sout;
+                                    sb.append(" out=").append(brief.replace('\n', ' '));
+                                }
+                                sb.append("\n");
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            } catch (Throwable t) { sb.append("（读取往返记录出错：").append(t.getMessage()).append("）\n"); }
+        }
+
+        private String readTextSafe(File f) throws IOException {
+            java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(f));
+            StringBuilder b = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) b.append(line);
+            br.close();
+            return b.toString();
+        }
+
+        /** v6.0: 导出调试反馈包——失败任务记录 + 本次会话完整往返，
          *  写成 txt 文件经 ExportFileProvider 走系统分享，供用户反馈粘贴。纯本地零 token。 */
         @JavascriptInterface
         public void exportDebugLog() {
@@ -1754,31 +2047,9 @@ public class WebConsoleActivity extends Activity {
                         }
                     } catch (Throwable t) { sb.append("（读取失败记录出错：").append(t.getMessage()).append("）\n"); }
 
-                    sb.append("\n===== 运行日志 lumetro_debug.log（仅本次启动会话）=====\n");
-                    try {
-                        String path = ExternalLogger.INSTANCE.dumpPath();
-                        if (path != null) {
-                            java.io.File lf = new java.io.File(path);
-                            if (lf.isFile()) {
-                                java.io.BufferedReader br = new java.io.BufferedReader(
-                                        new java.io.FileReader(lf));
-                                String line;
-                                /* v6.0.3: 只导出本次启动会话的日志，不夹带历史会话旧日志。
-                                   每次进程启动 ExternalLogger.install() 会写一行
-                                   "===== SESSION START ====="；遍历时遇到就清空缓冲，
-                                   最终 tail 只剩最后一个 SESSION START 及其后的内容。
-                                   仍保留 2000 行安全上限，防单次会话异常过长。*/
-                                java.util.ArrayDeque<String> tail = new java.util.ArrayDeque<>();
-                                while ((line = br.readLine()) != null) {
-                                    if (line.contains("===== SESSION START =====")) tail.clear();
-                                    tail.add(line);
-                                    if (tail.size() > 2000) tail.removeFirst();
-                                }
-                                br.close();
-                                for (String s : tail) sb.append(s).append("\n");
-                            } else sb.append("（日志文件不存在）\n");
-                        } else sb.append("（日志路径不可用）\n");
-                    } catch (Throwable t) { sb.append("（读取日志出错：").append(t.getMessage()).append("）\n"); }
+                    // v6.9.4: 不再导出 ExternalLogger 运行日志（已关闭写入）。
+                    // 改为导出后端落盘的本次会话完整往返（含前缀/token/本地标注）。
+                    appendConversationTrace(sb);
 
                     File dir = new File(getFilesDir(), "exports");
                     if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdir exports failed");

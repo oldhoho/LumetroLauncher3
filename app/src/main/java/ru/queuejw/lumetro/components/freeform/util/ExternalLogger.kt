@@ -85,7 +85,17 @@ object ExternalLogger {
     }
 
     /** 单条追加日志。线程安全，任何异常都吞掉，绝不影响业务。 */
+    // v6.9.4: 关闭外部日志落盘——用户反馈日志太乱，反馈包改为直接导出 .cxweb 的
+    // 完整往返记录（含前缀/token/本地标注），不再依赖 lumetro_debug.log。
+    // 所有 log() 调用点无需改动（都包在 try-catch、且 log 本不影响业务）；
+    // 需要恢复时把此开关改回 true 即可。logcat 仍保留一行，便于 adb 实时调试。
+    private const val ENABLED = false
+
     fun log(tag: String, msg: String) {
+        if (!ENABLED) {
+            try { Log.i(TAG, "[$tag] ${msg.take(300)}") } catch (_: Exception) {}
+            return
+        }
         val line = "[${fmt.format(Date())}][$tag] $msg"
         try { Log.i(TAG, line) } catch (_: Exception) {}
         val ctx = appContext ?: return

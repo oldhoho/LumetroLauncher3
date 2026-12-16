@@ -323,14 +323,21 @@ class AiLogOverlay(private val service: AccessibilityService) {
     private fun phaseIcon(step: String): Pair<String, String> {
         val s = step.lowercase()
         return when {
+            // v6.18: 预告态优先——"准备点击文字/思考中"尚未真正执行，绝不能显示
+            // 成"点击中"，否则指示与动作错位。此分支须排在 tap/点击 之前。
+            s.contains("准备") || s.contains("思考") || s.contains("think") ||
+                s.contains("即将") -> "🤔" to "准备中"
             s.contains("finish") || s.contains("end") || s.contains("结束") -> "✅" to "已结束"
             s.contains("sense") || s.contains("感知") -> "📡" to "感知中"
             s.contains("observe") || s.contains("ocr") || s.contains("看") ||
                 s.contains("识别") || s.contains("识屏") -> "👁" to "查看中"
             s.contains("search") || s.contains("搜索") -> "🔍" to "搜索中"
+            // v6.18: 滑动动作（反馈包里 b站翻页全是 swipe）此前无分支，落到
+            // "运行中"白点，指示对不上动作；补上独立图标。
+            s.contains("swipe") || s.contains("滑动") -> "↕️" to "滑动中"
             s.contains("tap_text") || s.contains("do_tap") || s.contains("点击") ||
                 s.contains("tap") -> "👆" to "点击中"
-            s.contains("key") || s.contains("按键") -> "⌨️" to "输入中"
+            s.contains("key") || s.contains("按键") -> "⌨️" to "按键中"
             s.contains("wait") || s.contains("等待") -> "⏳" to "等待中"
             s.contains("text") || s.contains("回复") -> "💬" to "输出中"
             // v167: 运行中改用中性白圆 ⚪（此前 🔵 蓝色圆点突兀），与 Web 对话一致。

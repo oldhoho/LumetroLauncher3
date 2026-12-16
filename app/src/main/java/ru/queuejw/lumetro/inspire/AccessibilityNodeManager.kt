@@ -220,7 +220,51 @@ suspend fun collectClickableHints(service: AccessibilityService, limit: Int = 24
         // NumberPicker/各 ROM 自定义滚轮）整批丢弃，导致 AGENT_DECIDE_PROMPT 里"参考标
         // Scrollable 的坐标"永远落空：AI 只看得见一堆可点文字，面对长列表/滚轮只能反复
         // tap_text 原地打转。分桶还能避免嵌套滚动容器吃满 limit 把真正的按钮挤出去。
+        // v6.10.8: 新增第三桶 iconLines——无文字标签的【图标按钮】（发送/语音/加号等）。
+        // AccessibilityTextPolicy 把 ImageView/ImageButton 的文字一律判空，这类按钮若又无
+        // contentDescription（国产 App 常见，如 vivo 蓝心小V 的发送键）就对 AI 完全不可见，
+        // AI 只能反复 key ENTER 或把输入法键盘字母键当发送键点（反馈包实证 16 步耗尽）。
+        // 这里给它们合成中性占位标签+坐标，让 AI "看见"可点的图标，自己判断是不是发送键。
+        // 精准约束：①排除输入法窗口（否则 Gboard 几十个按键刷屏）；②仅明确按钮/图片类控件；
+        // ③独立小配额(4)且排在滚动容器前，不挤掉带标签的真按钮；④去重。
+        val imeBounds: List<android.graphics.Rect> = runCatching {
+            val region = android.graphics.Region()
+            service.windows?.filter {
+                it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+            }?.mapNotNull { win ->
+                runCatching {
+                    win.getRegionInScreen(region)
+                    region.bounds
+                }.getOrNull()?.takeIf { !it.isEmpty }
+            } ?: emptyList()
+        }.getOrDefault(emptyList())
+        fun inIme(r: android.graphics.Rect): Boolean =
+            imeBounds.any { it.contains(r.centerX(), r.centerY()) }
+
+        // v6.15: 预扫描输入控件几何。无文字图标若与输入框同一水平行、位于其右侧，
+        // 高概率是"发送键"——国产 App 的发送图标常无 contentDescription，OCR 也读不到，
+        // 这是蓝心小V 发送任务反复 key ENTER / 误点键盘字母键的根因（反馈包实证）。
+        // 纯本地几何推断、零 token、不碰 system 前缀/缓存前缀字节。
+        val inputBounds = ArrayList<android.graphics.Rect>()
+        for (n in nodes) {
+            if (!n.readable) continue
+            val cls = n.info.className?.toString()?.substringAfterLast('.') ?: ""
+            if (cls.contains("EditText", true) || n.info.isEditable) inputBounds.add(n.bounds)
+        }
+        fun inputRowRight(b: android.graphics.Rect): Boolean {
+            if (inputBounds.isEmpty()) return false
+            for (ib in inputBounds) {
+                // 同一水平带：垂直中心差在一行高度内；且在输入框右边缘之外。
+                val band = maxOf(ib.height(), b.height()).coerceAtLeast(120)
+                if (kotlin.math.abs(b.centerY() - ib.centerY()) <= band &&
+                        b.centerX() > ib.right - 4) return true
+            }
+            return false
+        }
+
         val clickableLines = LinkedHashSet<String>()
+        // v6.15: key=中心坐标去重, value=(bounds, 是否处于输入行右侧)。
+        val iconItems = LinkedHashMap<String, Pair<android.graphics.Rect, Boolean>>()
         val scrollLines = LinkedHashSet<String>()
         for (n in nodes) {
             if (!n.readable) continue
@@ -255,11 +299,35 @@ suspend fun collectClickableHints(service: AccessibilityService, limit: Int = 24
                 // 类名+中心坐标去重，避免同一区域多个嵌套容器刷屏。
                 scrollLines.add("- 可滚动区域($cls) " +
                         "@${n.bounds.centerX()},${n.bounds.centerY()} (Scrollable)")
+            } else if (info.isClickable && !inIme(n.bounds) &&
+                    (accessibilityImageClass(info.className) || cls.contains("Button", true))) {
+                // v6.15: 无文字图标按钮——记录几何 + 输入行右侧标志，稍后统一赋角色。
+                val b = n.bounds
+                iconItems["${b.centerX()},${b.centerY()}"] = Pair(b, inputRowRight(b))
             }
-            // 无标签且不可滚动 → 对 AI 无意义，跳过。
+            // 其余无标签且不可交互/非图标 → 对 AI 无意义，跳过。
         }
         val result = ArrayList<String>(limit)
         result.addAll(clickableLines)
+        // 输入行右侧图标按 x 降序：最靠右者通常是发送键，给出明确角色标签。
+        val rowIcons = iconItems.values.filter { it.second }.sortedByDescending { it.first.centerX() }
+        val sendKeyKey = rowIcons.firstOrNull()?.let { "${it.first.centerX()},${it.first.centerY()}" }
+        var iconAdded = 0
+        // 疑似发送键优先展示（最关键的角色），随后其它图标，配额仍为 4、排在滚动容器前。
+        if (sendKeyKey != null && result.size < limit && iconAdded < 4) {
+            val send = iconItems.getValue(sendKeyKey).first
+            result.add("- （疑似发送键·输入行最右，发消息优先 tap 它）" +
+                    "@${send.centerX()},${send.centerY()} (IconButton)")
+            iconAdded++
+        }
+        for ((key, pair) in iconItems) {
+            if (result.size >= limit || iconAdded >= 4) break
+            if (key == sendKeyKey) continue
+            val b = pair.first
+            val tag = if (pair.second) "输入区右侧图标（发送/附件/表情等）" else "无文字图标按钮"
+            result.add("- （$tag）@${b.centerX()},${b.centerY()} (IconButton)")
+            iconAdded++
+        }
         for (line in scrollLines) {
             if (result.size >= limit) break
             result.add(line)

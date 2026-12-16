@@ -2287,7 +2287,28 @@ function handleEvent(name, data){
       let _phase="", _label="", _detail="";
       if(name==="start"){ _phase="start"; _label="任务已提交"; }
       else if(name==="plan"){ _phase="step"; _label="执行计划"; _detail=(data&&data.reply)||("编排 "+(data.steps||[]).length+" 步"); }
-      else if(name==="step"){ _phase="step"; _label=(data&&(data.label||data.action))||"步骤 "+((data&&data.i)||"?"); _detail=((data&&data.out)||(data&&data.error)||""); }
+      else if(name==="step"){
+        // v6.17: EventSource 断线重连会重放本 job 历史事件；同一 i 重复推送会让浮层
+        // 把旧日志重滚一遍（"日志在滚但对不上当前动作"）。按 i 去重，只推新的。
+        var _si=(data&&typeof data.i==="number")?data.i:-1;
+        if(_si<0 || _si>(window.__logLastI||0)){
+          if(_si>=0) window.__logLastI=_si;
+          _phase="step";
+          var _act=((data&&data.action)||"");
+          // v6.18: 看屏不改左侧动作指示(否则长期卡"查看中")，只滚一行概览；
+          // think/decide 预告与 do_ 真实动作才更新指示，保证"指示=当前真实动作"。
+          if(_act==="agent_observe"){
+            _label=""; _detail=String((data&&data.out)||"").slice(0,120);
+          }else if(_act==="agent_think"){
+            _label="🤔 思考中"; _detail="";
+          }else if(_act==="agent_decide"){
+            _label=(data&&data.label)||"准备执行"; _detail=(data&&data.error)||"";
+          }else{
+            _label=(data&&(data.label||data.action))||"步骤 "+((data&&data.i)||"?");
+            _detail=((data&&data.out)||(data&&data.error)||"");
+          }
+        }
+      }
       else if(name==="message"){ _phase="step"; _label="回复"; _detail=(data&&data.text)||""; }
       else if(name==="end"){ _phase="end"; _label="任务结束"; }
       else if(name==="error"){ _phase="error"; _label="出错"; _detail=(data&&data.message)||""; }
@@ -2493,6 +2514,11 @@ function startSendWatch(){
   }, 20000);
 }
 function stream(job){
+  // v6.17: 日志去重序号按 job 隔离。只有"真正的新任务"才重置；同一 job 的
+  // EventSource 断线重连（onerror 里再次 stream(job)）不重置，否则服务端重放的
+  // 历史 step(i 从1递增)会被当成新日志重滚一遍。start 事件也在历史事件里被重放，
+  // 所以重置不能放在 handleEvent 的 start 分支，必须放这里按 job 判断。
+  if(window.__logCurJob!==job){ window.__logCurJob=job; window.__logLastI=0; }
   if (es) es.close();
   // Keep only the active job's retry state; drop stale ones on each new turn.
   for (const k in SSE_RETRY) if (k !== job) delete SSE_RETRY[k];

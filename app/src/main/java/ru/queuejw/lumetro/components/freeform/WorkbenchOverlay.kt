@@ -2713,9 +2713,11 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
         when (currentMode) {
             Mode.NORMAL -> {
                 // v6.7.2: 主页键——不套裁切窗口，按图标大小等比显示（沿用原搜索按钮样式）
+                // v6.10: 图标改回"之前那个"——v6.7.2 改成主页键前的 windows11_logo（searchIconDrawable），
+                // 用户要求还原；"主页"文字与 performHome 点击功能保持不变。
                 val size = style.workbenchIconSizeDp.dpToPx()
                 item.addView(ImageView(context).apply {
-                    setImageDrawable(homeIconDrawable())
+                    setImageDrawable(searchIconDrawable())
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     layoutParams = LinearLayout.LayoutParams(size, size)
                 })

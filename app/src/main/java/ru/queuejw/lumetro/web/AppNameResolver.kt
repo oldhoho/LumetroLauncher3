@@ -68,7 +68,14 @@ object AppNameResolver {
         setOf("便签", "备忘录", "笔记", "记事本") to
             listOf("便签", "笔记", "备忘", "记事", "memo", "note"),
         setOf("天气") to listOf("天气", "weather"),
-        setOf("录音", "录音机") to listOf("录音", "record")
+        setOf("录音", "录音机") to listOf("录音", "record"),
+        // v6.10.9: AI 语音助手口语意图（蓝心小V/小V/语音助手）。此前该类应用不在
+        // 意图表，用户说"蓝心小V"时 appHint 只能靠 label 模糊匹配、甚至给不出候选，
+        // AI 凭印象连猜 com.vivo.voiceassistant / com.vivo.ai.base.copilot 都打不开。
+        // 命中后走"口语意图→本机真实包名"分支，按 hasLauncherEntry 标注可启动性，
+        // AI 即可选到真正有桌面入口的包（本机如 com.vivo.ai.copilot）。纯本地、零 token。
+        setOf("蓝心小v", "蓝心", "小v", "语音助手", "智能助手", "ai助手") to
+            listOf("蓝心", "小v", "copilot", "assistant", "助手")
     )
 
     /**

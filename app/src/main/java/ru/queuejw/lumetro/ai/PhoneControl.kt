@@ -15,6 +15,7 @@ import ru.queuejw.lumetro.inspire.withAccessibilityNodes
 import ru.queuejw.lumetro.utils.MlKitOcr
 import java.net.URLEncoder
 import java.util.Calendar
+import kotlin.random.Random
 
 /**
  * 手机控制页的 Shizuku 状态与本地执行。
@@ -34,6 +35,51 @@ object PhoneControl {
     @Volatile
     private var lastOcrAt = 0L
     private val OCR_CACHE_TTL_MS = 4000L
+
+    // v6.9.1（方案A）：底部 AI 运行提示浮层过滤阈值。
+    // 反馈包 FILE_1797328011782 实证：CodexWeb 自身的运行提示浮层固定在屏幕底部
+    // (y≈2280–2337)，其回显文字("决定下一步…/长按已弹出菜单，点删除确…")会被 OCR
+    // 识别进屏幕文字，AI 据此 tap_text "删除" 时命中浮层里的回显 @720,2320，而非真实
+    // 删除按钮 @540,1887。纯本地按纵坐标比例过滤，零 token、不碰任何 system 前缀/缓存。
+    // 阈值 0.93：约 2400 高的屏幕 cutoff≈2232，保留真实项(1873/1887)，滤掉浮层(2287/2320)。
+    private const val BOTTOM_OVERLAY_RATIO = 0.93f
+    // v6.9.2（优化②）：顶部状态栏降噪阈值。反馈包 1797333687048 每屏都有
+    // "18:51 / bibt / Q / 0.00 / KB/s / 5ミ" 等状态栏噪声(@y=45~70)，对 AI 决策零价值，
+    // 却每轮全价重发进 user 段。2400 高屏 cutoff≈84，覆盖状态栏且不伤标题栏(y≈197)。
+    private const val TOP_STATUS_BAR_RATIO = 0.035f
+    @Volatile
+    private var lastOcrH = 0
+
+    /**
+     * v6.9.1（方案A）+ v6.9.2（优化②）：剔除底部 AI 提示浮层 + 顶部状态栏的 OCR 节点，
+     * 避免其文字污染给 AI 的屏幕文本、也避免 tap_text 命中浮层回显。原始 nodes 不变，
+     * 返回过滤后的新列表。纯本地按 centerY 比例判断、零 token。
+     */
+    private fun filterBottomOverlay(
+        nodes: ArrayList<ru.queuejw.lumetro.inspire.ScreenContentNode>,
+        screenH: Int
+    ): ArrayList<ru.queuejw.lumetro.inspire.ScreenContentNode> {
+        if (screenH <= 0) return nodes
+        val bottomCutoff = screenH * BOTTOM_OVERLAY_RATIO
+        val topCutoff = screenH * TOP_STATUS_BAR_RATIO
+        val kept = ArrayList<ru.queuejw.lumetro.inspire.ScreenContentNode>(nodes.size)
+        var droppedBottom = 0
+        var droppedTop = 0
+        for (n in nodes) {
+            val cy = n.bound.centerY()
+            if (cy > bottomCutoff) droppedBottom++
+            else if (cy < topCutoff) droppedTop++
+            else kept.add(n)
+        }
+        if (droppedBottom > 0 || droppedTop > 0) {
+            try {
+                ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                    "DeviceCmd", "OCR降噪: 底部浮层 $droppedBottom 项 / 顶部状态栏 $droppedTop 项 " +
+                        "(屏高=$screenH, 顶<$topCutoff.toInt() 底>$bottomCutoff.toInt())")
+            } catch (_: Throwable) {}
+        }
+        return kept
+    }
 
     fun status(ctx: Context): JSONObject = JSONObject().apply {
         val installed = try {
@@ -186,6 +232,21 @@ object PhoneControl {
 
     /** 与 Web 端一致的白名单校验：非法动作不提交给后端 */
     fun validate(action: String, arg: String): String? = build(action, arg.trim())
+
+    // v6.9.3: 初始坐标轻微漂移——模拟真实手指接触面，而非精确单点。
+    // 反馈包 1797335752044 实证：AI 对闹钟 `13:00 @211,1997` 原地长按 3 次
+    // (211,1997 / 214,1997 / 214,1943) 全不弹删除菜单，用户手指长按却正常——
+    // 文字中心这个精确像素点落在不可长按的行间/文字边缘，真实手指是一个接触区域。
+    // 漂移量 ±DRIFT_PX，随机取，重试时会落到不同点，提高命中可长按区域概率。
+    // 纯本地零 token、不碰 system 前缀/缓存。
+    private const val DRIFT_PX = 12
+    // 用宽松上限兜底（常见 1080x2400 / 1200x2667），不依赖服务实例；漂移仅 ±12px，
+    // 正常坐标远不会触及上限，仅防 AI 给了边界坐标时漂移越界被 input 拒绝。
+    private fun drift(x: Int, y: Int): Pair<Int, Int> {
+        val nx = (x + Random.nextInt(-DRIFT_PX, DRIFT_PX + 1)).coerceIn(0, 1439)
+        val ny = (y + Random.nextInt(-DRIFT_PX, DRIFT_PX + 1)).coerceIn(0, 3199)
+        return nx to ny
+    }
 
     /**
      * v164: 解析"拉起应用"动作的目标包名，用于启动前自动解冻。
@@ -503,24 +564,34 @@ object PhoneControl {
     private fun build(action: String, a: String): String? = when (action) {
         "tap" -> {
             val v = a.split(Regex("\\s+"))
-            if (v.size == 2 && v.all { isInt(it) }) "input tap ${v[0]} ${v[1]}" else null
+            if (v.size == 2 && v.all { isInt(it) }) {
+                // v6.9.3: 坐标轻微漂移，模拟真实手指接触面（非精确单点）。
+                val (dx, dy) = drift(v[0].toInt(), v[1].toInt())
+                "input tap $dx $dy"
+            } else null
         }
         "swipe" -> {
             val v = a.split(Regex("\\s+"))
             if (v.size in 4..5 && v.all { isInt(it) }) {
+                val x1 = v[0].toInt(); val y1 = v[1].toInt()
+                val x2 = v[2].toInt(); val y2 = v[3].toInt()
                 // v6.1.3: 未给 duration 时补 700ms 慢速拖动。瞬时 swipe 会触发
                 // 惯性甩动，滚轮/时间选择器一次跳很多格、无法精确对准（用户反馈
                 // 「滑动幅度太大」）；慢速拖动时控件跟随手指位移，可逐格微调。
-                // AI 显式给出第 5 个数时尊重原值，不改其意图；坐标一律原样。
-                if (v.size == 4) "input swipe ${v[0]} ${v[1]} ${v[2]} ${v[3]} 700"
-                else {
-                    // v6.6.6: 原地长按（起点=终点）用于删除列表项，vivo 等机型
-                    // 长按阈值高、AI 给的 1200ms 常不足以触发 onLongClick（实测反馈）。
-                    // 仅对原地长按兜底最小 2000ms；普通滑动（起终点不同）完全尊重 AI 原值。
-                    val dur = v[4].toIntOrNull() ?: 0
-                    val samePoint = v[0] == v[2] && v[1] == v[3]
-                    val safeDur = if (samePoint && dur in 1..1999) 2000 else dur
-                    "input swipe ${v[0]} ${v[1]} ${v[2]} ${v[3]} $safeDur"
+                // AI 显式给出第 5 个数时尊重原值，不改其意图。
+                val samePoint = x1 == x2 && y1 == y2
+                val dur = if (v.size == 4) 700 else (v[4].toIntOrNull() ?: 0)
+                // v6.6.6: 原地长按兜底最小 2000ms（vivo 长按阈值高，1200ms 常不触发）。
+                val safeDur = if (samePoint && dur in 1..1999) 2000 else dur
+                // v6.9.3: 初始坐标轻微漂移。原地长按起终点【同步漂相同量】——必须保持仍是
+                // 同一个点，否则会被系统识别成拖动而非长按（长按彻底失效）。普通滑动只漂
+                // 起点、终点原样，保证滑动幅度/方向不变（不伤滚轮精度）。
+                if (samePoint) {
+                    val (dx, dy) = drift(x1, y1)
+                    "input swipe $dx $dy $dx $dy $safeDur"
+                } else {
+                    val (dx, dy) = drift(x1, y1)
+                    "input swipe $dx $dy $x2 $y2 $safeDur"
                 }
             } else null
         }
@@ -638,7 +709,10 @@ object PhoneControl {
                 return o
             }
             val bitmap = shot.requireBitmap()
-            val nodes = MlKitOcr.detect(bitmap)
+            // v6.9.1（方案A）：先剔除底部 AI 提示浮层，缓存与文本都基于过滤后的节点。
+            val rawNodes = MlKitOcr.detect(bitmap)
+            val nodes = filterBottomOverlay(rawNodes, bitmap.height)
+            lastOcrH = bitmap.height
             // v6.6: 缓存带坐标识别结果供紧随其后的 tap_text 复用（省一次全屏识别）。
             if (withCoord && nodes.isNotEmpty()) {
                 lastOcrNodes = nodes
@@ -661,9 +735,9 @@ object PhoneControl {
                 }.getOrDefault(false)
                 if (imeVisible) {
                     text += "\n\n【软键盘已弹出】键盘区字母/符号键不是发送键，点它只会输入字符。" +
-                        "发送文字请优先用 key ENTER（多数聊天/搜索 App 支持回车发送）；" +
-                        "若该 App 需要按钮，请找输入框【外侧】的发送按钮（键盘上方/右下角），" +
-                        "不要点键盘字母键。"
+                        "发送已输入的文字：优先直接 tap 上方【可交互控件】里标「疑似发送键·输入行最右」的项" +
+                        "（按输入框同一行右侧位置推断，键盘区已排除，这是最可靠的发送方式）；" +
+                        "只有当该发送键项确实不存在时，才退而用 key ENTER。切勿点键盘字母键。"
                 }
             }
             o.put("ok", true)
@@ -699,7 +773,14 @@ object PhoneControl {
             if (withCoord) {
                 append("屏幕尺寸 ${imgW}x${imgH}（左上角为原点）：\n")
                 items.forEach { (s, b) ->
-                    append(s).append(" @").append(b.centerX()).append(',').append(b.centerY()).append('\n')
+                    // v6.10.1: 坐标锚点从"文字框中心"改为"文字框左上角"。
+                    // 反馈包 FILE_1797350061505 实证：AI 抄中心坐标 13:00@211,1532
+                    // 去长按，落在文字正中却弹不出删除菜单（vivo 列表项的长按热区
+                    // 更靠条目左侧/整体行区，文字正中常命中不可长按的子区域）。
+                    // 改用左上角 b.left,b.top 作为统一锚点，AI 抄它 tap/swipe 时
+                    // 落在条目起始侧，更贴近真实列表项热区。system 前缀说的是
+                    // "中心像素坐标"属缓存红线不能改，故 user 段标题同步声明为左上角。
+                    append(s).append(" @").append(b.left).append(',').append(b.top).append('\n')
                 }
             } else {
                 append("屏幕文字识别结果：\n")
@@ -829,7 +910,9 @@ object PhoneControl {
             // v6.6: 优先复用 observe 刚做的带坐标 OCR（4s 内），省掉一次截屏+全屏识别。
             // 只有缓存里命中目标文字才用（screenshot/OCR 都省了）；没命中仍走实时识别，
             // 保证新弹出的界面/变化后的屏幕不会被旧缓存带偏。
-            val cached = if (System.currentTimeMillis() - lastOcrAt <= OCR_CACHE_TTL_MS) lastOcrNodes else null
+            val cachedRaw = if (System.currentTimeMillis() - lastOcrAt <= OCR_CACHE_TTL_MS) lastOcrNodes else null
+            // v6.9.1（方案A）：缓存路径同样过滤底部浮层，杜绝命中浮层回显文字。
+            val cached = cachedRaw?.let { filterBottomOverlay(it, lastOcrH) }
             val cachedSorted = cached?.filter { !it.content.isNullOrBlank() }
                 ?.sortedWith(::compareMatch)
             val cachedMatch = cachedSorted?.filter { (it.content ?: "").contains(keyword, ignoreCase = true) }
@@ -851,7 +934,9 @@ object PhoneControl {
                 return o
             }
             val bitmap = shot.requireBitmap()
-            val nodes = MlKitOcr.detect(bitmap)
+            // v6.9.1（方案A）：实时识别同样剔除底部浮层，两路径行为一致。
+            val rawNodes = MlKitOcr.detect(bitmap)
+            val nodes = filterBottomOverlay(rawNodes, bitmap.height)
             // v6.6.10: 按"纯按钮词优先"排序（见 matchRank），"第一个"才是真按钮而非标题/浮层文字
             val sorted = nodes.filter { !it.content.isNullOrBlank() }
                 .sortedWith(::compareMatch)
