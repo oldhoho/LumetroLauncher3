@@ -1,6 +1,8 @@
 package ru.queuejw.lumetro.ai
 
 import android.view.accessibility.AccessibilityWindowInfo
+import android.view.accessibility.AccessibilityNodeInfo
+import android.os.Bundle
 import android.content.Context
 import android.content.pm.PackageManager
 import kotlinx.coroutines.Dispatchers
@@ -441,12 +443,186 @@ object PhoneControl {
     }
 
     /**
-     * v6.4 P1-2: 非 ASCII 文本输入。`input text` 对中文会 exit=255（系统 input 命令
-     * 只处理 ASCII）。改为：App 进程写系统剪贴板 → Shizuku 发 KEYCODE_PASTE(279)。
-     * 前提：调用方（视觉闭环）已 tap_text 点到输入框、焦点在其中——反馈包里这正是
-     * AI 的做法（先 tap_text 搜索框再 text 关键词），所以 paste 能落到正确位置。
-     * 纯 ASCII 不进这里，行为完全不变。
+     * v6.28: 回到 v6.24 稳定基线——剪贴板 + Ctrl+A 全选 + PASTE 替换（一个 text 动作，无 tap、
+     * 无 commitText）。v6.27 的 commitText"真键盘通道"在本机反馈包 FILE_1797517402286 里
+     * 0 次触发（do_text/action=text/commitText/键盘 全为 0，失败全卡在 appsearch/vivo弹窗/网络），
+     * 价值未被验证且引入复杂度与 flag 改动，按用户要求回退，完全以 v6.24 为基础。
+     *
+     * v6.28 新增读回校验止损（针对 v6.24 的 phantom success）：PASTE 后短轮询可编辑框的
+     * 原始文本（node.info.text，不含 hint/描述，只读不改焦点/键盘）：
+     *  - 读到含目标 → 成功
+     *  - 读到非空但不含目标 → 真失败（如残留旧词没被替换），ok=false + error 让 AI 停手
+     *  - 读不到（自绘控件/a11y 不暴露文本）→ 信任 PASTE 已提交，按成功计（不误伤标准框）
+     * 纯 ASCII 不进这里（仍走 input text，零风险）。
      */
+    /**
+     * v6.31: 无障碍 ACTION_SET_TEXT 主通道。对当前聚焦（或首个可见）的可编辑节点直接写文本，
+     * 不依赖软键盘/焦点会话/剪贴板 PASTE。社区已验证（LastPass 自动填充、
+     * flutter_accessibility_service 的 actionSetText 均走此路），对 Flutter/自绘控件的
+     * semantics 节点同样有效。
+     *
+     * 返回 null 表示"未命中/不支持/读回未通过"，调用方应回退到 v6.24 剪贴板通道；
+     * 返回非 null 的 JSONObject（ok=true, method=a11y-set-text）表示输入已落地。
+     * 只读回校验文本，不改焦点、不弹键盘；纯本地、零 token、不碰任何 system 前缀。
+     */
+    private suspend fun trySetTextViaAccessibility(
+        svc: ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService,
+        text: String,
+    ): JSONObject? = withContext(Dispatchers.IO) {
+        try {
+            // v6.33 修复（反馈包 1797568717547 诊断实证）：旧代码在 performAction 后【复用同一个
+            // AccessibilityNodeInfo】读 text，拿到的是写入前的旧值（"手机"/"安德森插头"）→
+            // landed=false → 误判回退 input keyevent 279（硬件键盘 PASTE）→ 系统判定有物理键盘、
+            // 收起软键盘，用户再点输入框无法弹出。诊断同时证实输入框是标准 EditText
+            // (editable=true, focused=true, 有 SET_TEXT action)，通道本应命中。
+            // 修法：performAction 后【重新扫描节点树】读回真实 text（全新快照），而非复用旧 node。
+            fun isEditableNode(n: ru.queuejw.lumetro.inspire.AccessibilityNodeSnapshot): Boolean {
+                if (!n.info.isVisibleToUser) return false
+                val cls = n.info.className?.toString() ?: ""
+                return n.info.isEditable || cls.contains("EditText") ||
+                    (n.info.actionList?.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT } == true)
+            }
+            // 第一次扫描：定位输入框 + 记下中心坐标，performAction SET_TEXT。
+            var targetX = -1
+            var targetY = -1
+            var performed = false
+            withAccessibilityNodes(svc, readText = false, nodeLimit = 400, depthLimit = 24) { nodes ->
+                val target = nodes.firstOrNull { isEditableNode(it) && it.info.isFocused }
+                    ?: nodes.firstOrNull { isEditableNode(it) }
+                if (target == null) return@withAccessibilityNodes
+                targetX = target.bounds.centerX()
+                targetY = target.bounds.centerY()
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                }
+                performed = target.info.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            }
+            if (!performed) {
+                try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                    "DeviceCmd", "text ACTION_SET_TEXT performed=false，无可写输入框，回退PASTE") } catch (ignored: Throwable) {}
+                return@withContext null
+            }
+            // 第二次扫描（全新快照）读回真实文本：优先聚焦可编辑框，兜底按中心坐标匹配同一输入框。
+            // 轮询少量次数等待 UI 刷新；命中即停，不阻塞业务。
+            var landed = false
+            var rb = ""
+            for (attempt in 0 until 4) {
+                withAccessibilityNodes(svc, readText = false, nodeLimit = 400, depthLimit = 24) { nodes ->
+                    val target = nodes.firstOrNull { isEditableNode(it) && it.info.isFocused }
+                        ?: nodes.firstOrNull {
+                            isEditableNode(it) &&
+                            kotlin.math.abs(it.bounds.centerX() - targetX) <= 28 &&
+                            kotlin.math.abs(it.bounds.centerY() - targetY) <= 28
+                        }
+                    rb = target?.info?.text?.toString() ?: ""
+                    if (rb.contains(text)) landed = true
+                }
+                if (landed) break
+                Thread.sleep(100)
+            }
+            if (landed) {
+                val o = JSONObject()
+                o.put("ok", true)
+                o.put("method", "a11y-set-text")
+                o.put("readback", "verified")
+                o.put("out", "已通过无障碍 ACTION_SET_TEXT 输入：" + text.take(80))
+                try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                    "DeviceCmd", "text ACTION_SET_TEXT 命中，重新扫描读回通过 arg=${text.take(60)}") } catch (ignored: Throwable) {}
+                o
+            } else {
+                // performAction 返回 true 但读回仍未落地：真实失败，如实回退 PASTE 兜底。
+                try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                    "DeviceCmd", "text ACTION_SET_TEXT performed=true 但重扫读回未落地(rb=${rb.take(40)})，回退PASTE") } catch (ignored: Throwable) {}
+                null
+            }
+        } catch (t: Throwable) {
+            try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "DeviceCmd", "text ACTION_SET_TEXT 异常 ${t.javaClass.simpleName}: ${t.message}") } catch (ignored: Throwable) {}
+            null
+        }
+    }
+
+    /**
+     * v6.32 纯诊断（零 token / 不碰 system 前缀 / 不改输入行为 / 不碰红线符号）：
+     * 每次 text 动作把"输入前"的 a11y 窗口与节点形态写入本地文件，反馈包导出时单独
+     * 读取追加。用于回答三个悬案：①闲鱼输入框节点为何不满足 ACTION_SET_TEXT 判定
+     * （className/isEditable/actionList 实测值）②软键盘窗口是否存在（键盘被抢走？）
+     * ③当前焦点落在哪个节点、输入框里遗留的原始文字是什么。
+     * 只写本地文件、不进 out/error/任何发给模型的字节；采集失败也绝不影响输入业务。
+     */
+    private suspend fun dumpInputDiag(
+        svc: SidebarAccessibilityService,
+        target: String,
+    ) = withContext(Dispatchers.IO) {
+        val sb = StringBuilder()
+        try {
+            val ts = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.getDefault())
+                .format(java.util.Date())
+            sb.append("=== $ts text=<${target.take(60)}> ===\n")
+            // 窗口列表：INPUT_METHOD 是否存在/聚焦，直接回答"键盘被抢走没有"。
+            val windows = svc.windows
+            try {
+                for (w in windows) {
+                    val t = when (w.type) {
+                        AccessibilityWindowInfo.TYPE_APPLICATION -> "APPLICATION"
+                        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "INPUT_METHOD"
+                        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> "A11Y_OVERLAY"
+                        AccessibilityWindowInfo.TYPE_SYSTEM -> "SYSTEM"
+                        AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> "SPLIT"
+                        else -> "TYPE_${w.type}"
+                    }
+                    sb.append("窗口: $t focused=${w.isFocused} active=${w.isActive}\n")
+                }
+            } finally { windows.forEach { it.recycle() } }
+            // 疑似输入框节点形态：editable / 有 SET_TEXT action / 聚焦 / 类名含 EditText|Input。
+            withAccessibilityNodes(svc, readText = false, nodeLimit = 500, depthLimit = 30) { nodes ->
+                sb.append("节点总数=${nodes.size}\n")
+                nodes.forEachIndexed { idx, n ->
+                    val info = n.info
+                    val cls = info.className?.toString()?.substringAfterLast('.') ?: "?"
+                    val editable = info.isEditable
+                    val focused = info.isFocused
+                    val visible = info.isVisibleToUser
+                    val hasSetText = info.actionList?.any {
+                        it.id == AccessibilityNodeInfo.ACTION_SET_TEXT
+                    } == true
+                    val raw = info.text?.toString() ?: ""
+                    val suspicious = editable || hasSetText || focused ||
+                        cls.contains("EditText", true) || cls.contains("Input", true)
+                    if (suspicious) {
+                        val acts = (info.actionList ?: emptyList()).joinToString("|") { a ->
+                            when (a.id) {
+                                AccessibilityNodeInfo.ACTION_SET_TEXT -> "SET_TEXT"
+                                AccessibilityNodeInfo.ACTION_FOCUS -> "FOCUS"
+                                AccessibilityNodeInfo.ACTION_CLEAR_FOCUS -> "CLEAR_FOCUS"
+                                AccessibilityNodeInfo.ACTION_PASTE -> "PASTE"
+                                AccessibilityNodeInfo.ACTION_COPY -> "COPY"
+                                AccessibilityNodeInfo.ACTION_CUT -> "CUT"
+                                AccessibilityNodeInfo.ACTION_CLICK -> "CLICK"
+                                else -> "0x${Integer.toHexString(a.id)}"
+                            }
+                        }
+                        sb.append("节点[$idx] cls=$cls editable=$editable focused=$focused visible=$visible setTextAction=$hasSetText")
+                        sb.append(" acts=[$acts] text=<${raw.take(50)}> @${n.bounds.centerX()},${n.bounds.centerY()}\n")
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            sb.append("采集异常 ${t.javaClass.simpleName}: ${t.message}\n")
+        }
+        try {
+            val dir = java.io.File(svc.filesDir, "diag")
+            if (!dir.exists()) dir.mkdirs()
+            val f = java.io.File(dir, "inputbox_diag.log")
+            val prev = if (f.exists()) runCatching { f.readText() }.getOrDefault("") else ""
+            // 按 "=== " 分段，只留最近 7 次 text 动作，且有界（20KB），不滚雪球。
+            val parts = prev.split(Regex("(?===== )")).filter { it.startsWith("=== ") }
+            var all = (parts.takeLast(7) + sb.toString()).joinToString("")
+            if (all.length > 20000) all = all.takeLast(20000)
+            f.writeText(all)
+        } catch (_: Throwable) {}
+    }
+
     private suspend fun executeUnicodeText(text: String): JSONObject = withContext(Dispatchers.IO) {
         val o = JSONObject()
         val svc = SidebarAccessibilityService.getInstance()
@@ -455,29 +631,44 @@ object PhoneControl {
             o.put("error", "无障碍服务未开启，无法输入中文")
             return@withContext o
         }
-        // App 进程写剪贴板（ClipboardManager 内部切主线程，IO 线程调用安全）。
+        // v6.32 纯诊断：输入前采集 a11y 节点形态（只写本地文件，零 token）。
+        dumpInputDiag(svc, text)
+        // App 进程写系统剪贴板（ClipboardManager 内部切主线程，IO 线程调用安全）。
         val written = runCatching {
             val cm = svc.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
             cm.setPrimaryClip(android.content.ClipData.newPlainText("cx_text", text))
             true
         }.getOrDefault(false)
         if (!written) {
-            o.put("ok", false)
-            o.put("error", "写入剪贴板失败，无法输入中文")
+            o.put("ok", false); o.put("error", "写入剪贴板失败，无法输入中文")
             return@withContext o
+        }
+        // v6.31 主通道（社区验证：LastPass / flutter_accessibility_service 同款）：
+        // AccessibilityNodeInfo.ACTION_SET_TEXT 直接对可编辑节点写文本，不依赖软键盘是否弹起、
+        // 不依赖 Ctrl+A 全选/PASTE 键事件、不受自绘控件(闲鱼/Flutter)影响。反馈包
+        // 1797552386738 实证：闲鱼搜索框点了但键盘没弹、Ctrl+A+PASTE 打空 → 屏幕一直是
+        // 占位符「搜索宝贝/帖子/用户」，本地读回 unavailable 却按成功计 → AI 空转 16 步。
+        // ACTION_SET_TEXT 命中 focused 可编辑节点后 performAction，读回校验含目标才算成功；
+        // 命中失败/不支持（返回 false 或读不到目标）再回退 v6.24 剪贴板通道。
+        val setTextResult = trySetTextViaAccessibility(svc, text)
+        if (setTextResult != null) {
+            // 命中且读回验证通过：直接用无障碍结果，跳过剪贴板/PASTE。
+            return@withContext setTextResult
         }
         val granted = runCatching {
             Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
         if (!granted) {
-            o.put("ok", false)
-            o.put("error", "Shizuku 尚未授权，无法粘贴中文")
+            o.put("ok", false); o.put("error", "Shizuku 尚未授权，无法粘贴中文")
             return@withContext o
         }
-        // KEYCODE_PASTE = 279。focus 在输入框时粘贴剪贴板内容。
-        val cmd = "input keyevent 279"
+        // v6.24 基线：Ctrl+A(KEYCODE_CTRL_LEFT=113 + KEYCODE_A=29) 全选后 PASTE 覆盖残留，
+        // 一个 text 动作完成"清空+输入"，不额外 input tap（v6.25 实证会点掉焦点、收起键盘）。
+        // 用 ';' 而非 '&&'：即便某些 ROM 不支持 keycombination，仍执行 PASTE 退化旧行为。
+        val cmd = "input keycombination 113 29; input keyevent 279"
+        o.put("method", "clipboard-ctrlA-paste")
         try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
-            "DeviceCmd", "text(unicode) arg=${text.take(60)} => 剪贴板+input keyevent 279") } catch (ignored: Throwable) {}
+            "DeviceCmd", "text(unicode) arg=${text.take(60)} => 剪贴板+Ctrl+A全选+PASTE替换(v6.24基线)") } catch (ignored: Throwable) {}
         try {
             val m = Shizuku::class.java.getDeclaredMethod(
                 "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java)
@@ -488,14 +679,51 @@ object PhoneControl {
             val out = proc.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
             val err = proc.errorStream.use { it.readBytes().toString(Charsets.UTF_8) }
             val code = proc.waitFor()
-            o.put("ok", code == 0)
             o.put("cmd", cmd)
             o.put("exit", code)
-            o.put("out", ("已通过剪贴板输入：" + text.take(80) + " | " + out.trim()).take(2000))
+            o.put("out", ("已通过剪贴板输入（全选替换）：" + text.take(80) + " | " + out.trim()).take(2000))
             o.put("err", err.trim().take(1000))
+            if (code != 0) {
+                o.put("ok", false)
+                o.put("error", "粘贴命令执行失败(exit=$code)：${err.trim().take(120)}")
+                return@withContext o
+            }
         } catch (t: Throwable) {
             o.put("ok", false)
             o.put("error", "${t.javaClass.simpleName}: ${t.message}")
+            return@withContext o
+        }
+
+        // v6.28 读回校验止损：只读扫描当前聚焦的可编辑框原始文本，600ms/60ms 轮询。
+        var rb = ""
+        var landed = false
+        var readNonEmpty = false
+        val deadline = System.currentTimeMillis() + 600
+        while (System.currentTimeMillis() < deadline) {
+            rb = runCatching {
+                withAccessibilityNodes(svc, readText = false, nodeLimit = 300, depthLimit = 20) { nodes ->
+                    fun editable(n: ru.queuejw.lumetro.inspire.AccessibilityNodeSnapshot) =
+                        n.readable && (n.info.isEditable ||
+                            (n.info.className?.toString()?.contains("EditText") == true))
+                    // 优先当前聚焦输入框，避免多个编辑框时读到地址栏等别的框。
+                    (nodes.firstOrNull { editable(it) && it.info.isFocused }
+                        ?: nodes.firstOrNull { editable(it) })?.info?.text?.toString() ?: ""
+                }
+            }.getOrDefault("")
+            if (rb.contains(text)) { landed = true; break }
+            if (rb.isNotEmpty()) { readNonEmpty = true; break } // 读到非空但不含目标 → 无需再等
+            Thread.sleep(60)
+        }
+        when {
+            landed -> o.put("ok", true).put("readback", "verified")
+            readNonEmpty -> {
+                // 读到非空但不含目标 = 静默失败（残留旧词没被替换），明确报错让 AI 停手。
+                o.put("ok", false).put("readback", "mismatch")
+                o.put("error", "输入未落地：粘贴后输入框为「${rb.take(60)}」，不含目标「${text.take(60)}」")
+                try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                    "DeviceCmd", "text PASTE readback mismatch arg=${text.take(60)} rb=${rb.take(60)}") } catch (ignored: Throwable) {}
+            }
+            else -> o.put("ok", true).put("readback", "unavailable") // 自绘控件读不到 → 信任已提交
         }
         o
     }
@@ -653,14 +881,14 @@ object PhoneControl {
                     val uri = tpl.format(enc)
                     "am start -a android.intent.action.VIEW -d ${q(uri)} -p ${q(pkg)}"
                 } else {
-                    // v5.9.0 根因修复：未知包名（如 com.vivo.browser 等国产浏览器）不响应
-                    // ACTION_SEARCH 的 --es extra.TEXT——真机日志实证：命令报 exit=0、
-                    // "Starting Intent SEARCH has extras"，但浏览器只被拉到首页、压根没输入
-                    // 关键词，于是主编排"假成功"，视觉闭环只能从零重来、绕一大圈烧 token。
-                    // 改用 ACTION_VIEW + 搜索引擎 URL 直达结果页：任何浏览器都会按 URL 加载
-                    // 并展示搜索结果，keyword 走 enc（UTF-8）编码 append 到 URL。
-                    val url = "https://www.baidu.com/s?wd=$enc"
-                    "am start -a android.intent.action.VIEW -d ${q(url)} -p ${q(pkg)}"
+                    // v6.28 根因修复（反馈包 FILE_1797517402286）：未知包名（如闲鱼
+                    // com.taobao.idlefish）此前拼 "https://www.baidu.com/s?wd=词" 却带
+                    // -p 闲鱼包名 → ACTION_VIEW 让闲鱼去打开 baidu 网页 URL，闲鱼无此
+                    // Activity → "Activity not started, unable to resolve Intent"，appsearch
+                    // 假失败、主编排反复重试烧 token。关键词无法在无 deep link 的第三方 App
+                    // 里一步填入，改为只 MONKEY 拉起应用到前台，交给视觉闭环点搜索框+text 搜索。
+                    // 浏览器类（com.android.browser 等）本就应走 openurl，不在此列。
+                    "monkey -p ${q(pkg)} -c android.intent.category.LAUNCHER 1"
                 }
                 }
             }

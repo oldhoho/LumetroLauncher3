@@ -1426,6 +1426,7 @@ svg{display:block;flex-shrink:0}
     <div class="histFoot">
       <button id="btnExportLog" title="导出调试包：完整往返 + 失败记录，用于反馈">⬆ 导出调试反馈</button>
       <button id="btnDebugRecord" title="全局开关：关闭后不再写入 AI 往返/会话备份，需要调试时再开启">调试记录：开</button>
+      <button id="btnDiagFull" title="诊断完整反馈：开启后导出的反馈包含每轮发给模型的 user 原文（未截断），可逐字复制重放测服务端耗时；默认关闭">诊断完整反馈：关</button>
       <button id="btnClearFail" title="清空全部失败记录" style="color:#e8887a">清空失败记录</button>
       <button id="btnClearDebug" title="彻底清空所有调试数据：失败记录 + 会话备份 + AI 往返（不影响正常对话与归档）" style="color:#e8887a">清空调试数据</button>
     </div>
@@ -2130,6 +2131,20 @@ function bindHistoryPanel(){
     var next=!cur;
     if(window.CXNative&&CXNative.setDebugRecord){ CXNative.setDebugRecord(next); renderDebugBtn(next); }
     else toast("当前入口不支持切换调试记录");
+  };
+  /* v6.34: 诊断完整反馈开关——导出时 user 原文不截断，便于离线重放测服务端耗时 */
+  var dfb=$("btnDiagFull");
+  function renderDiagFullBtn(on){
+    if(!dfb) return;
+    dfb.textContent="诊断完整反馈："+(on?"开":"关");
+    dfb.classList.toggle("dbgOn",!!on); dfb.classList.toggle("dbgOff",!on);
+  }
+  if(window.CXNative&&CXNative.getDiagFull){ try{ renderDiagFullBtn(CXNative.getDiagFull()); }catch(e){} }
+  if(dfb) dfb.onclick=function(){
+    var cur=false; try{ if(window.CXNative&&CXNative.getDiagFull) cur=CXNative.getDiagFull(); }catch(e){}
+    var next=!cur;
+    if(window.CXNative&&CXNative.setDiagFull){ CXNative.setDiagFull(next); renderDiagFullBtn(next); }
+    else toast("当前入口不支持切换诊断完整反馈");
   };
   var cd=$("btnClearDebug"); if(cd) cd.onclick=function(){
     if(confirm("清空调试数据？\n包括：全部会话备份、AI 往返记录。\n失败记录正常保留（用「清空失败记录」单独清）。\n不影响正常对话与成功归档。此操作不可撤销。")){

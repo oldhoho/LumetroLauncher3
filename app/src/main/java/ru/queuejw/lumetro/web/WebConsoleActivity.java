@@ -272,6 +272,9 @@ public class WebConsoleActivity extends Activity {
     // v6.9.9: 全局调试记录开关（默认开）。SharedPreferences 为 UI 真相源，
     // 同步写 home/debug_enabled.json 供 proot 后端 Python 读取（共享目录映射）。
     private static final String KEY_DEBUG_RECORD = "debug_record_enabled";
+    // v6.34: 诊断完整反馈开关（默认关）。开启后导出的反馈包把每轮发给模型的 user 原文
+    // 不截断输出，便于离线重放测服务端耗时；默认关沿用 220 字摘要，避免反馈包膨胀/泄敏。
+    private static final String KEY_DIAG_FULL = "diag_full_export";
     private static final String DEFAULT_BACKEND = "http://127.0.0.1:8123/";
     private String backendHost = "127.0.0.1";
     private int backendPort = 8123;
@@ -314,8 +317,8 @@ public class WebConsoleActivity extends Activity {
             if (useLocalBackend()) {
                 try { BackendService.start(getApplicationContext()); } catch (Throwable ignored) {}
             }
-            refreshConsoleStatus();
-            ui.postDelayed(this::refreshConsoleStatus, 5000);
+            // v6.21: 持续轮询直到后端就绪（替代此前删 state 后只刷 2 次）。
+            pollConsoleStatus(0);
             return;
         }
         // 整合版：默认启动内置 proot 后端并等待其就绪；若用户在设置里关闭了
@@ -484,15 +487,22 @@ public class WebConsoleActivity extends Activity {
                     try { BackendService.dumpTailToExternal(); } catch (Throwable ignored) {}
                 }
                 if (token != null && !token.isEmpty()) {
-                    String url = "http://127.0.0.1:8123/?token=" + token;
+                    // v6.21: 主 WebView 首次加载也优先用可复用 cxkey（launch_key）。
+                    // 旧版用一次性 token：被消费后一旦 401，前端 api() 会清掉
+                    // cx.launchKey 并弹 PIN（用户报"AI对话模式需要 PIN"）。cxkey 不消费、
+                    // 可复用、不弹 PIN，正是浮窗 WebAiChatWindow 已验证的通道。
+                    String key = BackendService.extract(state, "launch_key");
+                    String cred = (key != null && !key.isEmpty())
+                            ? ("cxkey=" + key) : ("token=" + token);
+                    String url = "http://127.0.0.1:8123/?" + cred;
                     backendHost = "127.0.0.1";
                     backendPort = 8123;
                     // v4.1: 懒加载槽用可复用的 cxkey（token 一次性会被首槽消费），
                     // 没有 key 时回退 token（此时首槽可能已换到 Cookie，同源仍可用）。
-                    String key = BackendService.extract(state, "launch_key");
                     currentBackendUrl = "http://127.0.0.1:8123/?cxkey="
                             + (key != null && !key.isEmpty() ? key : token);
-                    logD("WebConsole", "loadUrl local backend");
+                    logD("WebConsole", "loadUrl local backend via "
+                            + (key != null && !key.isEmpty() ? "cxkey" : "token"));
                     web.loadUrl(url);
                 } else if (attempt < LOCAL_BOOT_MAX_ATTEMPTS) {
                     ui.postDelayed(() -> startLocalBackendAndOpen(attempt + 1), 500);
@@ -994,6 +1004,13 @@ public class WebConsoleActivity extends Activity {
             s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         }
         w.addJavascriptInterface(new NativeBridge(), "CXNative");
+        // v6.21: 手机控制桥——前端四个页面调 window.CXPhoneBridge.*，此前 native
+        // 从未注入该对象，导致"无法授权/不是手机端"。接到 PhoneControl 现成能力。
+        try {
+            w.addJavascriptInterface(new ru.queuejw.lumetro.web.PhoneBridge(getApplicationContext()), "CXPhoneBridge");
+        } catch (Throwable ignore) {
+            logD("WebConsole", "inject CXPhoneBridge failed: " + ignore.getMessage());
+        }
         CookieManager.getInstance().setAcceptCookie(true);
         if (android.os.Build.VERSION.SDK_INT >= 21) {
             CookieManager.getInstance().setAcceptThirdPartyCookies(w, false);
@@ -1623,6 +1640,24 @@ public class WebConsoleActivity extends Activity {
             } catch (Throwable t) { logD("WebConsole", "setDebugRecord failed: " + t.getMessage()); }
         }
 
+        // ===== v6.34: 诊断完整反馈开关（默认关）——导出时 user 原文不截断 =====
+        @JavascriptInterface
+        public boolean getDiagFull() {
+            try {
+                return getSharedPreferences(PREFS_AI, MODE_PRIVATE).getBoolean(KEY_DIAG_FULL, false);
+            } catch (Throwable t) { return false; }
+        }
+
+        @JavascriptInterface
+        public void setDiagFull(final boolean enabled) {
+            try {
+                getSharedPreferences(PREFS_AI, MODE_PRIVATE).edit().putBoolean(KEY_DIAG_FULL, enabled).apply();
+                Toast.makeText(WebConsoleActivity.this,
+                        enabled ? "诊断完整反馈已开启：导出包将含未截断的对话原文" : "诊断完整反馈已关闭：导出包恢复摘要模式",
+                        Toast.LENGTH_SHORT).show();
+            } catch (Throwable t) { logD("WebConsole", "setDiagFull failed: " + t.getMessage()); }
+        }
+
         /** v6.10: 清空调试数据——删所有会话备份 + 各会话 .cxweb 下的 turn 记录。
          *  【失败记录不再动】——由独立「清空失败记录」按钮控制，失败任务日志正常保留，
          *  不随调试数据一起被清掉。会话本体/meta/topic/compact 保留，不影响对话与归档回放。 */
@@ -1802,6 +1837,10 @@ public class WebConsoleActivity extends Activity {
          *  Java 与 proot 共享 getFilesDir()/home 映射，可直接读取。纯本地零 token。 */
         private void appendConversationTrace(StringBuilder sb) {
             sb.append("\n===== 本次会话 用户↔AI 完整往返（含前缀/token/本地标注）=====\n");
+            boolean diagFullMode = getSharedPreferences(PREFS_AI, MODE_PRIVATE)
+                    .getBoolean(KEY_DIAG_FULL, false);
+            sb.append("观察模式：").append(diagFullMode ? "【诊断完整·user 原文未截断，可直接复制重放】"
+                    : "摘要（观察截到220字；要完整原文请在历史面板开启『诊断完整反馈』后重新导出）").append("\n");
             sb.append("标注约定：[本地]=设备动作/本地判定/降噪/漂移等不耗 token 的原生处理；")
               .append("未标注段=发给 DeepSeek 的模型往返。\n");
             try {
@@ -1891,90 +1930,75 @@ public class WebConsoleActivity extends Activity {
                         // token 汇总——后端 parse_usage 输出 key 为 input/cached/output/hit_rate
                         // v6.11: 提前定义，供下方"主编排阶段 token"补全行计算差额（汇总−逐轮）。
                         org.json.JSONObject usage = rec.optJSONObject("usage");
-                        // 视觉闭环每轮往返
+                        // ===== v6.30: 按发生顺序交织的【执行时间线】=====
+                        // 用户反馈：旧版把"模型往返"和"[本地]步骤"分成两段，割裂、看不出真实流程。
+                        // 现改为按 events(step) 的发生顺序输出，每遇到该轮的模型决策锚点
+                        // (agent_decide/agent_finish，data.turn 由 v6.30 后端写入)时，把该轮
+                        // va_trace 的模型往返就地插入——形成"看屏→思考→模型决策→动作→看屏"链条。
                         org.json.JSONArray va = rec.optJSONArray("va_trace");
-                        if (va != null && va.length() > 0) {
-                            sb.append("【视觉闭环往返】\n");
-                            // v6.13 append-only: 历史轮次以 system+user/assistant 配对逐轮累积、
-                            // 写定不改，作为 DeepSeek 前缀缓存的稳定命中区。因此下方逐轮 input
-                            // 会逐轮变大（历史在重发），但绝大部分是命中的廉价 token；真正全价
-                            // 只有「本轮新增」。加此说明避免 input 涨被误读为「更贵」。
-                            sb.append("  （说明 v6.14：视觉闭环 append-only 累积消息、历史逐轮命中缓存；"
-                                      + "下方 input 逐轮增大是历史在重发，实际全价请看每轮「本轮新增」。"
-                                      + "本版从源头+兜底双层裁掉模型尾部幻觉文字，避免其进入历史被复读；"
-                                      + "若见「模型原始输出」即被裁的尾巴）\n");
-                            long vaIn = 0, vaCached = 0, vaOut = 0;
-                            for (int i = 0; i < va.length(); i++) {
-                                org.json.JSONObject v = va.optJSONObject(i);
-                                if (v == null) continue;
-                                sb.append("  -- 决策轮 ").append(v.optInt("turn", i + 1)).append(" --\n");
-                                sb.append("  [模型输入 user 段]\n").append(v.optString("user", "")).append("\n");
-                                sb.append("  [模型输出 assistant]\n").append(v.optString("assistant", "")).append("\n");
-                                // v6.12: 命中连发防呆时展示模型原始输出；v6.14: 非 flood 但被裁
-                                // 掉尾部幻觉文字时也存原文。否则反馈包里只看得到裁完的干净 JSON，
-                                // 无法复盘"模型到底吐了什么尾巴、被裁了什么"。
-                                String rawAsst = v.optString("assistant_raw", "");
-                                if (!rawAsst.isEmpty()) {
-                                    sb.append("  [模型原始输出·含被裁尾部]\n").append(rawAsst).append("\n");
-                                }
-                                org.json.JSONObject tk = v.optJSONObject("tokens");
-                                if (tk != null) {
-                                    int ti = tk.optInt("input", 0), tc = tk.optInt("cached", 0), to = tk.optInt("output", 0);
-                                    vaIn += ti; vaCached += tc; vaOut += to;
-                                    sb.append("  [本轮 token] input=").append(ti)
-                                            .append(" cached=").append(tc)
-                                            .append(" output=").append(to)
-                                            .append(" 本轮新增(全价)=").append(Math.max(0, ti - tc))
-                                            .append("\n");
-                                }
-                            }
-                            // v6.11 token 计数补全：逐轮明细此前只列视觉闭环，而汇总 usage 还含
-                            // 主编排 planner 那次调用（实测差约 input=2067/cached=1920/output=86），
-                            // 导致"逐轮加起来对不上汇总、像漏了很多"。这里把差额单列一行，
-                            // 使逐轮 + 本行 = 汇总，账目对平。纯展示、零 token、不改任何计数逻辑。
-                            if (usage != null) {
-                                long planIn = usage.optLong("input", 0) - vaIn;
-                                long planCached = usage.optLong("cached", 0) - vaCached;
-                                long planOut = usage.optLong("output", 0) - vaOut;
-                                if (planIn != 0 || planCached != 0 || planOut != 0)
-                                    sb.append("  -- 主编排/规划阶段（token 已计入汇总、未列于上方逐轮）--\n")
-                                            .append("  [本轮 token] input=").append(planIn)
-                                            .append(" cached=").append(planCached)
-                                            .append(" output=").append(planOut).append("\n");
-                            }
-                        } else {
-                            // 纯对话/编排：prompt_sent_wire + assistant
-                            String wire = rec.optString("prompt_sent_wire", "");
-                            if (wire.isEmpty()) wire = rec.optString("prompt_sent", "");
-                            if (!wire.isEmpty()) sb.append("【实际发送 user 段】\n").append(wire).append("\n");
-                            org.json.JSONObject am = rec.optJSONObject("assistant_msg");
-                            if (am != null && !am.optString("content", "").isEmpty())
-                                sb.append("【AI 回复】\n").append(am.optString("content")).append("\n");
+                        java.util.HashMap<Integer, org.json.JSONObject> vaByTurn = new java.util.HashMap<>();
+                        long vaIn = 0, vaCached = 0, vaOut = 0;
+                        if (va != null) for (int i = 0; i < va.length(); i++) {
+                            org.json.JSONObject v = va.optJSONObject(i);
+                            if (v == null) continue;
+                            vaByTurn.put(v.optInt("turn", i + 1), v);
+                            org.json.JSONObject tk = v.optJSONObject("tokens");
+                            if (tk != null) { vaIn += tk.optInt("input", 0); vaCached += tk.optInt("cached", 0); vaOut += tk.optInt("output", 0); }
                         }
-                        // token 汇总（usage 已在上方提前声明）
-                        if (usage != null) sb.append("【本轮 token 汇总】input=")
-                                .append(usage.optInt("input", 0))
-                                .append(" cached=").append(usage.optInt("cached", 0))
-                                .append(" output=").append(usage.optInt("output", 0))
-                                .append(" 命中率=").append(usage.optDouble("hit_rate", 0.0)).append("%\n");
-                        // 本地处理：events 里的 step（设备动作/本地判定）
+                        boolean hasVa = !vaByTurn.isEmpty();
+                        if (hasVa) {
+                            sb.append("【执行时间线（按发生顺序：本地步骤与模型往返交织;[本地]=零token原生处理）】\n");
+                        }
+                        // 每轮模型往返打印一次（由 decide/finish 步骤触发），避免重复打印。
+                        java.util.HashSet<Integer> printedVa = new java.util.HashSet<>();
                         org.json.JSONArray evs = rec.optJSONArray("events");
                         if (evs != null && evs.length() > 0) {
-                            sb.append("【本地处理记录（设备动作 / 本地判定，不耗 token）】\n");
                             for (int i = 0; i < evs.length(); i++) {
                                 org.json.JSONObject e = evs.optJSONObject(i);
                                 if (e == null || !"step".equals(e.optString("event"))) continue;
                                 org.json.JSONObject d = e.optJSONObject("data");
                                 if (d == null) continue;
+                                String action = d.optString("action", "");
+                                int turn = d.optInt("turn", -1);
                                 boolean stepOk = d.optBoolean("ok", false);
-                                sb.append("  [本地] ").append(d.optString("label", ""))
+                                // 决策锚点：在本步骤之前插入该轮模型往返。
+                                if ((action.equals("agent_decide") || action.equals("agent_finish"))
+                                        && printedVa.add(turn)) {
+                                    org.json.JSONObject v = vaByTurn.get(turn);
+                                    if (v != null) {
+                                        sb.append("  ┌── 决策轮 ").append(turn).append(" · 模型往返 ──\n");
+                                        String u = v.optString("user", "");
+                                        if (!u.isEmpty()) {
+                                            // v6.34: 诊断完整反馈开关开启时，user 原文不截断，
+                                            // 便于离线逐字复制、重放该轮请求测服务端真实耗时。
+                                            boolean diagFull = getSharedPreferences(PREFS_AI, MODE_PRIVATE)
+                                                    .getBoolean(KEY_DIAG_FULL, false);
+                                            if (diagFull) {
+                                                sb.append("  │ 观察【完整原文·未截断】:\n");
+                                                sb.append(u).append("\n");
+                                            } else {
+                                                String ub = u.length() > 220 ? u.substring(0, 220) + "…" : u;
+                                                sb.append("  │ 观察: ").append(ub.replace('\n', ' ')).append("\n");
+                                            }
+                                        }
+                                        sb.append("  │ 决策: ").append(v.optString("assistant", "")).append("\n");
+                                        String rawAsst = v.optString("assistant_raw", "");
+                                        if (!rawAsst.isEmpty())
+                                            sb.append("  │ 原始(被裁尾部): ").append(rawAsst.replace('\n', ' ')).append("\n");
+                                        org.json.JSONObject tk = v.optJSONObject("tokens");
+                                        if (tk != null)
+                                            sb.append("  │ token: input=").append(tk.optInt("input", 0))
+                                              .append(" cached=").append(tk.optInt("cached", 0))
+                                              .append(" output=").append(tk.optInt("output", 0))
+                                              .append(" 全价=").append(Math.max(0, tk.optInt("input", 0) - tk.optInt("cached", 0))).append("\n");
+                                        sb.append("  └──────────────\n");
+                                    }
+                                }
+                                // 本地步骤行（按发生顺序）
+                                sb.append("  [本地 T").append(turn).append("] ").append(d.optString("label", ""))
                                   .append(stepOk ? " ✓" : " ✗");
                                 String arg = d.optString("arg", "");
                                 if (!arg.isEmpty()) sb.append(" arg=").append(arg);
-                                // v6.17: 此前导出只写 label/ok/arg，把失败原因(error)和
-                                // 步骤输出(out)全丢了——"决策失败✗"看不到是超时/限流/
-                                // JSON解析失败，无法定位。失败带 error 优先、out 兜底；
-                                // 成功且 out 有内容也带上（截断防止刷屏）。纯导出、零 token。
                                 String serr = d.optString("error", "");
                                 String sout = d.optString("out", "");
                                 if (!stepOk) {
@@ -1989,6 +2013,42 @@ public class WebConsoleActivity extends Activity {
                                 }
                                 sb.append("\n");
                             }
+                        }
+                        // 决策偶发"未走完"(如服务端挂起被用户停止)：events 里没有 decide 锚点，
+                        // 这部分 va 轮次在上面没打印，这里兜底补上，避免整轮丢失。
+                        for (int i = 0; i < va.length(); i++) {
+                            org.json.JSONObject v = va.optJSONObject(i);
+                            if (v == null) continue;
+                            int turn = v.optInt("turn", i + 1);
+                            if (!printedVa.add(turn)) continue;
+                            sb.append("  ┌── 决策轮 ").append(turn).append(" · 模型往返(本轮被中断) ──\n");
+                            sb.append("  │ 决策: ").append(v.optString("assistant", "")).append("\n");
+                            sb.append("  └──────────────\n");
+                        }
+                        if (!hasVa) {
+                            // 纯对话/编排：prompt_sent_wire + assistant
+                            String wire = rec.optString("prompt_sent_wire", "");
+                            if (wire.isEmpty()) wire = rec.optString("prompt_sent", "");
+                            if (!wire.isEmpty()) sb.append("【实际发送 user 段】\n").append(wire).append("\n");
+                            org.json.JSONObject am = rec.optJSONObject("assistant_msg");
+                            if (am != null && !am.optString("content", "").isEmpty())
+                                sb.append("【AI 回复】\n").append(am.optString("content")).append("\n");
+                        }
+                        // token 汇总（usage 已在上方提前声明）
+                        if (usage != null) sb.append("【本轮 token 汇总】input=")
+                                .append(usage.optInt("input", 0))
+                                .append(" cached=").append(usage.optInt("cached", 0))
+                                .append(" output=").append(usage.optInt("output", 0))
+                                .append(" 命中率=").append(usage.optDouble("hit_rate", 0.0)).append("%\n");
+                        // v6.11 token 补全：汇总含主编排 planner 调用，逐轮(va)不含；差额单列使账目对平。
+                        if (hasVa && usage != null) {
+                            long planIn = usage.optLong("input", 0) - vaIn;
+                            long planCached = usage.optLong("cached", 0) - vaCached;
+                            long planOut = usage.optLong("output", 0) - vaOut;
+                            if (planIn != 0 || planCached != 0 || planOut != 0)
+                                sb.append("  [主编排/规划阶段 token] input=").append(planIn)
+                                  .append(" cached=").append(planCached)
+                                  .append(" output=").append(planOut).append("\n");
                         }
                     } catch (Throwable ignored) {}
                 }
@@ -2050,6 +2110,27 @@ public class WebConsoleActivity extends Activity {
                     // v6.9.4: 不再导出 ExternalLogger 运行日志（已关闭写入）。
                     // 改为导出后端落盘的本次会话完整往返（含前缀/token/本地标注）。
                     appendConversationTrace(sb);
+
+                    // v6.32: 追加输入框 a11y 诊断（PhoneControl 每次 text 动作采集到
+                    // filesDir/diag/inputbox_diag.log）。纯本地、零 token、不碰任何发给模型的字节；
+                    // 用于定位闲鱼输入框节点形态/键盘窗口焦点/遗留文字三悬案。
+                    try {
+                        java.io.File diag = new java.io.File(getFilesDir(), "diag/inputbox_diag.log");
+                        if (diag.isFile()) {
+                            // 逐行读并保留换行（readTextSafe 会吞掉换行，诊断行会糊成一团）。
+                            StringBuilder db = new StringBuilder();
+                            java.io.BufferedReader dbr = new java.io.BufferedReader(new java.io.FileReader(diag));
+                            String dl;
+                            while ((dl = dbr.readLine()) != null) db.append(dl).append("\n");
+                            dbr.close();
+                            if (db.length() > 0) {
+                                sb.append("\n===== 输入框 a11y 诊断（本地采集·零 token·最近 7 次输入）=====\n");
+                                sb.append(db);
+                            }
+                        } else {
+                            sb.append("\n===== 输入框 a11y 诊断 =====\n（本次会话未执行过 text 动作，无采集）\n");
+                        }
+                    } catch (Throwable ignored) {}
 
                     File dir = new File(getFilesDir(), "exports");
                     if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdir exports failed");
@@ -2377,7 +2458,30 @@ public class WebConsoleActivity extends Activity {
         clearSearchWhenBackground();
         if (consoleView != null) consoleView.setVisibility(View.VISIBLE);
         if (web != null) web.setVisibility(View.GONE);
+        // v6.21: 挂上后端日志 sink —— setLogSink 立即回放已缓存的 tail（boot 进度/
+        // proot 输出/各阶段），此后每行后端日志实时追加到"运行日志"区。解决了此前
+        // appendLog 只有事件流水、后端真实日志从不进 TextView 导致日志区空白的问题。
+        try {
+            BackendService.setLogSink(line -> appendLog(line));
+        } catch (Throwable t) {
+            logD("WebConsole", "setLogSink failed: " + t.getMessage());
+        }
         refreshConsoleStatus();
+    }
+
+    /**
+     * v6.21: 控制台状态持续轮询。旧逻辑在删除 state.json 后只刷 2 次（立即+5s），
+     * 而 proot 冷启动 >5s，5s 那次读到的还是空 state → 状态永久停在"后端未运行"。
+     * 改为每 1s 刷一次、最多 60 次（60s），读到 token 即停；就绪后低频维持。
+     */
+    private void pollConsoleStatus(final int attempt) {
+        BackendService.readState(BackendService.stateFile(this), state -> {
+            String token = BackendService.extract(state, "token");
+            ui.post(this::refreshConsoleStatus);
+            if ((token == null || token.isEmpty()) && attempt < 60) {
+                ui.postDelayed(() -> pollConsoleStatus(attempt + 1), 1000);
+            }
+        });
     }
 
     private void showWeb() {
@@ -2411,9 +2515,13 @@ public class WebConsoleActivity extends Activity {
         BackendService.readState(BackendService.stateFile(this), state -> {
             String token = BackendService.extract(state, "token");
             if (token != null && !token.isEmpty()) {
+                // v6.21: 与启动路径一致，优先可复用 cxkey，避免 401 后弹 PIN。
+                String key = BackendService.extract(state, "launch_key");
+                String cred = (key != null && !key.isEmpty())
+                        ? ("cxkey=" + key) : ("token=" + token);
                 ui.post(() -> {
                     showWeb();
-                    web.loadUrl("http://127.0.0.1:8123/?token=" + token);
+                    web.loadUrl("http://127.0.0.1:8123/?" + cred);
                 });
             } else if (attempt < LOCAL_BOOT_MAX_ATTEMPTS) {
                 ui.postDelayed(() -> waitBackendAndOpen(attempt + 1), 500);
@@ -2432,9 +2540,13 @@ public class WebConsoleActivity extends Activity {
                     ui.post(() -> appendLog("后端尚未就绪，请先重启服务"));
                     return;
                 }
+                // v6.21: 优先可复用 cxkey，避免一次性 token 被消费后 401 弹 PIN。
+                String key = BackendService.extract(state, "launch_key");
+                String cred = (key != null && !key.isEmpty())
+                        ? ("cxkey=" + key) : ("token=" + token);
                 ui.post(() -> {
                     showWeb();
-                    web.loadUrl("http://127.0.0.1:8123/?token=" + token + "&goto=boxweb");
+                    web.loadUrl("http://127.0.0.1:8123/?" + cred + "&goto=boxweb");
                 });
             });
         } else {
@@ -3155,6 +3267,9 @@ public class WebConsoleActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        // v6.21: 解除日志 sink，避免持有本 Activity 引用；tail 仍在 BackendService
+        // 内保留，下次进控制台 setLogSink 会回放，日志不丢。
+        try { BackendService.setLogSink(null); } catch (Throwable ignored) {}
         // 从浮层跳进来前工作台曾被挂起；v3.2.30 起 AI 栏不再挂起工作台（保持常驻），
         // 但设置页等旧入口仍可能挂起，这里保留恢复以兼容，幂等无副作用。
         try {

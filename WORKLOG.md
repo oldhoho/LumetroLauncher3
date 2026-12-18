@@ -3461,3 +3461,321 @@ versionCode 144→145 / versionName 6.10.6-fail-trace-keep。
 **结论**：分享卡语义理解正确（历史成功调用：工具 `mcp__workbuddy_device__mobile_share_files`，参数 paths/text/title，返回 `shared to user-selected app`，即手机端系统分享面板）。当前不可用纯属宿主 device 握手超时，与代码/工具名/参数无关。
 
 **文档同步**：HANDOFF.md §8 已按此修正；已随 GitHub main 推送（commit 898f52d 之后需补推本次 HANDOFF 修正——见下）。
+
+## 2026-12-17 08:08 · v6.20.0-enternudge（主编排 ENTER 纳入 v6.16 兜底）
+
+**数据依据（反馈包 FILE_1797464982648，vivo V2352A）**：单任务"打开蓝心小V→输入删除下午一点闹钟→发送"，命中率 79.6%（cached 16512 / input 20754，全价新增仅 ≈4242），5 块红线零改动 → 命中率达标。但暴露执行冗余：主编排已 `text→key ENTER→wait→识别屏幕`（history 有"已执行 按键（key ENTER）"），vivo 输入法 ENTER ≠ 发送键、屏幕仍是欢迎页；而 v6.16 的 ENTER 兜底提示只在 `enter_pending_nudge` 为真时注入，该标志**只在闭环内部执行 ENTER 才置位**（:5142），主编排那条 ENTER 走 resolved 路径从不置位 → 闭环首轮无核对提示，AI 先 sense foreground、再点输入框重输、再 tap 发送键，指令发两遍白烧 3 轮。
+
+**改动（codexd.py，纯本地逻辑 / user 段注入）**：`_vision_agent_loop` 初始化处扫描 `prior_lines`，若含"（key ENTER）"则预置 `enter_pending_nudge[0]=True`，使闭环首轮即收到 v6.16 条件式提示（核对屏幕是否真发出，未发出 tap 疑似发送键）。每任务仅注入一次（enter_nudge_done 保证）。不碰 system 前缀、不碰 5 块红线符号、不改 AGENT_ACTIONS/DEVICE_ACTIONS。版本号 157→158 / 6.19.0-firsthint→6.20.0-enternudge。
+
+**验证**：py_compile OK；5 块红线哈希全对（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a77883b5）；BUILD SUCCESSFUL（58 tasks，阿里云镜像 init script 绕过 dl.google.com/repo.maven.apache.org 间歇 TLS 握手失败；CA 已导入 JDK17 cacerts）；包内 codexd.py 改动落点 v6.20×1 / 预置标志×2 / key ENTER 判断×2；aapt versionCode=158 / versionName=6.20.0-enternudge；整包 189,952,490 字节，MD5 `08ce850aed219534aafd796951b558fc`；split_v620 11 片（前10片 18,874,368B、末片 1,208,810B），合并 MD5 一致。
+
+**⚠️ 签名差异（覆盖安装受阻，待用户决策）**：本次为**全新沙箱**，原 debug.keystore（PKCS12 / androiddebugkey / 密码 android，SHA-256 `3d92012d...`）未随环境继承，全盘/git 历史/GitHub secrets（ghu token 无读权限）/CI（ghu 无 push 权限）均不可得。本次用本地新生成 debug key 签名，SHA-256 `10f78c03...` —— **与旧版不同，无法直接覆盖安装**（需先卸载旧版，或用户提供原 keystore / 有写权限的 ghp PAT 走 CI 重签）。分享卡文案中"签名与旧版一致可直接覆盖安装"本版**不成立**，推送时须改文案或换签名方案。
+
+**缓存红线**：5 块 Python 符号哈希零变化，system 前缀零改动 → 命中率不受影响（预期仍 ~80%）。**待实机验证**：同类任务闭环首轮直接 tap 发送键、不再 sense+重输+重发，token 净降。
+
+## 2026-12-17 09:02 · v6.21.0-uifix（四问题修复：PIN/手机桥/控制台）
+
+**用户反馈四个问题，本轮一次性修完（代码级坐实根因，非猜）**：①AI对话模式需要 PIN；②手机控制新装无法授权、没有设置窗口；③全能模式设置提示"不是手机端"；④原生服务控制台不显示运行状态、运行日志空白。
+
+**问题2/3 根因（同一断链）**：前端 index/chat/device/normal 四个 HTML 都调 `window.CXPhoneBridge.status/refreshPermission/request/openShizuku/run`，但 native 从头到尾只 `addJavascriptInterface(new NativeBridge(),"CXNative")`（WebConsoleActivity:996 / WebAiChatWindow:167），从未注入 CXPhoneBridge。前端 `refreshPhoneStatus()` 走 `if(!b)` → "当前页面不支持原生桥"；点授权 → toast"仅安卓 App 支持"——即用户报的"无法授权、提示不是手机端"。能力其实全在 PhoneControl.kt（status/request/openShizuku/execute）。
+**修复**：新增 `PhoneBridge.kt`（@JavascriptInterface 暴露 status/refreshPermission/request/openShizuku/run，内部委托 PhoneControl，run 用 runBlocking 同步等待），在 WebConsoleActivity:configureWeb 和 WebAiChatWindow 注入为 `CXPhoneBridge`。status 返回补 `attached=binder` 映射以匹配前端三段判断。纯桥接层，零 prompt/缓存影响。
+
+**问题1 根因**：全屏 WebConsoleActivity 三处加载用一次性 `?token=`（startLocalBackendAndOpen:487 / waitBackendAndOpen:2416 / openRemote:2437）；token 被消费后一旦 401，前端 api() 会 `launchKey=""` + removeItem("cx.launchKey") + showPin()（index.html:1701）——用户报"AI对话模式需要 PIN"。浮窗 WebAiChatWindow 早已优先用可复用 cxkey（launch_key，不消费/不弹 PIN）。
+**修复**：三处加载 URL 改为优先 `?cxkey=`（从 state 取 launch_key，无 key 才回退 token），与浮窗一致。
+
+**问题4 根因**：①状态——进入控制台分支先 showConsole 再 BackendService.start()（后者 delete state.json），refreshConsoleStatus 只读到空 state，且仅 postDelayed 5s 刷一次；proot 冷启动 >5s，永久停在"后端未运行"。②日志——appendLog 只接 19 处事件流水，BackendService 的 phase()/stdout 只进 ExternalLogger/tail，从不进 consoleLog。
+**修复**：showConsole 里 `BackendService.setLogSink(line -> appendLog(line))` —— setLogSink 会立即回放 tail（boot 进度/proot 输出）并实时追加后端每行日志；新增 `pollConsoleStatus(attempt)` 每 1s 刷一次最多 60 次、读到 token 即停，替换原单次 5s；onDestroy 里 setLogSink(null) 防泄漏。
+
+**验证**：5 块缓存红线哈希逐个不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a77883b5）、codexd.py 未改、py_compile OK；BUILD SUCCESSFUL（58 tasks，阿里云镜像 init script）；aapt versionCode=159/versionName=6.21.0-uifix；签名 SHA-256 `10f78c03...`（用户已接受 debug 签名）；包内 dex 含 PhoneBridge、前端 CXPhoneBridge 调用保留；整包 189,953,338 字节，MD5 `24dcd15a7a7af591c98ed2bfe375ef0d`；split_v621 11 片合并 MD5 一致。已清理 v6.20 旧包与 split_v620。
+
+**⚠️ 签名**：仍为 debug key（10f78c03），与旧版 3d92012d 不同，需卸载旧版再装（用户已确认接受 debug 签名）。
+**待实机验收**：①全屏对话不再弹 PIN；②手机控制能请求 Shizuku 授权、显示设置窗口；③全能模式不再提示"不是手机端"；④控制台冷启动后状态转"运行中"、日志区显示 boot 进度。缓存红线零改动，命中率不受影响。
+
+## 2026-12-17 09:41 · v6.22.0-flowfix（流程空转修复：ENTER 已回复判定/键盘态坐标/wait 下限）
+
+**数据依据（反馈包 FILE_1797470497543，v6.21，vivo V2352A）**：跨会话聚合 5 任务。用户要求检查流程空转与屏幕信息获取超前/滞后。坐实两处空转：
+- 任务3"删除下午一点的闹钟"（5决策轮，input=17888 命中78%）：主编排 text→ENTER→wait2000→识别屏幕，首屏第103行"我没有找到下午一点的闹钟哦"**已是对方回复、输入框已空（发送成功）**，但 v6.20 nudge 仍注入 → 模型没正确"忽略本条"，反按时间换算提示重输"删除13:00的闹钟"再发一遍，白烧4轮（全价≈2976）。
+- 任务5"发你好"（6决策轮，input=22437 命中76.4%）：首屏既无"你好"回复、输入框也空（中间态）；nudge 给的"疑似发送键@966,2163"在键盘收起态其实是**附件+键**，模型 tap 后弹出相册/拍摄/文档菜单，空转1轮，才改道 tap_text 重输。
+- 屏幕时机：同为 text→ENTER→wait→识别屏幕，任务3 wait2000 拿到回复、任务5 wait1500 停在中间态——wait 由 LLM 自定、时长摇摆导致信息超前。
+- "听歌"任务 2 轮正常完成，反证空转是小V发送路径特有、非全局。命中率 67.7%~92% 全达标。
+
+**三处修复（codexd.py，纯本地/user 段，不碰 system 前缀/5 块红线）**：
+1. **nudge 已回复判定**：主编排 key ENTER 纳入兜底前，先从 prior_lines 提取本次 text 指令、去操作动词得内容核心词"_nudge_probe"（如"删除下午一点的闹钟"→"下午一点的闹钟"）；若该核心词出现在首屏对话区且不在输入框 → 判已发出 → 不注入 nudge。修 v6.20 无条件注入导致任务3重发。离线推演验证：任务3 probe 在对话区 → 不注入（正确）；任务5 probe 不在首屏 → 注入（正确）。
+   - 注：首版误用 `_core[-8:]` 截断成"除下午一点的闹钟"致任务3匹配失败，已改回完整内容词并离线复核修正。
+2. **键盘态坐标选择**：nudge 注入时判断指令核心词是否仍在 Input 控件里——在（键盘弹起、文字可见）才给发送键坐标一键补发；不在（键盘收起/输入框空）则禁 tap 发送键，改提示先 tap_text 点输入框重输，避开附件+键。两处共用 _nudge_probe。
+3. **wait 下限 clamp**：主编排执行层（:4414）对紧跟 key ENTER 的 wait 若 <2000ms 抬到 2000ms，消除"无回复+输入框空"中间态；不影响 openapp/appsearch 后的 wait（听歌1800ms 不变）。不碰 AGENT_DECIDE_PROMPT。
+
+**验证**：5 块红线哈希逐个不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a77883b5）、codexd.py 未碰红线符号、py_compile OK；BUILD SUCCESSFUL（58 tasks，阿里云镜像 init script）；aapt versionCode=160/versionName=6.22.0-flowfix；签名 SHA-256 `10f78c03...`（debug，用户已接受）；包内改动落点 v6.22×4/修复1×3/修复2×2/修复3×1；整包 189,954,974 字节，MD5 `98d7ea32641ea4cc3827bf76e5cbf63e`；split_v622 11 片合并 MD5 一致。已清理 v6.21 旧包与 split_v621。
+
+**⚠️ 签名**：仍为 debug key（10f78c03），与旧版 3d92012d 不同，需卸载旧版再装（用户已确认接受 debug 签名）。
+**缓存红线**：5 块 Python 符号哈希零变化、system 前缀零改动 → 命中率不受影响。
+**待实机验收**：①删除闹钟类任务：首屏已有回复时不再重发（指令只发一遍、轮数下降）；②"你好"类任务：不再 tap 附件键空转，先重输再发；③ENTER 后等待统一 ≥2000ms、屏幕不再停中间态；④同类任务 token 净降。
+
+## 2026-12-17 17:55 · v6.23.0-inputfix（token 5万诊断 + B/C 修复：输入框残留清除 / ENTER nudge 按控件归属）
+
+**用户反馈**：普通任务还行，"打开闲鱼搜索遥控越野车"新任务用了 5 万 token 偏高；肉眼观察到"搜索框有内容时不知道清空"。附反馈包 FILE_1797499406449（v6.22.0-flowfix / 160，vivo V2352A）。
+
+**数据核算（脚本逐任务逐轮）**：反馈包跨会话聚合 3 任务，累计 input=50965（即用户看到的"5万"）、cached=41216、output=542、命中率 80.9%——**缓存命中率合格、未退化**；真实全价新增 input 仅 9749（append-only 历史逐轮重发把累计 input 撑大，计费看"本轮新增"不看累计）。 wasted 集中在闲鱼任务第2次：9 决策轮、累计 input=42171、全价新增 7355；其中轮4(1069)+轮8(952)+轮9(932)=2953 为浪费。
+
+**四条根因**（用代码+数据坐实，非猜）：
+- A `appsearch` 别名表 APP_SEARCH_ALIASES 无闲鱼/idlefish → 主编排 appsearch 失败 fallback baidu（反馈包第274行 `[本地] 应用内搜索 ✗`），退化成手动点框+输入。**A 先不动**（改别名表动 system 前缀、影响缓存，收益低）。
+- **B 输入框残留不清空**：轮6 Input 控件从 `ft-a32` 变 `ft-a32遥控越野车`（屏幕第649行），点搜索历史是追加不是替换；屏幕明明有 `清除文本 @846,180` 控件却没用；system 前缀无"输入前清空"规则。这才是用户肉眼所见。
+- **C ENTER nudge 全局误伤**：v6.16 的"发送失效兜底"nudge 对所有 key ENTER 置位。闲鱼轮3 ENTER（提交搜索）后轮4 被注入 AI 对话框专用的"附件+键/对方回复"提示 → 误 tap 搜索框重输，白烧 1069（全程最贵一轮）。搜索框 ENTER 是"提交搜索"，本不属"发送失效兜底"场景。
+- D finish-reject：轮8 搜索结果已出、模型正确 finish 却因 `looks_search` 命中"综合"+无播放证据被驳回"点进一条具体结果"，轮9 才过，白烧 1884。此为播放类护栏误伤纯搜索任务——**D 涉及任务意图分类，按约定放第二批，本版不动**。
+
+**本版修 B+C（采纳隔壁 AI 修正方案，非只注入提示）**：
+1. **B 确定性清空预处理**（codexd.py 执行层，纯本地+设备动作，不靠模型自觉、不注入提示污染缓存）：
+   - 新增 `_input_residue_and_clear(screen, want)`：只扫描【可交互控件】段，取 (Input) 控件当前文字 + 同屏"清除文本/清除查询/清除输入/清除内容"控件坐标；残留非空且 ≠本次关键词即判脏（即使残留含关键词也不豁免，防追加成重复词）；一致/无残留返回空。
+   - 闭环 text 分支（:5260）：提交 text 前若判有残留 → 先 `device_submit("tap", clear_xy)` 点清除控件并等结果，emit vstep；无清除控件才降级为一条零 token 本地提示。
+   - 主编排阶段 text 时还没有 screen（screen 在 OCR 后才构建），故只在闭环一处接入（反馈包 text 均在闭环）。
+2. **C flag 按控件归属**（根因修复，flag 从全局改为来源标记）：
+   - 新增 `_screen_is_search_input(screen)`：只看【可交互控件】段，有"清除控件"或"搜索 @x,y"按钮即判搜索框（不用"疑似发送键/对话区"弱特征——那两类在搜索页也出现，会误判；数据坐实新包搜索场景"疑似发送键"也出现 4 次）。
+   - text 成功时把"目标是否搜索框"写入 `text_was_search[0]`（三态：None=本任务闭环未 text）；key ENTER 成功时：闭环有 text 用其标记，否则用 ENTER 前 screen 兜底判定；仅"非搜索框"才置 enter_pending_nudge。
+   - 主编排预置位（:4719）同样加 `_screen_is_search_input(first_screen)` 判定，搜索框首屏不预置。
+
+**离线回归（真实反馈包逐轮代入判定函数，全部符合预期）**：
+- C：闲鱼搜索各轮 is_search=True → ENTER 不触发 nudge（误伤消除）；蓝心小V 对话任务各轮 is_search=False → ENTER 正常触发 nudge（v6.16/6.20 修复不受影响）；旧包任务3/5 主编排有 ENTER 且首屏 is_search=False → 预置逻辑保留；听歌任务4 首屏 is_search=True 但主编排无 ENTER → 不涉及。
+- B：本反馈包 text 动作都在搜索框尚未出现 (Input) 标记的时点（轮2），故 B 在此包不触发——如实记录；B 覆盖的是"text 前 Input 已有残留"的通用场景（如后续模型直接 text 而非点历史词）。
+- 说明：本包 ft-a32 污染实际由轮5 `tap_text 遥控越野车`（点搜索历史追加）产生，非 text 动作；C 消除的是其后的 nudge 绕路链。tap_text 追加场景属 A/D 或后续优化范畴。
+
+**验证**：py_compile OK；5 块红线哈希逐个不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a77883b5，AST 切片 MD5 前8位）；BUILD SUCCESSFUL（58 tasks，阿里云镜像 init script）；aapt versionCode=161/versionName=6.23.0-inputfix；签名 SHA-256 `10f78c03...`（debug，与 v6.22 一致）；包内 codexd.py 落点 v6.23修复B×2/修复C×6/_input_residue_and_clear×2/_screen_is_search_input×5/text_was_search×4，包内 5 块红线哈希再校验全 OK；整包 189,957,758 字节，MD5 `03048a2d6406e2b7a55fadc8b759711e`；split_v623 11 片合并 MD5 一致。已清理 v6.22 旧包与 split_v622。
+
+**⚠️ 签名**：仍为 debug key（10f78c03），与旧版 3d92012d 不同，需卸载旧版再装（用户已确认接受 debug 签名）。
+**缓存红线**：5 块 Python 符号哈希零变化、system 前缀零改动 → 命中率不受影响（预期仍 ~80%）。
+**待实机验收**：①闲鱼搜索任务：搜索框 ENTER 不再触发"附件+键"nudge、不再绕回重输，轮数从 9 降到目标 2-3；②text 前输入框有残留时自动点清除再输入，不再出现"ft-a32遥控越野车"式的脏搜索；③蓝心小V 对话发消息（删除闹钟/发你好）的 ENTER 兜底仍正常，无回归。
+**下一批（D）**：finish-reject 按任务意图分流——"搜索/查找"类结果列表出现即完成、不再要求点进详情；"打开某商品/播放某歌"类保留详情页护栏；用任务意图判定而非"综合"等页面文本。
+
+## 2026-12-17 18:55 · v6.24.0-stability（卡死修复 + native三连输入 + D意图分流）
+
+**用户反馈**：①任务经常卡死——无网络时、任务结束没动作时，一直卡在不结束状态，必须手动点结束；②输入框输入文字时可直接"三连"（点输入框全选清空输入），一个动作即可；③查本次闲鱼测试数据，有问题就修并出包。附反馈包 FILE_1797503511959（v6.23/161，vivo V2352A，18:31）。
+
+**反馈包核算（脚本逐任务逐轮）**：3 任务，聚合 input=114805、cached=97664、output=704、命中率 85.1%、全价新增 17141。
+- 任务1 闲鱼搜"遥控越野车"：5 轮、全价 4501，命中率 75.6%。轮1 模型已正确 finish，却被本地 finish-reject（looks_search 命中"综合"）驳回"点进一条具体结果"，多绕 4 轮——**D 问题实机复现**。
+- 任务2 闲鱼搜"遥控越野车"：主编排应用内搜索失败（appsearch 别名无 idlefish）、无闭环，全价 368。
+- 任务3 闲鱼搜"玩具车"：**13 轮、全价 12272、ft-a32 出现 8 次**。轮2 Input 残留上次搜索词"遥控越野车"，text "玩具车" 通过 PASTE 追加/未替换，实际仍搜"遥控越野车"（轮4 结果页顶部"遥控越野车×"）；模型花轮5-10 共 6 轮 tap 删除/tap 420 180 清空、重新输入玩具车；轮12 finish 又被 finish-reject 驳回一次。**B（残留）+D（误驳回）双问题实机复现**。
+- 失败记录两条"用户主动停止"均停在"首次执行失败，正带本机应用信息重试一次…"→ 指向网络/重试导致的卡死。
+
+**三处修复**（均不碰 5 块红线符号、不碰 system 前缀、cache 零影响）：
+
+1. **卡死修复（Python，codexd.py）**：根因是 direct_chat 的 `urlopen(timeout=60/120)` 单一大超时——无网络/飞行模式卡在 TCP 连接阶段满超时，主编排2次+闭环每轮3次重试把等待放大到数分钟，服务端线程卡住发不出 end 事件、前端一直转只能手动停。
+   - 新增 `_api_reachable(base, timeout=8)`：调用大模型前短超时 TCP 探测 API host。
+   - `direct_chat` 加 `net_check=False` 参数；仅两处设备控制调用点（主编排规划、视觉闭环决策×2 中实际走的主决策）传 `net_check=True`，无网络 8s 内抛"网络不可用" → `_run` 顶层兜底 `_finish` → end 事件 → 前端自动结束。纯对话/思考类调用不传、行为零变化。
+   - 闭环决策重试循环内识别该错误直接 break，不做 3 次长重试。
+   - 边界如实记录：带系统透明代理的环境里 TCP 预检会被代理接住而误判可达（沙箱实测 192.0.2.1 返回 True）；Android 真机无此代理，飞行模式 DNS 失败/TCP 超时能被正确捕获。
+
+2. **native 三连输入（Kotlin，PhoneControl.kt:484 executeUnicodeText）**：旧实现只发 `input keyevent 279`(PASTE)，输入框有残留时是"追加"→ ft-a32遥控越野车 式污染。改为一条命令 `"input keycombination 113 29; input keyevent 279"`：Ctrl+A(KEYCODE_CTRL_LEFT=113+KEYCODE_A=29) 全选当前聚焦输入框 → PASTE 覆盖替换，一个 text 动作完成"清空+输入"。用 `;` 而非 `&&`：即便 ROM 不支持 keycombination 仍执行 PASTE 退化旧行为。placeholder（如"有问题尽管问我..."）不可被 Ctrl+A 选中→不再误报。Android 16 支持 keycombination。
+   - 同步撤回 v6.23 在 codexd.py 的 Python 层 B 残留扫描清除（text 分支的 `_input_residue_and_clear` 调用）：它在 1797503511959 里把对话框 placeholder 误判为残留、注入错误提示，且依赖同屏"清除"控件而常失效。native 三连从根上解决。`_screen_is_search_input` 与 C 的 `text_was_search` 标记保留（C 已验证无误报）。
+
+3. **D 意图分流（Python，codexd.py）**：新增 `_PLAY_GOAL_RE`/`_SEARCH_GOAL_RE`；闭环按 goal 意图分类——纯搜索/查找类（闲鱼/淘宝搜商品等）结果列表出现即完成，finish-reject 的 looks_search("综合")驳回不再生效；播放/听/看类保留详情页护栏。判定用任务意图而非页面文本，避免"综合"误伤。离线 6 用例全过。
+
+**验证**：py_compile OK；5 块红线哈希逐个不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a77883b5，AST 切片 MD5 前8位）；离线回归——D 意图分流 6 用例全对、网络预检不可达 host 0.01s 返回 False、placeholder 误报由 native 三连规避。
+
+**版本号**：161→162，versionName 6.24.0-stability。
+**⚠️ 签名**：仍为 debug key（10f78c03），需卸载旧版再装（用户已确认接受）。
+**待实机验收**：①无网络/飞行模式下任务 8s 内自动结束（不再手动点停）；②闲鱼/搜索框输入新词直接替换残留，不再出现 ft-a32 脏搜索、轮数下降；③搜索类任务 finish 不再被"综合"驳回；④播放/听歌类详情页护栏仍在、删除闹钟/发你好 ENTER 兜底无回归。
+
+## 2026-12-17 19:39 · v6.25.0-inputtriple（text 一键三连：识别输入框+点击+全选+替换）
+
+**用户反馈**：一键三连的设想是「识别到输入框后，点击输入框 + 全选文本 + 替换文本，为一个动作」；其余问题由日志分析。附反馈包 FILE_1797506932982（v6.24/162，vivo V2352A，19:28）。
+
+**日志核算（脚本逐任务逐轮）**：2 任务，聚合 input=39967、cached=31616、output=480、命中率 79.1%、全价新增 8351。
+- 任务1 打开拼多多搜"遥控车"：4 轮、全价 3267、命中率 73.3%（首轮无缓存正常偏低），成功。
+- 任务2 去淘宝搜"遥控玩具"：9 轮、全价 5084、命中率 81.7%，成功。
+- **无失败记录、无 ft-a32 残留、无 finish-reject 误驳回**——v6.24 的 D 意图分流生效（两任务 finish 均一次通过，未被"综合"驳回）；native Ctrl+A+PASTE 未出现残留追加（本次是新搜索会话，无旧词残留可复现，属未触发而非已证伪）。
+- 任务2 轮5 `tap_text「搜索栏」`失败（全价 852）、轮6 改 `tap 470 268` 才成功（全价 920）：**「搜索栏」只出现在【可交互控件】段 `搜索栏 @470,268 (View)`，而 tap_text 走 OCR 只匹配屏幕文字区 → 找不到**，白耗 1 轮。这正是"用 a11y 识别输入框"要解决的。
+
+**本版改动（纯 native Kotlin，codexd.py 未动、5 块红线零变化）**：
+- `PhoneControl.kt executeUnicodeText`（中文 text 路径，搜索关键词绝大多数为中文）：从 v6.24 的「Ctrl+A 全选 + PASTE 替换」升级为完整一键三连——
+  ① `withAccessibilityNodes(svc, readText=false, nodeLimit=400, depthLimit=24)` 扫描 a11y 节点，找 `isEditable || className=EditText` 且 enabled、非密码、bounds 非空的输入框，优先当前 `isFocused`，取 bounds 中心；
+  ② 拼进命令串 `input tap x y; sleep 0.2;` 点击聚焦（比 OCR tap_text 可靠，控件段里的框也能识别，规避任务2轮5失败）；
+  ③ `input keycombination 113 29`（Ctrl+A 全选）→ ④ `input keyevent 279`（PASTE 覆盖替换）。
+- 找不到输入框时降级为 v6.24 行为（Ctrl+A+PASTE，依赖已有焦点），行为不变。
+- 各段用 `;` 而非 `&&`：某步不支持也不阻断后续，最大兼容。placeholder 不可被 Ctrl+A 选中，不误报残留。
+- 纯 ASCII text 仍走 `input text` 分支，行为零变化。
+- `out` 回显加"识别输入框@x,y并点击聚焦 / 用当前焦点"，便于反馈包诊断三连是否命中。
+
+**验证**：Kotlin 编译通过（BUILD SUCCESSFUL 58 tasks）；5 块红线哈希逐个不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a77883b5）；包内 codexd.py 红线再校验全 OK；dex 内确认命令串 `input keycombination 113 29; input keyevent 279` 与 `input tap ` 落点；aapt versionCode=163/versionName=6.25.0-inputtriple；签名 SHA-256 `10f78c03...`（debug，一致）；整包 189,959,454 字节，MD5 `e393b9225cc1d4e0941caa67864bea71`；split_v625 11 片合并 MD5 一致。已清理 v6.24 旧包与 split_v624。
+
+**版本号**：162→163，versionName 6.25.0-inputtriple。
+**⚠️ 签名**：仍为 debug key（10f78c03），需卸载旧版再装（用户已确认接受）。
+**待实机验收**：①搜索框输入中文新词时，text 一步完成"识别+点击+全选+替换"，不再需要先 tap 输入框、不再出现旧词残留追加；②找不到输入框时降级正常（依赖现焦点仍能输入）；③播放/听歌、删除闹钟、发你好等既有流程无回归。
+
+## 2026-12-17 21:35 · v6.26.0-rollback（回退 v6.25 一键三连的 input tap）
+
+**用户反馈**：v6.25 一键三连大概率有 bug，频繁出现"键盘无法呼出"；修不好就退回上一版本。附反馈包 FILE_1797513810949（v6.25/163，vivo V2352A，21:23）。
+
+**A/B 数据坐实（唯一代码差异=v6.25 多加了 input tap）**：
+| 版本 | 输入实现 | 失败记录 | ft-a32残留 | 键盘 |
+|---|---|---|---|---|
+| v6.24(上个包,FILE_1797506932982) | Ctrl+A+PASTE（无 tap） | 0 | 0 | 正常 |
+| v6.25(FILE_1797513810949) | a11y识别+input tap+Ctrl+A+PASTE | 5手动停+2退出码1 | 14 | 弹一次即收起 |
+
+v6.25 反馈包任务2 闲鱼搜"手机"跑 12 轮、input=71789、全价 10221，do_text 全部 out 为空，逐轮键盘态：轮5[键盘弹]→text→轮6[键盘收]后再没弹出。根因：AI 在 text 前已 tap 输入框、键盘已弹出、焦点已在框内（v6.24 正是依赖此前提）；v6.25 额外 `input tap x y` 用的是 a11y 快照里键盘弹出前的旧坐标，点到非输入框区域 → 焦点丢失、键盘收起 → PASTE 落空 → AI 反复重试耗尽步数。用户明确"修不好退回上一版本"→ 回退。
+
+**改动（纯 native Kotlin，codexd.py 未动、5 块红线零变化）**：
+- `PhoneControl.kt executeUnicodeText` 删除 v6.25 的 a11y 识别输入框 + `input tap x y; sleep 0.2;` + 三连日志/回显，恢复 v6.24 的纯 `input keycombination 113 29; input keyevent 279`（Ctrl+A 全选 + PASTE 替换，一个 text 动作、无 tap）。out 回显恢复"已通过剪贴板输入（全选替换）"。
+- 回退后键盘焦点完全交回 AI 前置 tap（已验证可靠），不再由 native 重复点击。
+- 版本号 163→164（必须 +1：Android 不允许同/低 versionCode 覆盖已装的 163；虽是回退，仍是新包）。
+
+**验证**：Kotlin 编译通过（BUILD SUCCESSFUL 58 tasks）；5 块红线哈希逐个不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a77883b5）；包内 codexd.py 红线再校验全 OK；dex 内确认命令串为纯 `input keycombination 113 29; input keyevent 279`、旧三连 focus 拼接串已消失；aapt versionCode=164/versionName=6.26.0-rollback；签名 SHA-256 `10f78c03...`（debug，一致）；整包 189,959,246 字节，MD5 `15785cbb079dc2f1417048b8c692b8cc`；split_v626 11 片合并 MD5 一致。已清理 v6.25 旧包与 split_v625。
+
+**⚠️ 签名**：仍为 debug key（10f78c03），需卸载旧版再装（用户已确认接受）。
+**下一阶段（用户计划）**：兜底能跑完流程的基础上，让 AI 针对每个跑过的应用写"经验总结"提高后续流畅度、避坑。现有可复用机制：`skills.json`（用户编写的可复用技能模块）、`MEMORY.md`（每请求注入、上限 4000 字符）、秘书层 `notes.md`。待用户确认后设计"应用经验"的沉淀/注入方案（建议独立于 skills.json，按包名索引、任务 finish 时生成、下次同包任务注入）。
+
+## 2026-12-17 22:09 · v6.27.0-committext（输入改造：无障碍 commitText 真键盘通道 + 读回校验，修 phantom success）
+
+**用户反馈**：键盘卡死问题依旧严重，怀疑"全选清空粘贴"输入方式有问题，要求看社区针对输入怎么做。附反馈包 FILE_1797515707771（v6.26/164，vivo V2352A / Android 16，21:55）。
+
+**反馈包数据坐实（脚本逐条核算，非推测）**：闲鱼搜"手机" text 动作 5 次全部回报成功，屏幕 0 次出现"手机"；蓝心小V 发"你好" text 2 次全部真实落地。同一 executeUnicodeText 实现两种结果——标准输入框(无障碍树标 Input)成功、闲鱼自绘搜索框失败。根因：v6.24~v6.26 的"剪贴板 + Ctrl+A + PASTE"在自绘控件/部分 ROM 上静默失败，`input keyevent 279` 无论粘没粘进去都 exit=0，代码只看 exit code 就报 ✓（phantom success）。AI 拿到假成功后在"点搜索→点删除→再输入"之间空转耗尽 16 步 = 用户感知的"键盘卡死"。
+
+**社区调研结论**（掘金《输入法借350毫秒：给agent打字的两条路》、qccbot《Why Typing Breaks in Mobile Automation》、dev.to《The paste didn't count》、mobile-mcp/ADBKeyBoard 等）：Android 自动化文本输入只有四条路径——ADB input text(仅ASCII)、无障碍 setText(自绘/WebView 静默忽略且不触发 TextWatcher)、剪贴板 PASTE(Android10+受限、敏感字段禁用、静默失败)、IME commitText(真键盘通道，走所有 App 必实现的 InputConnection，触发 TextWatcher，最可靠)。社区共识：`commitText` 优于 `setText`/`paste`（前者是真键盘通道，后两者是可被控件忽略的建议），且必须"输入后读回比对 + 失败明确区分通道不在/未落地"，否则就是 phantom success。无障碍 API33+ `flagInputMethodEditor` 可拿到 `InputMethod.AccessibilityInputConnection` 走 commitText，无需装/切换输入法——本项目已有无障碍服务，接入成本最低，故不选需装 APK 的 ADBKeyboard。
+
+**改动（纯 native Kotlin + XML 配置，codexd.py 未动一行、5 块红线零变化）**：
+- `res/xml/accessibility_service_config.xml`：accessibilityFlags 增加 `flagInputMethodEditor`（API33+，低版本忽略、零风险）。
+- `PhoneControl.kt executeUnicodeText` 重写为三态瀑布：①无障碍 `commitText` 主通道（等待输入会话≤400ms → 读回清残留 → commitText(text,1,null) → 600ms/60ms 读回比对）：读回含目标=成功；读不到(自绘不支持回读)=按提交成功计、不兜底以免打两遍；读到非空但不含目标=真失败、明确报错不兜底。②拿不到 InputConnection（API<33/无焦点/会话未开始）才退剪贴板 Ctrl+A+PASTE 兜底，out 诚实标注"未读回校验"。所有失败原因写入 error，经 codexd.py `_device_fail_hint` 原样回传 AI，让 AI 判定做不到而停手。纯 ASCII 仍走 input text（零风险）。
+- 关键 API 细节：`android.accessibilityservice.InputMethod.AccessibilityInputConnection` 是独立类（非 `android.view.inputmethod.InputConnection` 子类），签名 `commitText(CharSequence,int,TextAttribute)` / `getSurroundingText()->SurroundingText.text` / `deleteSurroundingText`、`setSelection` 返回 void——按 SDK34 javap 实测签名实现，抛异常才算通道失效。
+
+**验证**：Kotlin 编译曾两次失败（类型误判：先误用 view.inputmethod.InputConnection、后误判 commitText 有 boolean 返回值），经 javap 查真实 API 签名后修正通过；BUILD SUCCESSFUL 58 tasks；5 块红线哈希逐个不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a77883b5），包内 codexd.py 红线再校验全 OK；包内 py_compile OK；dex 内确认 `commitText`×4 / `a11y-commitText` / `输入未落地` / `未读回校验` 落点，旧串"已通过剪贴板输入（全选替换）"已消失；aapt versionCode=165/versionName=6.27.0-committext；签名 SHA-256 `10f78c03...`（debug，一致）；整包 189,960,426 字节，MD5 `2ae2092849acc9b3b0ed5be8c6cc8055`；split_v627 11 片合并 MD5 一致。已清理 v6.26 旧包与 split_v626。
+
+**版本号**：164→165，versionName 6.27.0-committext。
+**⚠️ 签名**：仍为 debug key（10f78c03），需卸载旧版再装（用户已确认接受）。
+**待实机验收**：①闲鱼搜"手机"等自绘搜索框，text 一步真正落地、屏幕出现关键词、不再空转耗尽步数；②蓝心小V 发"你好"等标准框无回归；③真失败时 AI 能看到明确原因并停手，不再反复重试；④API<33 设备自动降级剪贴板兜底不崩。
+
+## 2026-12-17 22:32 · v6.28.0-v624base（完全以 v6.24 为基础重做输入 + 读回校验止损 + 修 appsearch 矛盾 intent）
+
+**用户反馈**：v6.27"问题很多"，怀疑 v6.25 有改动没回退成功，要求完全以 v6.24 版为基础重做输入，且真卡点一起修。附反馈包 FILE_1797517402286（v6.27/165，vivo V2352A / Android 16，22:23）。
+
+**反馈包数据坐实（脚本逐项核算）**：本次 do_text 输入动作 0 次、action=text 决策 0 次、commitText 日志 0 次、键盘相关 0 次——v6.27 的 commitText 一次都没被触发，价值未被验证。失败全卡在输入之前：①appsearch 把闲鱼拼成 `dat=https://www.baidu.com/s?wd=手机` 却带 `-p com.taobao.idlefish`，闲鱼无此 Activity → `Activity not started, unable to resolve Intent`（2 次）；②vivo"下个页面不受我们控制"弹窗，点取消回到控制槽自身界面（7 次）；③网络不可用（1 次，v6.24 预检正常触发）。
+
+**v6.25 残留核查（结论：回退是干净的）**：当前 executeUnicodeText 无 v6.25 的 a11y 识别+input tap（input tap 只在 tap_text 其他函数里）；v6.27 = v6.24 兜底逻辑 + 新增 commitText 主通道 + flagInputMethodEditor。v6.24 输入实现 = `input keycombination 113 29; input keyevent 279`（Ctrl+A 全选+PASTE 替换），可精确还原。
+
+**改动（纯 native Kotlin + XML，codexd.py 未动一行、5 块红线零变化、system 前缀零改动）**：
+1. **输入完全回退 v6.24 基线**：`PhoneControl.kt executeUnicodeText` 删除 v6.27 的 commitText 主通道与三态瀑布，恢复 v6.24 纯剪贴板 Ctrl+A+PASTE（无 tap、无 commitText）；`accessibility_service_config.xml` 删除 `flagInputMethodEditor`。
+2. **读回校验止损（针对 v6.24 phantom success，本机新增）**：PASTE 后只读扫描当前聚焦可编辑框的原始文本（node.info.text，不含 hint/描述，优先 isFocused 框），600ms/60ms 轮询三态——读到含目标=成功(readback=verified)；读到非空但不含目标=真失败(ok=false, readback=mismatch, error 经 _device_fail_hint 回传 AI 让它停手，杜绝"点搜索→删除→再输入"空转)；读不到(自绘控件)=信任已提交(readback=unavailable，不误伤标准框)。纯 ASCII 仍走 input text 零风险。
+3. **修 appsearch 矛盾 intent（本机新增）**：`PhoneControl.kt build()` appsearch 的 tpl=null 分支，从"拼 baidu URL + -p 未知包名"（导致闲鱼 resolve 失败）改为只 `monkey -p pkg -c LAUNCHER 1` 拉起应用，交给视觉闭环点搜索框+text。已知别名（bili/taobao/douyin 等）deep link 路径不变。
+4. **vivo 弹窗 / 网络**：均为 v6.24 已有行为，不动 codexd.py——vivo 弹窗点是"控制槽不在前台"恢复链的一部分（:4941 本地提示已让 AI 重新 openapp），appsearch 修好后主路径不再走矛盾 intent；网络 `:3655` 8s 快速失败 + `:5057` 识别后 break 正常工作（反馈包"网络不可用"正是其触发让 AI 停手）。不扩张改 codexd.py 以守红线。
+
+**验证**：Kotlin 编译通过（compileReleaseKotlin，AccessibilityNodeSnapshot 类型引用正确）；BUILD SUCCESSFUL 58 tasks；5 块红线哈希逐个不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a77883b5），包内 codexd.py 红线再校验 ALL PASS；包内 py_compile OK；dex 内确认新串 clipboard-ctrlA-paste/readback/verified/mismatch/unavailable/输入未落地 全落点，旧串 a11y-commitText/剪贴板兜底粘贴（未读回校验）全消失(0)；源码已无 flagInputMethodEditor、无 baidu 矛盾 URL（仅注释）；aapt versionCode=166/versionName=6.28.0-v624base；签名 SHA-256 `10f78c03...`（debug，一致）；整包 189,960,182 字节，MD5 `d4ffb500b491e69573eb08ac529c6c8b`；split_v628 11 片合并 MD5 一致。已清理 v6.27 旧包与 split_v627。
+
+**版本号**：165→166，versionName 6.28.0-v624base。
+**⚠️ 签名**：仍为 debug key（10f78c03），需卸载旧版再装（用户已确认接受）。
+**待实机验收**：①闲鱼搜"手机"等——appsearch 不再 resolve 失败、能拉起应用，视觉闭环 text 输入后读回校验生效（落地=false 时 AI 停手不再空转）；②蓝心小V 发"你好"等标准框无回归（readback=verified）；③自绘框读不到时 readback=unavailable 仍按成功计、不误伤；④网络不可用时仍 8s 内快速结束。
+
+## 2026-12-17 23:01 · v6.29.0-inputbox（输入框定位：改规则1+新增规则6 + a11y/推断双路本地注入，用户授权改红线符号）
+
+**用户反馈**：闲鱼首屏"扫一扫@84,312 / 拍照@831,312 / 搜索，按钮@960,312"，中间空白才是输入框；质疑规则1"禁止点击输入搜索"干扰 AI、高概率不适用为何写进规则。附反馈包 FILE_1797518908860（v6.28/166，vivo V2352A，22:48）。用户明确拍板：①改红线符号（接受缓存一次性归零）②输入框识别 a11y 优先 + 控件段推断兜底两者都做。
+
+**反馈包数据坐实**：闲鱼首页决策轮1 AI 决策 `tap 960 312`（say"点开搜索框"）——把最右的"搜索，按钮"提交键当输入框点，触发上一次旧搜索页"遥控车rc×"，随后在 text 玩具车(假成功/旧词未替换)→tap_text 遥控车rc×→点"清除文本"失败(该词只在可交互控件段、OCR 屏没有,tap_text 匹配不到)→再输入 之间空转 9 轮。根因两条：①AI 分不清"搜索提交键 vs 输入框"；②规则1"别拆成打开→点框→输入"对闲鱼这类无 deep link 应用给出错误信号（appsearch 只会 monkey 拉起、不输入关键词）。
+
+**改动**：
+1. **AGENT_DECIDE_PROMPT（红线符号，用户授权改）**：规则1 改为"仅已知别名(bili/抖音/淘宝/知乎/微博/百度/网易云音乐)用 appsearch 一步搜；其它应用(含包名如 com.taobao.idlefish)appsearch 只打开应用不输入关键词，须按'打开应用→点输入框→text 输入→必要时点搜索键提交'逐步做"；新增规则6"输入文字一律点【输入框】，千万不要把'搜索/搜索，按钮/放大镜'当输入框点——那是提交键，点它只会触发上一次旧搜索；所有应用都是在输入框输文字不是先点搜索键；顶部有'扫一扫/拍照/搜索按钮'时中间空白才是输入框；屏幕出现【输入框定位·本地】坐标就先 tap 它再 text"。
+2. **新增 `_input_box_hint(screen)`（纯本地、零 token 生成）**：a11y 优先——可交互控件段有 `(Input)` 控件直接用其坐标；推断兜底——无 Input 但同行有"搜索"提交键时，取其左侧同行控件(±24px)之间的空白中心为输入框坐标。无搜索栏特征返回空串=不注入。
+3. **user 段一次性注入**：本任务首次看到搜索栏且尚未 text 过时注入一次坐标提示（不进 history、不重复烧 token），引导 AI tap 输入框。纯本地、不碰 system 前缀缓存字节。
+
+**红线变更**：AGENT_DECIDE_PROMPT AST 切片 MD5 `a77883b5` → `c5f7d81b`（4385 bytes）；其余 4 块不变（CTX_CONTRACT b015910e / DEVICE_ACTIONS 28c7ce1d / device_validate c1b117e9 / AGENT_ACTIONS e0ef5eda）。`/tmp/check_redline.py` 基线已更新，缓存命中率归零后以 c5f7d81b 为新基线重新累积。特别注意：本版因改 system 前缀，首次运行命中率会从 ~80% 归零，属用户明确接受的一次性代价。
+
+**验证**：py_compile OK；`_input_box_hint` 三场景单测——闲鱼(无 Input)推断 @457,312 ✓、标准框(a11y Input)@470,2180 ✓、无搜索栏(闹钟)返回空串 ✓；红线新基线 ALL PASS；BUILD SUCCESSFUL 58 tasks；包内 codexd.py 红线再校验 ALL PASS、py_compile OK、包内函数单测闲鱼仍推断 @457,312、规则6 已写入 system 前缀；aapt versionCode=167/versionName=6.29.0-inputbox；签名 SHA-256 `10f78c03...`（debug，一致）；整包 189,961,614 字节，MD5 `f689cc56b3c8424795c3951d1a379949`；split_v629 11 片合并 MD5 一致。已清理 v6.28 旧包与 split_v628。
+
+**版本号**：166→167，versionName 6.29.0-inputbox。
+**⚠️ 签名**：仍为 debug key（10f78c03），需卸载旧版再装（用户已确认接受）。
+**⚠️ 缓存**：本版改 AGENT_DECIDE_PROMPT，system 前缀字节变化，缓存命中率一次性归零重来（用户明确接受）。
+**待实机验收**：①闲鱼搜"手机/玩具车"——AI 首屏应看到【输入框定位·本地】@≈457,312，先 tap 输入框再 text，不再点"搜索，按钮"触发旧词空转；②标准输入框(蓝心小V)走 a11y Input 定位无回归；③非搜索任务(闹钟等)无 hint 注入、零干扰；④归因于"规则1干扰"的绕路消失。
+
+## 2026-12-17 23:19 · v6.30.0-netdiag（服务端波动诊断：错误分类+进度可见+快速失败；反馈包时间线交织）
+
+**用户反馈**：问"网络问题还是 AI 服务器波动？频繁怎么处理？"附反馈包 FILE_1797520096709（v6.29/167，vivo V2352A，23:08，闲鱼搜手机）。用户追加要求：反馈日志按时间写、不要把本地步骤单独摘出来，流程结构更清晰。
+
+**反馈包数据坐实（非推测）**：5 个失败任务中 4 个"用户主动停止"、1 个"退出码1"；"网络不可用"0 次、"决策失败"0 次、超时/限流 0 次（包内"500/504"是"￥50"价格与"@504,152"坐标误匹配、非 HTTP 码）。23:05:59 那轮输入框定位已生效（AI 正确 tap 457 312、observe 成功 47 行），但最后一条本地记录停在"🧠 思考下一步"、无第 2 轮决策输出——请求发出(TCP 通)、服务端迟迟不返回，60s 超时未到用户即主动停止。结论：不是本地断网、也不是服务端明确报错，最可能是 DeepSeek 服务端晚高峰响应慢/排队挂起（反馈包无单次决策耗时字段，无法 100% 排除"用户过早停止"，但连续 4 次卡思考阶段，服务端慢最合理）。
+
+**改动（纯 Python + Java，5 块红线符号哈希全不变、system 前缀字节不变、缓存命中率不受本版本身影响）**：
+1. **错误分类**（codexd.py direct_chat）：HTTPError 429→"模型服务繁忙(限流429)"、5xx→"模型服务波动(HTTP n)"、401/403→"API Key 无效/无权限"；URLError/socket.timeout→"模型服务响应超时"或"网络不可用"。决策层据此区分。
+2. **前端进度可见**（emit_vstep think label）：决策调用期间后台看门狗线程每 3s 推一条"🧠 思考下一步（服务端响应中，已等X秒）"（最多 30s），消除"卡死"错觉、减少误点停止。
+3. **快速失败**：视觉闭环决策 timeout 60→30s；重试 3 次→2 次（服务端波动/限流/超时重试 1 次，断网/配置错立即失败）；决策结束置 stop 收尾看门狗；决策耗时与失败原因写入 error/日志（带"等待X.Xs"）。flood 重试 timeout 同步 60→30。
+4. **反馈包时间线交织**（Java appendConversationTrace + codexd.py emit_vstep）：每个本地步骤事件加 `turn` 轮次号（Python `_cur_turn` 闭包变量，循环开头赋值，写入 step data）；Java 端废弃"先列模型往返段、再单列本地段"的割裂结构，改为【执行时间线】按 events 发生顺序输出 `[本地 Tn]`，遇到该轮 agent_decide/agent_finish 锚点就把 va_trace 对应轮的模型往返（观察摘要/决策/token/被裁尾部）就地插入，形成"看屏→思考→模型决策→动作→看屏"链条；被中断未走完的轮次兜底补打；主编排 token 差额单列使账目对平；旧记录无 turn 字段时按兜底处理不丢数据。
+
+**验证**：py_compile OK；5 块红线哈希逐个不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/c5f7d81b）、红线脚本 ALL PASS；BUILD SUCCESSFUL 58 tasks（Java 编译通过，仅无关 deprecated 警告）；包内 codexd.py 红线 ALL PASS + py_compile OK；dex 内确认"执行时间线/按发生顺序/模型往返/被中断"新串全落点；aapt versionCode=168/versionName=6.30.0-netdiag；签名 SHA-256 `10f78c03...`（debug，一致）；整包 189,962,758 字节，MD5 `dd57fe95845b9a9f3b70a1d938c3d929`；split_v630 11 片合并 MD5 一致。已清理 v6.29 旧包与 split_v629。
+
+**版本号**：167→168，versionName 6.30.0-netdiag。
+**签名**：debug key（10f78c03），需卸载旧版再装（用户已接受）。
+**缓存**：本版未改 system 前缀字节（AGENT_DECIDE_PROMPT 仍 c5f7d81b），命中率不因本版重置；v6.29 归零后继续累积。
+**待实机验收**：①服务端波动/超时时前端显示"已等X秒"进度、不再无提示干等；②30s 超时+分类提示后自动结束，用户看到明确原因（限流/波动/超时）；③断网仍 8s 快速失败；④新导出的反馈包为单一【执行时间线】，本地步骤与模型往返按发生顺序交织、流程清晰；⑤闲鱼搜索输入框定位（v6.29）无回归。
+
+## 2026-12-18 08:10 · v6.31.0-inputfix（输入通道根治：ACTION_SET_TEXT 无障碍主通道 + 连续无变化主动止损）
+
+**用户反馈**：仅附反馈包 FILE_1797552386738（v6.30/168，vivo V2352A / Android 16，08:06），未附文字；按历史约定=分析测试结果。此前 AskUserQuestion 报三选项，用户选"同时修输入通道"（授权推翻"完全以 v6.24 为基础"的输入约束）。
+
+**反馈包数据坐实（非推测）**：两轮"用闲鱼搜索椅子"均用户主动停止、均卡在"点搜索框"。单任务闭环 T1→T15 共 16 步：T1 tap 457 312 进搜索页（框内旧词 fd-31）→T2 text 椅子本地报成功但屏幕仍是 fd-31（旧词未被替换）→T3 tap_text"搜索"因 tap 只收坐标参数而失败→T4 tap 984 180→T5 tap 309 180 清旧词回搜索主页（占位符"搜索宝贝/帖子/用户"）→T6 tap 170 162 点框→T7 text 椅子→T8 tap 984 180→T9 wait→T10 tap 176 162→T11 text 椅子→T12 key ENTER→T13 tap 984 180→T14 wait→T15 tap 176 162→用户停。T7 之后屏幕前3项恒为"搜索宝贝/帖子/用户 @176,162 / 搜索 @924,151"，占位符一直在=文字从未落地。input=122427 cached=107520 output=387 命中率 87.8%（缓存健康，不能动 system 前缀）。
+
+**根因**：①输入通道——v6.24 基线 `input keycombination 113 29; input keyevent 279`（Ctrl+A 全选+PASTE）依赖"当前焦点在可编辑框+软键盘 PASTE 键事件"，闲鱼自绘/Flutter 搜索框点了但键盘未弹、PASTE 打空 → 本地 exit=0 且读回 `unavailable`（读不到 editable text）按成功计 → phantom success 骗 AI 反复 text。②止损——现有"屏幕停滞护栏"(:5367)只在 AI 报 finish 时检查，本次 AI 全程 continue、从不 finish，护栏永不触发 → 一路空烧到 16 步。
+
+**改动（Kotlin + Python，5 块红线符号哈希全不变、system 前缀字节不变、缓存命中率不受本版影响）**：
+1. **输入通道根治**（PhoneControl.kt）：新增 `trySetTextViaAccessibility(svc,text)` —— 用 `AccessibilityNodeInfo.ACTION_SET_TEXT` + `ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE` 直接对聚焦（或首个可见）可编辑节点写文本，命中条件 `isEditable || className含EditText || actionList含ACTION_SET_TEXT`；performAction 后读回 `info.text` 含目标才返回 ok=true(method=a11y-set-text)，否则返回 null 回退。`executeUnicodeText` 在写剪贴板后、Shizuku/PASTE 前先调此通道；命中即 return，未命中才走原 v6.24 Ctrl+A+PASTE（保留兜底、不误伤标准框）。此通道不依赖软键盘/焦点会话/剪贴板 PASTE，对 Flutter/自绘控件 semantics 节点同样有效——社区 LastPass 自动填充与 flutter_accessibility_service 的 actionSetText 均走此路。
+2. **连续无变化主动止损**（codexd.py 主循环，纯本地）：新增 `nochange_streak`/`nochange_nudge_done` 计数器；每轮 observe 后判定"本步 ok + 交互动作(tap/tap_text/text/swipe/key) + 非播放目标 + 屏幕文字签名(去坐标)与上一帧完全相同"才累加，否则清零。连续 3 步注入一次本地换策略提示（点 (Input) 输入框唤起焦点再提交）；连续 5 步主动结束并置 `_va_goal_unconfirmed=True`、如实归档"操作后屏幕始终无变化、主动停止空转"。覆盖 AI 全程 continue 的空转场景，补上原 finish-only 护栏的盲区。
+
+**验证**：py_compile OK；5 块红线哈希逐个不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/c5f7d81b）、`/tmp/check_redline.py` ALL PASS；BUILD SUCCESSFUL（Kotlin 编译通过，ACTION_SET_TEXT/Bundle 新 import 无误）；包内 codexd.py 红线再校验 ALL PASS + py_compile OK；aapt versionCode=169/versionName=6.31.0-inputfix；签名 SHA-256 `10f78c03...`（debug，一致）；整包 MD5 见交付记录；split_v631 分卷合并 MD5 一致。已清理 v6.30 旧包与 split_v630。
+
+**版本号**：168→169，versionName 6.31.0-inputfix。
+**签名**：debug key（10f78c03），需卸载旧版再装（用户已接受）。
+**缓存**：本版未改 system 前缀字节（AGENT_DECIDE_PROMPT 仍 c5f7d81b），命中率不因本版重置；输入通道改动为 Kotlin 层、止损为 Python 本地逻辑，均不进发给模型的字节。
+**待实机验收**：①闲鱼搜"椅子/手机"——text 走 ACTION_SET_TEXT 后屏幕应真正出现"椅子"、读回 verified，不再反复 text 空转；②标准框(蓝心小V)走同一通道无回归；③ACTION_SET_TEXT 未命中时回退 v6.24 PASTE 不误伤；④AI 全程 continue 空转时连续 5 步主动停止、不再烧满 16 步；⑤命中率保持 ~88%、不因本版归零。
+
+## 2026-12-18 12:31 · v6.32.0-inputdiag（纯诊断包：输入框 a11y 节点形态落盘 + 反馈包独立段）
+
+**用户反馈**：v6.31 实机三问题依旧——①每次闲鱼输入完键盘无法呼出像被抢走 ②输入框有遗留文字仍不主动清空 ③空转未解决。上一轮已用反馈包 FILE_1797567013136 逐条对数据坐实：T2/T8 的 do_text 输出均为"已通过剪贴板输入（全选替换）"=ACTION_SET_TEXT 通道没命中、回退 v6.24 PASTE；真正清空旧词的是 T7 点右侧×；空转止损签名判定失效（屏幕一直变）。用户经 AskUserQuestion 选"先出纯诊断包"——不改输入行为/止损，只拿准根因再精准修。
+
+**为何要诊断而非再赌**：ACTION_SET_TEXT 为何没命中，缺实据（反馈包 DeviceCmd 段无节点详情）。用户红线"用代码和数据验证、不接受凭空推测"，故本版只加诊断输出。
+
+**本版改动（纯本地、零 token、不碰 system 前缀、不碰 5 块红线符号、不改输入行为/止损）**：
+1. **PhoneControl.kt 新增 `dumpInputDiag(svc,target)`**：每次 text 动作"输入前"采集当前 a11y 窗口列表（类型/focused/active，直接回答 INPUT_METHOD 键盘窗口是否存在/被抢焦点）+ 疑似输入框节点形态（className/isEditable/isFocused/isVisibleToUser/actionList 动作名/text 原文/中心坐标；疑似判定=editable||有SET_TEXT action||focused||类名含EditText|Input），写入 `filesDir/diag/inputbox_diag.log`。按"=== "分段只留最近 7 次、有界 20KB 不滚雪球。采集失败吞异常、绝不影响输入业务。`executeUnicodeText` 在 svc 判空后调用一次。
+2. **WebConsoleActivity.java exportDebugLog**：`appendConversationTrace(sb)` 之后读取上述诊断文件，逐行保留换行追加【输入框 a11y 诊断（本地采集·零 token·最近 7 次输入）】段；无文件则标注"本次会话未执行 text 动作"。
+
+**关键设计取舍（避免烧 token / 破缓存）**：诊断**不塞 out/error**——codexd.py 失败分支(:5530 `_device_fail_hint(out,err)`)会把 out 写进 history_lines→user_msg，塞诊断会抬高 token。改走独立本地文件，反馈包导出时才读，全程不进任何发给模型的字节。codexd.py 本版**零改动**，5 块红线符号哈希逐个不变、system 前缀字节不变、缓存命中率不受本版影响。
+
+**验证**：红线 5 块哈希全不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/c5f7d81b）、`/tmp/check_redline.py` ALL PASS；py_compile OK；BUILD SUCCESSFUL（首次 Kotlin 报 ACTION_SELECT_ALL 常量在本 API 不存在，删除该 case 用十六进制 fallback 后通过）；包内 codexd.py 红线再校验 ALL PASS + py_compile OK；aapt versionCode=170/versionName=6.32.0-inputdiag；签名 SHA-256 10f78c03...（debug，一致）；整包 MD5 c49be8f6e6a61fb98dc3d44352408bd4；dex 内 `inputbox_diag.log` 路径串存在（诊断代码已打进包）；split_v632 19 片合并 MD5 一致。已清理 v6.31 旧包与 split_v631。
+
+**版本号**：169→170，versionName 6.32.0-inputdiag。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：codexd.py 零改动，system 前缀逐字节不变，命中率不因本版归零。
+**下一步（拿到实据后精准修）**：请用户跑一次闲鱼搜索后导出反馈包，从【输入框 a11y 诊断】段读取：①闲鱼搜索框节点 className/isEditable/actionList 实测值→确认 ACTION_SET_TEXT 该放宽到哪类节点；②INPUT_METHOD 窗口是否存在→确认是否真被 AI 悬浮窗抢焦点；③遗留文字原始 text→确认清空策略。拿到数据后再定输入通道/止损的最终修法。
+
+## 2026-12-18 12:45 · v6.33.0-keyboardfix（键盘被关根治：ACTION_SET_TEXT 读回改重扫，命中后不再注入硬件 keyevent）
+
+**用户反馈**：v6.32 诊断包实机后用户给一手结论"用真实键盘输入后软键盘就被关闭，导致用户点输入框无法弹出键盘"，附反馈包 FILE_1797568717547。AskUserQuestion 三选项，用户选"修读回让 a11y 通道命中（推荐）"。
+
+**诊断数据坐实（v6.32 反馈包，非推测 —— 用户要的数据验证）**：
+- 反馈包 3 个任务（闲鱼搜手机、闲鱼搜玩具车、淘宝搜玩具车）**全部 T5 finish 成功**，输入都落地、命中率 77%/87% 健康、无空转。故本轮唯一稳定复现的问题是"键盘被关闭"，输入落地/空转未复现。
+- 【输入框 a11y 诊断】3 次输入前键盘窗口恒为 `INPUT_METHOD focused=false active=false`——键盘窗口存在但从未激活，证实键盘被关。
+- 输入框节点全部为标准原生：`cls=EditText editable=true focused=true setTextAction=true acts=[...|PASTE|SET_TEXT]`，完全满足 ACTION_SET_TEXT 命中条件；但 do_text 的 out 全是"已通过剪贴板输入（全选替换）"=无障碍通道被跳过。
+- 注意诊断里 FrameLayout @540,1137 与 EditText @475,180 同时 focused=true（vivo/Android16 多窗口焦点特性），不影响：editable() 过滤掉非编辑 FrameLayout，target 正确选到 EditText。
+
+**根因（代码坐实）**：v6.31 的 `trySetTextViaAccessibility`（PhoneControl.kt:489-494）在 `performAction(ACTION_SET_TEXT)` 成功后【复用同一个 AccessibilityNodeInfo】读 `target.info.text`——在 vivo/Android16 上该 node 的 text 是写入前的缓存旧值（诊断 text=<手机>/<安德森插头>），`landed=rb.contains(text)=false` → 误判未命中 → 回退 `input keycombination 113 29; input keyevent 279`（硬件键盘 Ctrl+A+PASTE）→ Android 收到硬件键盘事件判定有物理键盘 → 收起软键盘 → 用户再点输入框弹不出。唯一不关键盘的通道被读回时机 bug 废掉。
+
+**改动（仅 Kotlin PhoneControl.kt，零 token / 不碰 system 前缀 / 不碰 5 红线符号 / 不改输入之外的行为）**：
+- `trySetTextViaAccessibility` 重写读回校验：**performAction 后【重新调用 withAccessibilityNodes 全树扫描】读真实 text（全新节点快照），而不再复用旧 node**。优先聚焦可编辑框、兜底按中心坐标(±28px)匹配同一输入框；轮询最多 4 次×100ms 等 UI 刷新，命中即停。performAction 返回 true 且重扫读回含目标 → 返回 ok=true(method=a11y-set-text) → executeUnicodeText 直接用、跳过剪贴板 PASTE 分支 → **不再注入任何 keyevent，软键盘状态不被破坏**。performAction=false 或重扫仍未落地 → 如实回退 PASTE 兜底。
+- 复用同文件 `dumpInputDiag`（v6.32 加）的 isEditableNode 判定逻辑（内联为局部函数），诊断文件机制不变。
+
+**验证**：红线 5 块哈希全不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/c5f7d81b）、`/tmp/check_redline.py` ALL PASS；py_compile OK；BUILD SUCCESSFUL（Kotlin 编译通过）；包内 codexd.py 红线再校验 ALL PASS + py_compile OK；aapt versionCode=171/versionName=6.33.0-keyboardfix；签名 SHA-256 10f78c03...（debug，一致）；整包 MD5 ea80aa5da49cd1d5b43a2e4057f09d7c；dex 内 `a11y-set-text` 通道串存在；split_v633 19 片合并 MD5 一致。已清理 v6.32 旧包与 split_v632。
+
+**版本号**：170→171，versionName 6.33.0-keyboardfix。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：codexd.py 本版零改动，system 前缀逐字节不变，命中率不因本版归零。
+**待实机验收**：①闲鱼/淘宝/标准框输入后【输入框 a11y 诊断】里 text 落地、do_text out 变"已通过无障碍 ACTION_SET_TEXT 输入"、不再走 PASTE；②输入完成后软键盘保持可用（不再 focused=false active=false），或用户点输入框能正常唤起；③读回确未落地时才回退 PASTE（自绘/Flutter 框兜底不误伤）；④命中率保持 ~80%、不归零。若 a11y 通道仍被跳过，反馈包诊断段会显示 performAction 返回值与重扫读回值，下版可精准定夺。
+
+## 2026-12-18 13:24 · v6.34.0-diagfull（诊断完整反馈包 + 开关按钮：user 原文不截断导出，可逐字重放测服务端耗时）
+
+**用户反馈链**：用户问"社区输入方案是不是不能用"→用 v6.33 反馈包 FILE_1797569772056 逐条证伪：两次 do_text 均走 ACTION_SET_TEXT、输入落地、遗留文字被替换、键盘唤起已恢复正常，社区方案生效应保留。用户转问"底部日志一直思考中很久是不是卡住"→诊断确认非卡死：看门狗每3s推进度，18s 两轮（淘宝决策轮3/6）最终成功出决策、任务 T8 finish、命中率71.6%/83.1% 健康；唯一失败是闲鱼 T4 网络预检8s快速失败。用户要"18秒那轮对话原文去实测"——但反馈包导出逻辑(:1947)把每轮 user 观察截断到220字（逐行验证 len=221），拿不到完整原文。用户要求"出诊断版 + 增加诊断反馈包开关按钮"。
+
+**本版改动（仅 Java + 前端 HTML，codexd.py 零改动、5 红线符号哈希全不变、system 前缀逐字节不变、零 token 影响）**：
+1. **开关（默认关）**：WebConsoleActivity 新增 `KEY_DIAG_FULL="diag_full_export"`（SharedPreferences，默认 false）+ NativeBridge 的 `getDiagFull()/setDiagFull(boolean)` JS 接口（绑定为 CXNative）。前端 device.html 历史面板新增按钮 `btnDiagFull`「诊断完整反馈：开/关」，复用 dbgOn/dbgOff 样式，仿 getDebugRecord 模式。
+2. **导出如实标注**：`appendConversationTrace` 头部按开关输出"观察模式：【诊断完整·user 原文未截断】"或"摘要（220字）"；每轮渲染时若开关开，`观察【完整原文·未截断】`整段输出 `va_trace[i].user`（原本截 220 字），可直接逐字复制重放测服务端耗时。
+3. **数据源**：完整 `_obs_user` 本就在后端落盘的 `rec.va_trace[].user`，只是 Java 导出时截断——本版仅取消截断，不改后端写入、不碰 system 前缀。默认关，避免反馈包膨胀/泄敏。
+
+**红线安全**：codexd.py 零改动，5 块符号哈希 b015910e/28c7ce1d/c1b117e9/e0ef5eda/c5f7d81b 全不变，system 前缀逐字节不变，缓存命中率不因本版归零。改 Java 导出 + device.html UI，均不进发给模型的字节。
+
+**验证**：`/tmp/check_redline.py` ALL PASS；py_compile OK；BUILD SUCCESSFUL（Java/NativeBridge 编译通过）；包内 codexd.py 红线 ALL PASS + py_compile OK；aapt versionCode=172/versionName=6.34.0-diagfull；签名 SHA-256 10f78c03...（debug，一致）；整包 MD5 328bd418044536ebd397588fa90481c9；dex 内 `getDiagFull`/`diag_full_export` 串、device.html 内 `btnDiagFull` 落点确认；split_v634 19 片合并 MD5 一致。已清理 v6.33 旧包与 split_v633。
+
+**版本号**：171→172，versionName 6.34.0-diagfull。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：codexd.py 零改动，system 前缀逐字节不变，命中率不因本版归零。
+**用法**：历史面板（导出调试反馈旁）点「诊断完整反馈」切到"开"→跑一次会触发18秒等待的任务→导出反馈包，观察段显示【完整原文·未截断】，逐字复制那一轮 user 原文 + 对应 system 前缀，即可离线重放打 API 测真实耗时。默认关，测完记得关回，避免反馈包过大/含屏内容泄敏。

@@ -165,6 +165,8 @@ class WebAiChatWindow(
         // 让 WebView 输入框可聚焦、可弹 IME
         s.javaScriptCanOpenWindowsAutomatically = false
         w.addJavascriptInterface(WebBridge(), "CXNative")
+        // v6.21: 手机控制桥——浮窗里的页面同样调 window.CXPhoneBridge.*，补注入。
+        runCatching { w.addJavascriptInterface(PhoneBridge(ctx.applicationContext), "CXPhoneBridge") }
         w.setWebViewClient(object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
                 val u = runCatching { Uri.parse(url) }.getOrNull()
