@@ -137,6 +137,31 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
                 Log.e(TAG, "refreshGestureStrip error", e)
             }
         }
+
+        /** v6.58: 手动编程——显示滚动录制球并开始录制（供前端 CXNative 调用）。 */
+        @JvmStatic
+        fun startGestureRecord(title: String) {
+            try { ru.queuejw.lumetro.web.GestureRecorder.startFromUi(title) }
+            catch (e: Exception) { Log.e(TAG, "startGestureRecord error", e) }
+        }
+
+        /** v6.58: 前端再次点击——结束录制或开始。 */
+        @JvmStatic
+        fun toggleGestureRecord() {
+            try { ru.queuejw.lumetro.web.GestureRecorder.toggleFromUi() }
+            catch (e: Exception) { Log.e(TAG, "toggleGestureRecord error", e) }
+        }
+
+        @JvmStatic
+        fun isGestureRecording(): Boolean =
+            try { ru.queuejw.lumetro.web.GestureRecorder.isRecording() } catch (e: Exception) { false }
+
+        /** v6.58: 注册录制结束回调（前端刷新快捷栏/提示）。 */
+        @JvmStatic
+        fun setGestureRecordCallback(cb: ru.queuejw.lumetro.web.GestureRecorder.FinishCallback?) {
+            try { ru.queuejw.lumetro.web.GestureRecorder.finishCallback = cb }
+            catch (e: Exception) { Log.e(TAG, "setGestureRecordCallback error", e) }
+        }
     }
 
     private var receiver: BroadcastReceiver? = null
@@ -262,6 +287,10 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
             setupAppReceiver()
             screenContentController = ScreenContentController(this)
 
+            // v6.58: 手动编程录制器挂到本服务（悬浮球 + onTouchEvent 采集）
+            try { ru.queuejw.lumetro.web.GestureRecorder.attach(this) }
+            catch (e: Exception) { Log.e(TAG, "GestureRecorder.attach error", e) }
+
         } catch (e: Exception) {
             Log.e(TAG, "onServiceConnected error", e)
         }
@@ -289,6 +318,9 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
                             lastPackage = packageName
                             updateForegroundApp(packageName)
                             checkFullscreenState(packageName)
+                            // v6.58: 手动编程录制——记录启动应用步骤
+                            try { ru.queuejw.lumetro.web.GestureRecorder.onForegroundPackage(packageName) }
+                            catch (e: Exception) {}
                         }
                     } catch (e: Exception) {
                         Log.e(TAG, "Window state changed error", e)
@@ -437,6 +469,7 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
     }
 
     override fun onDestroy() {
+        try { ru.queuejw.lumetro.web.GestureRecorder.detach() } catch (e: Exception) {}
         inspireFloating?.destroy()
         inspireFloating = null
         serviceJob.cancel()

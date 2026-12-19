@@ -4382,3 +4382,33 @@ v6.25 反馈包任务2 闲鱼搜"手机"跑 12 轮、input=71789、全价 10221�
 **缓存**：零归零。
 **交付**：Lumetro-v6.57.0-taskreplay.apk（裸 apk，解压即装，不套 zip）。
 **待实机验收**：①任务归档条目点按无回放、无重命名入口，仅收藏/审查/删除；②收藏至快捷栏后从快捷列表点按可回放；③回放过程工作台显示"回放中"指示器与逐步正文，点指示器可打断（当前步跑完即停、toast 显示"已由用户打断"）；④任务经验在侧边栏内折叠展开/收起正常、无独立弹窗；⑤清空经验需过两次 confirm；⑥搜索/发送/播放/导出等既有功能零回归。
+
+## 2026-12-19 22:37 · v6.58.0-manualrec（手动编程：录制悬浮球+getevent手势采集，归档快捷列表可微调）
+
+**用户诉求**：①任务记录页移除「流程审查」；②归档条目移除日期时间；③历史记录按钮旁加「手动编程」按钮，点击出录制悬浮球并开始录制，录制含启动应用/点击/输入/滑动/长按/长按拖动/双指/三指等；④再次点悬浮球结束，整个流程归档到快捷列表且支持快捷内微调。另要求在改代码前先把 v6.53–v6.57 推 GitHub（已完成：本地提交 7d7dee1，远端 main 同步成功）。
+
+**两项决策（用户 declined 选择题，按推荐默认）**：输入采集=录时弹框填（回放走 text 动作精确还原）；多指=先记录+回放降级为单指滑动/跳过（保证主体不卡死）。
+
+**平台约束（代码实证）**：
+- AccessibilityService 无 onTouchEvent 回调（javap android.jar 确认只有 GESTURE_* 常量），全屏 overlay 又会吞用户操作——两者都不能做无干扰的原始手势录制。
+- 唯一可行通道：Shizuku `newProcess` 反射执行 `getevent -l`，流式读 /dev/input 的 ABS_MT_* 轨迹（项目已有 root-like Shizuku，PhoneControl 同款反射）。
+
+**改动（纯 native + 前端，不碰 codexd.py/五符号/system 前缀，缓存零归零）**：
+1. 前端 device.html：归档去 🔍 流程审查按钮（reviewArchivedTask 残留 0）；条目 meta 去日期时间；历史记录按钮旁加「手动编程」按钮 `#btnManualProg`（复用 i-guide 图标）；点击调 `CXNative.startGestureRecord()/toggleGestureRecord()/isGestureRecording()`，原生结束回调 `window.__cxRecordDone(cnt)` 复位按钮态并刷新面板。
+2. 新增 `GestureRecorder.kt`（web 包 object，由无障碍服务持有）：TYPE_ACCESSIBILITY_OVERLAY 悬浮球（点击开/停、可拖动、长按插入文字）；归档复用 TaskReplayStore.add + packForShortcut + KeyboardKeyBindings.addFree(AI_TASK)，自包含、可在快捷列表微调；FinishCallback 单方法接口供 Java 回调。
+3. 新增 `TouchTraceReader.kt`：Shizuku getevent 读触摸屏设备（getevent -il 解析 ABS_MT_POSITION_X/Y 的 max 归一化到屏幕分辨率），slot 追踪 BTN_TOUCH/TRACKING_ID/ABS_MT_POSITION，抬起时汇总识别 tap/swipe/longpress/longdrag/双指/三指→stepsJson；过滤悬浮球区域触摸。
+4. SidebarAccessibilityService：companion @JvmStatic 暴露 start/toggle/isRecording/setCallback 供 CXNative；onServiceConnected attach、onDestroy detach；TYPE_WINDOW_STATE_CHANGED 包名变化转发给录制器记 openapp。
+5. WebConsoleActivity NativeBridge：加 3 个 @JavascriptInterface（startGestureRecord/toggleGestureRecord/isGestureRecording）+ 注册结束回调刷新快捷栏。
+
+**已知限制（待实机确认）**：getevent 坐标归一依赖设备 ABS_MT range（getevent -il 解析 max）；BTN_TOUCH 抬起 finalize（绝大多数机型有；个别纯 TRACKING_ID 协议机型可能不触发）；双指/三指回放降级单指。若某机型 getevent 无权限或无 BTN_TOUCH，将记录不到手势（悬浮球仍可开停、文字/包名步骤仍可用）——不崩、不影响既有功能。
+
+**红线/缓存**：codexd.py MD5 a5680a0d 与 v6.52–v6.57 完全一致（byte 级相同⇒五符号与 4599 字节 system 前缀逐字节不变⇒红线 ALL PASS）；录制产物走既有 FlowRunner→DeviceBridge→PhoneControl 白名单，不发模型、零 token；悬浮球/getevent 全本地。
+
+**验证**：BUILD SUCCESSFUL（默认 debug 签名，仅 deprecation 警告）；aapt versionCode=196/versionName=6.58.0-manualrec；签名 SHA-256 10f78c03...（一致）；包内 device.html MD5 0f3c6f96 与源码一致、含手动编程标记、流程审查残留 0；包内 codexd.py MD5 a5680a0d 与源码一致；classes13.dex 含 TouchTraceReader/GestureRecorder；JS node --check OK；py_compile OK；整包 MD5 13bfec708b8699afdb7befc1cb35679f。
+
+**版本号**：195→196，versionName 6.58.0-manualrec。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：零归零。
+**交付**：Lumetro-v6.58.0-manualrec.apk（裸 apk，解压即装，不套 zip）；旧 v6.57 apk 已清理。
+**GitHub**：改动前已推 v6.53–v6.57（7d7dee1）；本版 v6.58 尚未提交/推送（如需入库另行 commit+push）。
+**待实机验收**：①点「历史记录」旁「手动编程」出录制悬浮球、开始录制；②正常操作手机（启动应用/点击/输入(长按球)/滑动/长按/拖动/多指）后点悬浮球结束，流程归档到快捷列表；③快捷列表点按可回放、长按可微调步骤；④任务归档无「流程审查」、条目无日期时间；⑤搜索/发送/回放既有功能零回归；⑥重点确认 getevent 在本机（vivo）能读到触摸、坐标正确、多指识别生效。

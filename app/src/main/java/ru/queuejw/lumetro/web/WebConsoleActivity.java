@@ -1013,6 +1013,16 @@ public class WebConsoleActivity extends Activity {
             s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         }
         w.addJavascriptInterface(new NativeBridge(), "CXNative");
+        // v6.58: 手动编程录制结束回调——刷新快捷栏 + 通知前端同步按钮态。
+        try {
+            ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService.setGestureRecordCallback(
+                (cnt, recTitle) -> ui.post(() -> {
+                    try { if (searchPanel != null) searchPanel.renderShortcuts(); } catch (Throwable ignored) {}
+                    try { w.evaluateJavascript("window.__cxRecordDone&&window.__cxRecordDone(" + cnt + ")", null); }
+                    catch (Throwable ignored) {}
+                })
+            );
+        } catch (Throwable ignored) {}
         // v6.21: 手机控制桥——前端四个页面调 window.CXPhoneBridge.*，此前 native
         // 从未注入该对象，导致"无法授权/不是手机端"。接到 PhoneControl 现成能力。
         try {
@@ -1273,6 +1283,33 @@ public class WebConsoleActivity extends Activity {
         public void resetPowerBaseline() {
             try { PowerBaseline.get().reset(WebConsoleActivity.this); }
             catch (Throwable ignored) { }
+        }
+
+        /** v6.58: 手动编程——显示录制悬浮球并开始录制（纯本地零 token）。 */
+        @JavascriptInterface
+        public void startGestureRecord() {
+            ui.post(() -> {
+                try {
+                    ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService.startGestureRecord("手动编程");
+                    Toast.makeText(WebConsoleActivity.this, "已开始录制：正常操作手机，点悬浮球结束", Toast.LENGTH_SHORT).show();
+                } catch (Throwable t) { Toast.makeText(WebConsoleActivity.this, "无法开始录制：" + t.getMessage(), Toast.LENGTH_SHORT).show(); }
+            });
+        }
+
+        /** v6.58: 手动编程——再次点击：结束录制并归档，或开始。 */
+        @JavascriptInterface
+        public void toggleGestureRecord() {
+            ui.post(() -> {
+                try { ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService.toggleGestureRecord(); }
+                catch (Throwable t) { Toast.makeText(WebConsoleActivity.this, "录制操作失败：" + t.getMessage(), Toast.LENGTH_SHORT).show(); }
+            });
+        }
+
+        /** v6.58: 查询录制状态，供前端按钮态同步。 */
+        @JavascriptInterface
+        public boolean isGestureRecording() {
+            try { return ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService.isGestureRecording(); }
+            catch (Throwable t) { return false; }
         }
 
         /* ===== v6.1.2: 手机控制任务草稿桥——供紧急刹车(native stopWebJob，前端收不到 end)兜底归档失败记录 ===== */

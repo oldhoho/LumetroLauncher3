@@ -1005,7 +1005,8 @@ svg{display:block;flex-shrink:0}
               <div class="toggles">
                 <button class="toggle on" id="tglThink"><svg class="ic"><use href="#i-think"/></svg>深度思考</button>
                 <button class="toggle" id="tglSearch"><svg class="ic"><use href="#i-search"/></svg>联网搜索</button>
-                <button class="toggle" id="btnHist" title="历史任务记录（本地归档，可回放/审查/删除）"><svg class="ic"><use href="#i-sessions"/></svg>历史记录</button>
+                <button class="toggle" id="btnHist" title="历史任务记录（本地归档，收藏后可回放/删除）"><svg class="ic"><use href="#i-sessions"/></svg>历史记录</button>
+                <button class="toggle" id="btnManualProg" title="手动编程：录制悬浮球，录完归档到快捷列表，可在快捷列表微调"><svg class="ic"><use href="#i-guide"/></svg>手动编程</button>
               </div>
               <span class="runMeter" id="runMeter" title="本次运行的实时用量与工具步数">
                 <span id="rmTime">0s</span> · <span id="rmSteps">0 步</span> · <b id="rmTok">0</b> tok
@@ -2093,10 +2094,10 @@ function renderHistoryPanel(){
     var isFail=(histActiveTab==="fail");
     var row=document.createElement("div"); row.className="histItem"+(isFail?" fail":"");
     var title=t.title||"任务";
-    var when=""; try{ when=new Date(t.ts).toLocaleString(); }catch(e){}
     var txt=document.createElement("div"); txt.className="ht"; txt.textContent=title;
     var meta=document.createElement("div"); meta.className="hm";
-    meta.textContent=(when?when+" · ":"")+((t.steps||0)+" 步")+(isFail?(" · 失败："+(t.reason||"未知")):" · 收藏后从快捷列表回放");
+    /* v6.58: 移除日期时间显示 */
+    meta.textContent=((t.steps||0)+" 步")+(isFail?(" · 失败："+(t.reason||"未知")):" · 收藏后从快捷列表回放");
     var ops=document.createElement("div"); ops.className="hops";
     function mkOp(label,title,fn){
       var b=document.createElement("button"); b.type="button"; b.textContent=label; b.title=title;
@@ -2117,9 +2118,7 @@ function renderHistoryPanel(){
       ops.appendChild(mkOp("⭐","收藏至快捷栏（收藏后从快捷列表点按回放）",function(){
         if(window.CXNative&&CXNative.favoriteArchivedTask) CXNative.favoriteArchivedTask(t.id);
       }));
-      ops.appendChild(mkOp("🔍","流程审查（手动调整步骤）",function(){
-        if(window.CXNative&&CXNative.reviewArchivedTask) CXNative.reviewArchivedTask(t.id);
-      }));
+      /* v6.58: 流程审查入口移除——步骤微调统一在快捷列表内进行 */
       ops.appendChild(mkOp("🗑","删除",function(){
         if(confirm("删除历史任务「"+title+"」？此操作不可撤销。")){
           if(window.CXNative&&CXNative.removeArchivedTask) CXNative.removeArchivedTask(t.id);
@@ -2147,6 +2146,20 @@ window.__cxFailDirty=function(){
 };
 function bindHistoryPanel(){
   var b=$("btnHist"); if(b) b.onclick=openHistoryPanel;
+  /* v6.58: 手动编程——点按钮开始录制；再点结束（悬浮球也可点/长按） */
+  var mp=$("btnManualProg");
+  if(mp) mp.onclick=function(){
+    if(!window.CXNative||!CXNative.toggleGestureRecord){ toast("当前入口不支持录制"); return; }
+    var on=false; try{ on=CXNative.isGestureRecording&&CXNative.isGestureRecording(); }catch(e){}
+    if(on){ CXNative.toggleGestureRecord(); toast("正在结束录制…"); }
+    else { if(CXNative.startGestureRecord) CXNative.startGestureRecord(); mp.classList.add("on"); toast("录制中：点悬浮球结束，长按加输入"); }
+  };
+  /* 原生录制结束时回调：复位按钮态并刷新面板 */
+  window.__cxRecordDone=function(cnt){
+    var el=$("btnManualProg"); if(el) el.classList.remove("on");
+    if(cnt>0 && typeof toast==="function") toast("已归档 "+cnt+" 步到快捷列表");
+    var p=$("histPanel"); if(p&&p.classList.contains("open")) renderHistoryPanel();
+  };
   var c=$("histClose"); if(c) c.onclick=closeHistoryPanel;
   var td=$("histTabDone"), tf=$("histTabFail");
   if(td) td.onclick=function(){ histActiveTab="done"; renderHistoryPanel(); };

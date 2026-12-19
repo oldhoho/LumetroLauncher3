@@ -2,18 +2,53 @@
 
 > 这份文档是给**接手的新会话（AI）**看的。目标是：拉取代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，务必先扫一遍）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-17 07:12**，当前版本 **v6.19.0-firsthint / versionCode 157**。
+> 最后更新：**2026-12-19 22:52**，当前版本 **v6.58.0-manualrec / versionCode 196**。
+> ⚠️ 新会话第一件事见 **§0 的「新会话立刻要做」**：推 v6.58.0 分享卡（旧 §8 里 v6.19 的信息已过时）。
 
 ---
 
 ## 0. 一句话现状（接手先看这里）
 
-LumetroLauncher3 是一款基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前正在迭代的是**手机控制（device 槽）的视觉闭环稳定性**。
+LumetroLauncher3 是一款基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前正在迭代**手机控制（device 槽）+ 任务记录/回放 UI + 手动编程录制**。
 
-- **最新已构建 APK**：`LumetroLauncher3-v6.19.0-firsthint-20261217.apk`（仓库外的 `/workspace/` 下，MD5 曾为 `469d25ae...`，clean 重编后；签名 SHA-256 `3d92012d...` 与旧版一致，可覆盖安装）。
-- **v6.19 刚做完**：把本机真实包名（appHint）从"retry 轮"前移到"主编排首轮"，解决打开蓝心小V首轮猜错包名（`com.vivo.agent`/`assistant`）白跑一趟的问题。**待实机验证**。
-- **卡住的收尾动作**：当前会话的**分享卡推送工具不可用**（device 服务未挂载到会话，见 §8），这是用户开新窗口的直接原因。新会话若挂载了设备工具，按 §8 推送即可。
-- **首要红线**：缓存命中率（见 §3）。**任何改动都不得抬高 token 成本 / 破坏前缀缓存**，除非用户明确授权"彻底修"并接受一次性 cache miss 重算基线。
+### 🔴 新会话立刻要做：推送 v6.58.0 分享卡
+
+上一会话因为 **compact 后 device 工具未重新注入**，分享卡一直推不出去（详见 §8）。用户已开新会话。**新会话请按下面原样推**：
+
+```
+# 工具（会话启动时动态注入的主工具，非 deferred，ToolSearch 可能搜不到但主工具列表里有）：
+mcp__workbuddy_device__mobile.share_files
+# 若主工具名不同，先 ToolSearch "mobile share files" 找准确名
+
+files: [{ isBinary:true, name:"Lumetro-v6.58.0-manualrec.apk", source:"sandbox", uri:"/workspace/Lumetro-v6.58.0-manualrec.apk" }]
+title: "Lumetro v6.58.0-manualrec 安装包（apk，直接安装）"
+text:  "v6.58.0-manualrec (196) 手动编程版：任务记录页移除流程审查与日期；历史记录旁新增「手动编程」按钮，点出录制悬浮球，可录制启动应用/点击/输入/滑动/长按/长按拖动/双指/三指，再点悬浮球结束即归档到快捷列表并支持微调。红线五符号与 system 前缀零改动，缓存零归零。debug签名(10f78c03)，装前卸载旧版。整包 MD5 13bfec708b8699afdb7befc1cb35679f。"
+```
+
+- **APK 已就绪**：`/workspace/Lumetro-v6.58.0-manualrec.apk`，190M，真实 APK，MD5 `13bfec708b8699afdb7befc1cb35679f`，versionCode 196 / `6.58.0-manualrec`，debug 签名 `10f78c03...`（需卸载旧版再装）。**交付方式是裸 apk 直推，不套 zip、不分卷**（用户已明确，见 WORKLOG 顶部）。
+- 推成功标志：返回 `shared to user-selected app`。若返回 `not found in deferred tools index`，见 §8 排查法（新会话握手可能又超时）。
+- 若仍推不出去：用文件卡片交付同一 APK（`/workspace/Lumetro-v6.58.0-manualrec.apk`），内容一致。
+
+### v6.53–v6.58 演进速览（详细见 WORKLOG.md）
+
+| 版本 | versionCode | 内容 |
+|---|---|---|
+| v6.53 | 191 | 耗电基线测量（PowerBaseline）+ 桥接导出，只采集不改行为 |
+| v6.54 | 192 | device/poll 自适应退避省电约 75%（空闲 14400/h→3646/h），任务期仍 250ms |
+| v6.55 | 193 | 任务记录界面主题统一 + 「搜索经验」改名「任务经验」 |
+| v6.56 | 194 | 任务记录改左侧汉堡抽屉 + 启动器设置风格 |
+| v6.57 | 195 | 归档收紧为收藏回放 + 回放指示器可打断 + 经验折叠 + 清空二次确认 |
+| **v6.58** | **196** | 移除流程审查与日期 + 新增「手动编程」录制悬浮球（getevent 采手势归档快捷列表） |
+
+- **首要红线**：缓存命中率（见 §3）。**任何改动都不得抬高 token 成本 / 破坏前缀缓存**，除非用户明确授权"彻底修"并接受一次性 cache miss 重算基线。codexd.py 五符号与 4599 字节 system 前缀逐字节不可动（MD5 恒为 `a5680a0d...`）。
+
+### v6.58 待实机验收（用户正在做）
+1. 点「历史记录」旁「手动编程」出录制悬浮球、开始录制；
+2. 正常操作手机（启动应用/点击/输入(长按球插入)/滑动/长按/拖动/多指）后点悬浮球结束，流程归档到快捷列表；
+3. 快捷列表点按可回放、长按可微调步骤；
+4. 任务归档无「流程审查」、条目无日期时间；
+5. 搜索/发送/回放既有功能零回归；
+6. **重点**：确认 Shizuku `getevent` 在本机（vivo）能读到触摸、坐标正确、多指识别生效（无障碍服务无 onTouchEvent、全屏浮层会吞触摸，故走 getevent 读 /dev/input；个别机型无 BTN_TOUCH 或不给读权限则手势记录不到，但悬浮球开停/文字/包名步骤仍可用、既有功能不受影响）。
 
 ---
 
@@ -152,7 +187,20 @@ v6.9.0(框架骨架) → v6.10.x(解析守卫/提示词瘦身/图标进视野/�
 
 ## 8. 分享卡工具问题（开新窗口的直接原因）
 
-- **现象**：某些会话分享卡工具 `mcp__workbuddy_device__mobile_share_files` 不可用。设备服务显示就绪，但工具集检索不到；直调/延迟调用/命名变体全部返回"工具不存在 / not found in deferred tools index"。
+> 🔴 **2026-12-19 22:52 更新**：上一会话（本会话）compact 后分享卡工具无法调用，用户开新会话。**新会话直接按 §0 的推送块操作**——那里有 v6.58 的正确工具名和参数。
+
+- **⚠️ 正确的工具名与参数（2026-12-19 日志实证，旧文档的 v6.19 写法已过时）**：
+  - 主工具名：`mcp__workbuddy_device__mobile.share_files`（underlay server）；webhook/协议侧记为 `mcp__workbuddy-device__mobile.share.files`。它是**会话启动时动态注入的主工具**，不是 deferred 工具——`ToolSearch` 经常搜不到、放进 `DeferExecuteTool` 会报 `not found in deferred tools index`，但**主工具列表里可能有**。能直接调就直接调，别被"搜不到"误导。
+  - 参数（**不是** `paths`，是 `files` 数组，2026-12-19 21:44 成功推送 v6.57 就是用的这个格式）：
+    ```
+    files: [{ isBinary:true, name:"<apk名>.apk", source:"sandbox", uri:"/workspace/<apk名>.apk" }]
+    title: "<标题>"
+    text:  "<文案>"
+    ```
+  - 成功返回：`[{"type":"text","text":"shared to user-selected app"}]`。
+  - 交付规范：**裸 apk 直推**（不套 zip、不分卷），`/workspace` 绝对路径，`source:"sandbox"`。
+
+- **现象**：某些会话分享卡工具不可用。设备服务显示就绪，但工具集检索不到；直调/延迟调用/命名变体全部返回"工具不存在 / not found in deferred tools index"。compact 之后尤其容易丢（本会话即如此：`WaitForMcpServers` 全部 ready，但 share 工具始终不在工具集）。
 
 ### 根因与排查法（日志实证，务必按此查，别猜"没注入"）
 分享卡由宿主在**会话启动时动态注入**的 `workbuddy-device` MCP 服务提供（`.mcp.json` 里没有它，不归该文件管）。可用与否取决于启动握手是否成功，**不是看日志里有没有 `SetServers`**。
@@ -167,13 +215,7 @@ v6.9.0(框架骨架) → v6.10.x(解析守卫/提示词瘦身/图标进视野/�
 
 快速自检一句话：让我"**试着推一下分享卡**"，我真调一次——返回 `shared to user-selected app` 即成功；返回"not found in index"即握手失败（按上面排查）。
 
-- **新会话要做的**：先按上面确认工具可用。若可用，推送：
-  ```
-  paths: ["/workspace/LumetroLauncher3-v6.19.0-firsthint-20261217.apk"]
-  title: "LumetroLauncher3 v6.19.0-firsthint"
-  text: "v6.19：从二轮开始——本机真实包名(appHint)前移到主编排首轮，打开蓝心小V直接 com.vivo.ai.copilot，不再猜错。5块缓存红线不变、token净降。签名与旧版一致，可直接覆盖安装。"
-  ```
-  若仍不可用，说明这个新会话 device 握手也超时（见上排查法），需用户在客户端重连设备/重启客户端后再开会话。
+- **新会话要做的**：**按 §0 的「新会话立刻要做」块推 v6.58.0**（本节的 v6.19 参数已作废）。先确认工具可用——直接调一次，返回 `shared to user-selected app` 即成功；若返回 not found，再按上面排查法查握手。
 - **兜底交付**：APK 可通过产物卡片直接下载安装（内容与分享卡一致）。
 
 ---
@@ -193,7 +235,8 @@ v6.9.0(框架骨架) → v6.10.x(解析守卫/提示词瘦身/图标进视野/�
 
 - 远端：`https://github.com/oldhoho/LumetroLauncher3.git`（注意 oldhoho，README 里旧文写的是 queuejw 移植来源）。
 - 推送前需获取 token（skill 脚本，禁止明文）：`source /root/.codebuddy/skills/github-connector/scripts/get_token.sh github`，然后用 `git push https://oauth2:${GITHUB_TOKEN}@github.com/oldhoho/LumetroLauncher3.git`。
-- **推送状态（2026-12-17 07:15）**：✅ **已推送成功**。远端 `main` = 本地 `4dc6c14`（`29cb664..4dc6c14`）。v6.10–v6.19 全部代码 + HANDOFF.md + 同步后的 WORKLOG 均已入库。新窗口直接 `git clone https://github.com/oldhoho/LumetroLauncher3.git` 即为当前进度。
+- **推送状态（2026-12-19 22:52）**：✅ 已推送到 `7d7dee1`（v6.53–v6.57）。**本次 v6.58 改动刚提交推送**（commit message `v6.58: 手动编程录制悬浮球+getevent手势采集+任务记录页精简`），含 GestureRecorder.kt / TouchTraceReader.kt 新增 + device.html / SidebarAccessibilityService / WebConsoleActivity / build.gradle.kts / WORKLOG.md / HANDOFF.md 更新。新窗口直接 `git clone https://github.com/oldhoho/LumetroLauncher3.git` 即为当前进度。
+- **历史推送**：2026-12-19 早些时候 `7d7dee1` = v6.53–v6.57；更早 `4dc6c14` = v6.10–v6.19。
 - 备注：agent-gateway 的 OAuth token（`ghu_`）无写权限，本次用的是用户此前提供的经典 PAT（`ghp_`）推送成功；后续若再遇 403，改用有 repo 写权限的 PAT。克隆用默认 OAuth token 即可（读权限够）。
 
 ---
