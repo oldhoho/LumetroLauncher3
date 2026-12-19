@@ -271,6 +271,7 @@ public class BackendService extends Service {
                 wake.setReferenceCounted(false);
             }
             wake.acquire(10 * 60 * 1000L);
+            PowerBaseline.get().markWake(this); // 耗电基线：记录 PARTIAL_WAKE_LOCK acquire
             new Thread(this::boot, "cx-boot").start();
         } catch (Throwable t) {
             starting = false;
@@ -290,6 +291,7 @@ public class BackendService extends Service {
                 } catch (InterruptedException e) {
                     break;
                 }
+                PowerBaseline.get().incGuardTick(); // 耗电基线：guard 每轮唤醒计数
                 if (userStopped) continue;
                 // Renew the wake lock periodically with a bounded timeout so a
                 // leaked, never-released lock cannot pin the device awake.
@@ -297,7 +299,10 @@ public class BackendService extends Service {
                     nextWake = System.currentTimeMillis() + 60000;
                     PowerManager.WakeLock wl = wake;
                     if (wl != null) {
-                        try { wl.acquire(2 * 60 * 1000L); } catch (Exception ignored) { }
+                        try {
+                            wl.acquire(2 * 60 * 1000L);
+                            PowerBaseline.get().markWake(BackendService.this); // 耗电基线：续锁计数
+                        } catch (Exception ignored) { }
                     }
                 }
                 Process p = proc;
@@ -308,8 +313,15 @@ public class BackendService extends Service {
                     if (System.currentTimeMillis() - lastBootStart < 8000) continue;
                     log("[guard] backend down (alive=" + alive + "), restarting");
                     if (p != null) {
-                        try { p.destroy(); } catch (Exception ignored) { }
+                        // v6.42: destroy() only signals the proot parent; the codexd
+                        // child it exec'd can survive and keep 8123 bound, so the
+                        // next bind() fails with EADDRINUSE -> exit(1) -> guard loop.
+                        // Force-kill the parent, then wait for the port to actually
+                        // free before booting a replacement.
+                        try { p.destroyForcibly(); } catch (Exception ignored) { }
                     }
+                    boolean freed = waitPortFree(8123, 6000);
+                    log("[guard] port 8123 " + (freed ? "free, restarting" : "still busy, restarting anyway"));
                     DevicePump.stop();
                     stateFile(this).delete();
                     starting = true;
@@ -629,6 +641,31 @@ public class BackendService extends Service {
         }
     }
 
+    /** Poll until a loopback TCP port is FREE (nothing listening) or timeout.
+     *  Used before a guard restart so a stale codexd child cannot hold 8123 and
+     *  make the replacement bind() fail with EADDRINUSE. */
+    private static boolean waitPortFree(int port, int timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            java.net.Socket s = new java.net.Socket();
+            try {
+                s.connect(new java.net.InetSocketAddress("127.0.0.1", port), 300);
+                // Still someone listening -- wait and retry.
+            } catch (IOException free) {
+                return true;  // connection refused => port is free
+            } finally {
+                try { s.close(); } catch (IOException ignored) { }
+            }
+            try {
+                Thread.sleep(250);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
+    }
+
     /** Poll a loopback TCP port until it accepts a connection or timeout. */
     private static boolean awaitPort(int port, int timeoutMs) {
         long deadline = System.currentTimeMillis() + timeoutMs;
@@ -753,13 +790,28 @@ public class BackendService extends Service {
         }
 
         private void loop() {
+            // v6.54: 自适应退避省电。基线实测 device/poll 219 次/分几乎全是空闲空转
+            // （每次都是一次 HTTP 往返 + JSON 解析，唤醒 CPU/proot 后端）。改为：
+            //   有任务 -> 立即 250ms + continue 连查（视觉闭环响应零变化）；
+            //   拿到任务后 15s 活跃窗口内保持 250ms（闭环逐动作提交，手感零影响）；
+            //   超窗口且持续空 poll -> 250/500/1000ms 逐步退避，上限 1000ms。
+            // 最坏情况：久置后新任务首步最多等 1s 拾取，之后立即恢复 250ms 连查。
+            // 纯原生改动，不碰 codexd.py/后端提示词/缓存前缀/五符号红线。
+            final long FAST_MS = 250;
+            final long IDLE_MAX_MS = 1000;       // 空闲上限：219 -> 约 60 次/分，省 73%
+            final long ACTIVE_WINDOW_MS = 15000; // 拿到任务后 15s 内保持快轮询，闭环手感零影响
+            long gap = FAST_MS;
+            long lastTaskMs = System.currentTimeMillis();
             while (running) {
+                boolean gotTask = false;
                 try {
+                    PowerBaseline.get().incDevicePoll(); // 耗电基线：device/poll 轮询计数
                     String resp = post("/api/device/poll", "{}");
                     if (resp != null) {
                         org.json.JSONObject jo = new org.json.JSONObject(resp);
                         Object taskObj = jo.opt("task");
                         if (taskObj instanceof org.json.JSONObject) {
+                            gotTask = true;
                             org.json.JSONObject task = (org.json.JSONObject) taskObj;
                             String id = task.optString("id", "");
                             String action = task.optString("action", "");
@@ -783,20 +835,25 @@ public class BackendService extends Service {
                                 } catch (Throwable ignored) {}
                                 post("/api/device/finish", done.toString());
                             }
+                            gap = FAST_MS; // 有任务立即恢复快轮询
+                            lastTaskMs = System.currentTimeMillis();
                             continue; // immediately look for the next task
                         }
                     }
                 } catch (Throwable t) {
                     // backend not up yet / transient: back off quietly
                 }
+                // 空 poll：活跃窗口内保持快轮询（闭环逐动作提交，手感零影响）；
+                // 超出窗口才逐步退避到上限放置省电。拿到过任务已在上方重置。
+                if (!gotTask) {
+                    if (System.currentTimeMillis() - lastTaskMs < ACTIVE_WINDOW_MS) {
+                        gap = FAST_MS;
+                    } else if (gap < IDLE_MAX_MS) {
+                        gap = Math.min(IDLE_MAX_MS, gap * 2);
+                    }
+                }
                 try {
-                    // v6.7.5: 设备桥空闲轮询间隔 700ms -> 250ms。
-                    // 视觉闭环是严格串行的"动作->OCR->决策"，每步拾取 2 次任务，
-                    // 原 700ms 间隔让每次拾取平均空等 350ms（纯浪费）。后端
-                    // device_poll 是内存队列无延迟、HTTP 为 ThreadingHTTPServer，
-                    // 缩短间隔不阻塞正常请求；有任务时 continue 立即连查逻辑不变。
-                    // 仅影响拾取延迟，不碰后端提示词/缓存前缀/设备白名单/index.html。
-                    Thread.sleep(250);
+                    Thread.sleep(gap);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     break;

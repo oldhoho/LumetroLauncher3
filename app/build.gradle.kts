@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 172
-        versionName = "6.34.0-diagfull"
+        versionCode = 195
+        versionName = "6.57.0-taskreplay"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

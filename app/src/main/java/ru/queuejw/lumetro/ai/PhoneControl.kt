@@ -122,6 +122,7 @@ object PhoneControl {
     fun actions(): List<Pair<String, String>> = listOf(
         "tap" to "点击坐标", "swipe" to "滑动", "text" to "输入文本",
         "key" to "按键", "openapp" to "打开应用", "appsearch" to "应用内搜索",
+        "chat" to "对话输入",
         "openurl" to "打开网址", "dial" to "拨号盘", "wifi" to "Wi-Fi", "bluetooth" to "蓝牙",
         "airplane" to "飞行模式", "brightness" to "亮度",
         "timeout" to "熄屏时间", "screenshot" to "截图",
@@ -256,7 +257,7 @@ object PhoneControl {
      */
     private fun launchTargetPkg(action: String, arg: String): String? = when (action) {
         "openapp" -> arg.trim().takeIf { Regex("^[A-Za-z0-9_.]+$").matches(it) }
-        "appsearch" -> {
+        "chat", "appsearch" -> {
             val v = arg.trim().split(Regex("\\s+"), 2)
             if (v.size != 2 || v[1].isBlank()) null else when (v[0].lowercase()) {
                 "bili", "bilibili", "b站", "哔哩哔哩" -> "tv.danmaku.bili"
@@ -267,6 +268,11 @@ object PhoneControl {
                 "netease", "网易云音乐" -> "com.netease.cloudmusic"
                 "jd", "京东" -> "com.jingdong.app.mall"
                 "baidu", "百度" -> "com.baidu.searchbox"
+                "蓝心小v", "小v" -> "com.vivo.ai.copilot"
+                "元宝" -> "com.tencent.yuanbao"
+                "豆包" -> "com.doubao.chat"
+                "通义" -> "com.aliyun.tongyi"
+                "文心一言" -> "com.baidu.wenxin"
                 else -> v[0].takeIf { Regex("^[A-Za-z0-9_.]{1,120}$").matches(it) }
             }
         }
@@ -482,16 +488,48 @@ object PhoneControl {
                 return n.info.isEditable || cls.contains("EditText") ||
                     (n.info.actionList?.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT } == true)
             }
-            // 第一次扫描：定位输入框 + 记下中心坐标，performAction SET_TEXT。
+            // 第一次扫描：定位输入框 + 记下中心坐标。
             var targetX = -1
             var targetY = -1
             var performed = false
+            var focusRetried = false
             withAccessibilityNodes(svc, readText = false, nodeLimit = 400, depthLimit = 24) { nodes ->
                 val target = nodes.firstOrNull { isEditableNode(it) && it.info.isFocused }
                     ?: nodes.firstOrNull { isEditableNode(it) }
                 if (target == null) return@withAccessibilityNodes
+                // v6.43 修复（反馈包 1797640979461 节点快照坐实）：闲鱼搜索页态输入框常处于
+                // focused=false / actions 仅 [CLICK|0x40]，直接 performAction(SET_TEXT) 返回
+                // false → 回退硬件 Ctrl+A+PASTE → Android 判定有物理键盘、收起软键盘，之后用户
+                // 点输入框再也弹不出。同应用聚焦态（08:33）却 SET_TEXT 命中、键盘保持，故关键
+                // 变量是"是否聚焦"。先用 FOCUS/CLICK 聚焦（触屏语义、零硬件 keyevent），聚焦后
+                // 节点会暴露 SET_TEXT action，再写文本即可，全程不回退 PASTE、不收键盘。
+                if (!target.info.isFocused) {
+                    val acts = target.info.actionList
+                    val focusOk = when {
+                        acts?.any { it.id == AccessibilityNodeInfo.ACTION_FOCUS } == true ->
+                            target.info.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                        acts?.any { it.id == AccessibilityNodeInfo.ACTION_CLICK } == true ->
+                            target.info.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        else -> target.info.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    }
+                    focusRetried = focusOk
+                    try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                        "DeviceCmd", "text pre-focus focusOk=$focusOk acts=${acts?.size} arg=${text.take(40)}")
+                    } catch (ignored: Throwable) {}
+                }
                 targetX = target.bounds.centerX()
                 targetY = target.bounds.centerY()
+            }
+            // 聚焦后等 UI 刷新，重新扫描拿聚焦/同坐标节点再 SET_TEXT（全新快照）。
+            if (focusRetried) Thread.sleep(300)
+            withAccessibilityNodes(svc, readText = false, nodeLimit = 400, depthLimit = 24) { nodes ->
+                val target = nodes.firstOrNull { isEditableNode(it) && it.info.isFocused }
+                    ?: nodes.firstOrNull {
+                        isEditableNode(it) &&
+                        kotlin.math.abs(it.bounds.centerX() - targetX) <= 28 &&
+                        kotlin.math.abs(it.bounds.centerY() - targetY) <= 28
+                    }
+                if (target == null) return@withAccessibilityNodes
                 val args = Bundle().apply {
                     putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
                 }
@@ -842,6 +880,12 @@ object PhoneControl {
         "openapp" ->
             if (Regex("^[A-Za-z0-9_.]+$").matches(a))
                 "monkey -p ${q(a)} -c android.intent.category.LAUNCHER 1" else null
+        // v6.46: 对话输入 chat 的 native 兜底——正常由本地 chat helper 全流程接管，
+        // 这里只在主编排 deterministic 阶段被 submit 时兜底为"拉起应用"（解析第一段
+        // 别名/包名），后续点框/输入/发送仍由视觉闭环入口 hook 的本地链完成。
+        "chat" -> launchTargetPkg("chat", a)?.let { pkg ->
+            "monkey -p ${q(pkg)} -c android.intent.category.LAUNCHER 1"
+        }
         // 「B站 周杰伦」这类应用内搜索：别名走官方 deep link，未知包名走 ACTION_SEARCH。
         "appsearch" -> {
             val v = a.split(Regex("\\s+"), 2)

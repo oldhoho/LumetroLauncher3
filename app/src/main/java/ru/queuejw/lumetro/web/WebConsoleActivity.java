@@ -195,8 +195,17 @@ public class WebConsoleActivity extends Activity {
     // 停止链路（带 token+launchKey+cookie），彻底绕开原生 HTTP 无凭证被 401 的问题。
     private static WeakReference<WebView> sLiveWeb = new WeakReference<>(null);
 
+    /** v6.57: 当前正在运行的本地回放器（快捷列表回放走原生 FlowRunner，不经 WebView）。
+     *  工作台指示器点击打断时取消它，与正常 AI 任务的紧急停止语义一致。 */
+    private static volatile ru.queuejw.lumetro.web.FlowRunner activeReplayRunner = null;
+
     /** 悬浮层点击时调用：让前端执行 doStop()（停 chat + 取消设备 + 关 SSE + 更新 UI）。 */
     public static void emergencyStop() {
+        // v6.57: 先打断本地回放（若有）——纯内存置位，当前步跑完后停。
+        ru.queuejw.lumetro.web.FlowRunner replay = activeReplayRunner;
+        if (replay != null) {
+            try { replay.cancel(); } catch (Throwable ignored) { }
+        }
         WebView w = sLiveWeb.get();
         if (w == null) {
             ExternalLogger.INSTANCE.log("EmergencyStop", "no live WebView, fallback to native stopWebJob");
@@ -1252,6 +1261,20 @@ public class WebConsoleActivity extends Activity {
             }
         }
 
+        /** v6.53: 耗电基线——实时读取量化报告（纯本地零 token）。 */
+        @JavascriptInterface
+        public String getPowerBaseline() {
+            try { return PowerBaseline.get().snapshot(WebConsoleActivity.this); }
+            catch (Throwable t) { return "读取耗电基线失败：" + safeMsg(t instanceof Exception ? (Exception) t : new Exception(t)); }
+        }
+
+        /** v6.53: 耗电基线——重置起点（装上后先调一次，拔电静置一段时间再读）。 */
+        @JavascriptInterface
+        public void resetPowerBaseline() {
+            try { PowerBaseline.get().reset(WebConsoleActivity.this); }
+            catch (Throwable ignored) { }
+        }
+
         /* ===== v6.1.2: 手机控制任务草稿桥——供紧急刹车(native stopWebJob，前端收不到 end)兜底归档失败记录 ===== */
         @JavascriptInterface
         public void cacheFailDraft(String title, String turnsJson, String stepsJson) {
@@ -1656,6 +1679,44 @@ public class WebConsoleActivity extends Activity {
                         enabled ? "诊断完整反馈已开启：导出包将含未截断的对话原文" : "诊断完整反馈已关闭：导出包恢复摘要模式",
                         Toast.LENGTH_SHORT).show();
             } catch (Throwable t) { logD("WebConsole", "setDiagFull failed: " + t.getMessage()); }
+        }
+
+        // ===== v6.41: 搜索经验库查看/清空（Python 后端写 home/search_exp.json，共享目录）=====
+        private File searchExpFile() {
+            return new File(getFilesDir(), "home/search_exp.json");
+        }
+
+        /** 读取搜索经验库原始 JSON 字符串（供前端渲染各应用教训/成功次数）。无则 {}。 */
+        @JavascriptInterface
+        public String getSearchExp() {
+            try {
+                File f = searchExpFile();
+                if (!f.exists()) return "{}";
+                java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r");
+                byte[] buf = new byte[(int) raf.length()];
+                raf.readFully(buf);
+                raf.close();
+                return new String(buf, "UTF-8");
+            } catch (Throwable t) {
+                logD("WebConsole", "getSearchExp failed: " + t.getMessage());
+                return "{}";
+            }
+        }
+
+        /** 清空搜索经验库——删除文件，下次搜索从零重新积累经验。 */
+        @JavascriptInterface
+        public boolean clearSearchExp() {
+            try {
+                File f = searchExpFile();
+                boolean ok = !f.exists() || f.delete();
+                Toast.makeText(WebConsoleActivity.this,
+                        ok ? "任务经验已清空，下次任务重新开始积累" : "清空失败",
+                        Toast.LENGTH_SHORT).show();
+                return ok;
+            } catch (Throwable t) {
+                logD("WebConsole", "clearSearchExp failed: " + t.getMessage());
+                return false;
+            }
         }
 
         /** v6.10: 清空调试数据——删所有会话备份 + 各会话 .cxweb 下的 turn 记录。
@@ -2107,6 +2168,65 @@ public class WebConsoleActivity extends Activity {
                         }
                     } catch (Throwable t) { sb.append("（读取失败记录出错：").append(t.getMessage()).append("）\n"); }
 
+                    // v6.41/v6.51: 任务经验摘要（本地经验库 home/search_exp.json）。
+                    // v6.51: 从搜索专属推广到所有任务（search/chat/other），按 tt 字段区分。
+                    // 让反馈包能看到"越用越聪明"：各应用成功/失败次数 + 沉淀的教训。
+                    sb.append("\n===== 任务经验摘要（本地沉淀·零 token）=====\n");
+                    try {
+                        File ef = new File(getFilesDir(), "home/search_exp.json");
+                        if (!ef.exists()) {
+                            sb.append("（暂无任务经验）\n");
+                        } else {
+                            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(ef, "r");
+                            byte[] ebuf = new byte[(int) raf.length()];
+                            raf.readFully(ebuf); raf.close();
+                            org.json.JSONObject expRoot = new org.json.JSONObject(new String(ebuf, "UTF-8"));
+                            org.json.JSONObject apps = expRoot.optJSONObject("apps");
+                            if (apps == null || apps.length() == 0) sb.append("（暂无任务经验）\n");
+                            else {
+                                java.util.Iterator<String> keys = apps.keys();
+                                while (keys.hasNext()) {
+                                    String key = keys.next();
+                                    org.json.JSONObject e = apps.optJSONObject(key);
+                                    if (e == null) continue;
+                                    String alias = e.optString("alias", key);
+                                    int succ = e.optInt("success", 0), fail = e.optInt("fail", 0);
+                                    sb.append("\n[").append(alias).append("] 成功 ").append(succ)
+                                      .append(" / 失败 ").append(fail).append("\n");
+                                    org.json.JSONObject lessons = e.optJSONObject("lessons");
+                                    if (lessons != null) {
+                                        java.util.Iterator<String> lk = lessons.keys();
+                                        while (lk.hasNext()) {
+                                            String l = lk.next();
+                                            String cn = l.equals("ad_blocked") ? "冷启动广告弹层遮挡卡死"
+                                                    : l.equals("model_text_ok") ? "靠模型输入补做成功"
+                                                    : l.equals("hint_xy_ok") ? "靠定位坐标成功"
+                                                    : l.equals("restart_ok") ? "重启后识屏成功"
+                                                    : l.equals("no_inputbox") ? "重启后未识别输入框"
+                                                    : l.equals("already_ok") ? "打开即已落地"
+                                                    : l.equals("chat_in_thread_ok") ? "已在会话页直接发送成功"
+                                                    : l.equals("chat_enter_ok") ? "从列表点进会话后发送成功"
+                                                    : l.equals("chat_helper_ok") ? "对话助手本地发送成功"
+                                                    : l.equals("chat_no_thread") ? "未定位到目标会话卡住"
+                                                    : l.equals("chat_swipe_stall") ? "发送后滑动找回显空转"
+                                                    : l.equals("other_fail") ? "未确认完成" : l;
+                                            sb.append("  · ").append(cn).append(" ×").append(lessons.optInt(l)).append("\n");
+                                        }
+                                    }
+                                    org.json.JSONArray ats = e.optJSONArray("attempts");
+                                    if (ats != null) for (int i = 0; i < ats.length(); i++) {
+                                        org.json.JSONObject a = ats.optJSONObject(i);
+                                        if (a == null) continue;
+                                        String tt = a.optString("tt", "search");
+                                        sb.append("  - [").append(tt).append("] kw=").append(a.optString("kw", ""))
+                                          .append(" outcome=").append(a.optString("outcome", ""))
+                                          .append(" scenario=").append(a.optString("scenario", "")).append("\n");
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Throwable t) { sb.append("（读取任务经验出错：").append(t.getMessage()).append("）\n"); }
+
                     // v6.9.4: 不再导出 ExternalLogger 运行日志（已关闭写入）。
                     // 改为导出后端落盘的本次会话完整往返（含前缀/token/本地标注）。
                     appendConversationTrace(sb);
@@ -2131,6 +2251,15 @@ public class WebConsoleActivity extends Activity {
                             sb.append("\n===== 输入框 a11y 诊断 =====\n（本次会话未执行过 text 动作，无采集）\n");
                         }
                     } catch (Throwable ignored) {}
+
+                    // v6.53: 耗电基线测量（本地采集·零 token）。装上后先 resetPowerBaseline，
+                    // 拔电静置一段时间再导出，即可量化 CPU 占用 / 电量下降速率 / 持锁跨度。
+                    sb.append("\n===== 耗电基线测量（本地采集·零 token）=====\n");
+                    try {
+                        sb.append(ru.queuejw.lumetro.web.PowerBaseline.get().snapshot(WebConsoleActivity.this));
+                    } catch (Throwable e) {
+                        sb.append("（采集失败：").append(e.getMessage()).append("）\n");
+                    }
 
                     File dir = new File(getFilesDir(), "exports");
                     if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdir exports failed");
@@ -2627,7 +2756,8 @@ public class WebConsoleActivity extends Activity {
     }
 
     /** v5.1: 真实执行回放流程——把编排的确定性步骤经原生白名单执行器逐步执行。
-     *  零 token、不联网、不消耗 API；经 Shizuku。与手机控制真机运行同一套执行器。 */
+     *  零 token、不联网、不消耗 API；经 Shizuku。与手机控制真机运行同一套执行器。
+     *  v6.57: 复用 AiConsoleClient 状态体系，回放过程在工作台显示指示器、支持点击打断。 */
     private void executeReplayFlow(String stepsJson, String title) {
         // v6.9: 接入 L3 FlowRunner（参数化/识别驱动/断点/失败策略）。
         // FlowCodec 是 stepsJson 的超集：老步骤默认 fail_policy=continue，行为与旧回放器一致（全跑完）。
@@ -2637,32 +2767,51 @@ public class WebConsoleActivity extends Activity {
             Toast.makeText(this, "无可执行步骤", Toast.LENGTH_SHORT).show();
             return;
         }
-        Toast.makeText(this, "开始真实执行 · " + spec.getSteps().size() + " 步", Toast.LENGTH_SHORT).show();
+        final int totalSteps = spec.getSteps().size();
+        Toast.makeText(this, "开始真实执行 · " + totalSteps + " 步", Toast.LENGTH_SHORT).show();
+        // v6.57: 推送 start 让工作台 AiLogOverlay 显示"运行中"指示器（纯状态，零 token/不碰缓存）。
+        AiConsoleClient.INSTANCE.pushWebLog("start", "本地回放", title + " · " + totalSteps + " 步");
         new Thread(() -> {
             ru.queuejw.lumetro.web.FlowRunner runner =
                     new ru.queuejw.lumetro.web.FlowRunner(WebConsoleActivity.this);
-            ru.queuejw.lumetro.web.RunResult result = runner.run(spec,
-                    new ru.queuejw.lumetro.web.FlowRunner.Listener() {
-                        @Override
-                        public void onStep(int index, int total, String label, String status, String msg) {
-                            final String line = "replay step [" + (index + 1) + "/" + total + "] "
-                                    + status + ": " + label
-                                    + (msg == null || msg.isEmpty() ? "" : " · " + msg);
-                            ui.post(() -> logD("WebConsole", line));
-                        }
+            activeReplayRunner = runner; // v6.57: 供紧急打断
+            try {
+                ru.queuejw.lumetro.web.RunResult result = runner.run(spec,
+                        new ru.queuejw.lumetro.web.FlowRunner.Listener() {
+                            @Override
+                            public void onStep(int index, int total, String label, String status, String msg) {
+                                final String line = "replay step [" + (index + 1) + "/" + total + "] "
+                                        + status + ": " + label
+                                        + (msg == null || msg.isEmpty() ? "" : " · " + msg);
+                                ui.post(() -> logD("WebConsole", line));
+                                // v6.57: 每步刷新工作台指示器正文（含识屏 OCR 等，纯本地日志）。
+                                AiConsoleClient.INSTANCE.pushWebLog("step",
+                                        "回放 " + (index + 1) + "/" + total,
+                                        status + (label == null || label.isEmpty() ? "" : " · " + label)
+                                                + (msg == null || msg.isEmpty() ? "" : " · " + msg));
+                            }
 
-                        @Override
-                        public void onDone(ru.queuejw.lumetro.web.RunResult r) {
-                            // 结果统一在下方 toast，避免重复。
-                        }
-                    }, 0);
-            final int fOk = result.getOk(), fFail = result.getFail(), fBreak = result.getBreakAt();
-            ui.post(() -> {
-                String tail = fBreak >= 0 ? " · 断点停在第 " + (fBreak + 1) + " 步（可在微调里改失败策略）" : "";
-                Toast.makeText(WebConsoleActivity.this,
-                        "流程执行完成 · 成功 " + fOk + " / 失败 " + fFail + tail,
-                        Toast.LENGTH_LONG).show();
-            });
+                            @Override
+                            public void onDone(ru.queuejw.lumetro.web.RunResult r) {
+                                // 结果统一在下方 toast，避免重复。
+                            }
+                        }, 0);
+                final int fOk = result.getOk(), fFail = result.getFail(), fBreak = result.getBreakAt();
+                final boolean wasCancelled = runner.isCancelled();
+                ui.post(() -> {
+                    String tail;
+                    if (wasCancelled) tail = " · 已由用户打断";
+                    else if (fBreak >= 0) tail = " · 断点停在第 " + (fBreak + 1) + " 步（可在微调里改失败策略）";
+                    else tail = "";
+                    Toast.makeText(WebConsoleActivity.this,
+                            "流程执行完成 · 成功 " + fOk + " / 失败 " + fFail + tail,
+                            Toast.LENGTH_LONG).show();
+                });
+            } finally {
+                activeReplayRunner = null; // v6.57: 结束清理，避免幽灵引用
+                // v6.57: 若非急停闩锁（用户主动打断已由 latchEmergencyStop 处理终态），推 end 收起指示器。
+                AiConsoleClient.INSTANCE.pushWebLog("end", "回放结束", "");
+            }
         }, "cx-replay-flow").start();
     }
 

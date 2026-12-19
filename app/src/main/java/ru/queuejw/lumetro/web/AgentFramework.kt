@@ -274,12 +274,23 @@ class FlowRunner(private val ctx: Context) {
         fun onDone(result: RunResult)
     }
 
+    /** v6.57: 用户点工作台指示器打断回放时置位；每步开头检查，当前步跑完后停。 */
+    @Volatile
+    private var cancelled = false
+    fun cancel() { cancelled = true }
+    fun isCancelled(): Boolean = cancelled
+
     fun run(spec: FlowSpec, listener: Listener?, fromIndex: Int = 0): RunResult {
         var ok = 0
         var fail = 0
         var skipped = 0
         val total = spec.steps.size
         for (idx in fromIndex until total) {
+            // v6.57: 回放可打断——每步检查取消标志（与正常任务"当前步跑完再停"语义一致）。
+            if (cancelled) {
+                listener?.onStep(idx, total, "", "BREAK", "用户停止回放")
+                return done(ok, fail, skipped, idx, listener)
+            }
             val s = spec.steps[idx]
             val label = s.label.ifEmpty { "${s.action} ${s.arg}".trim() }
             try {

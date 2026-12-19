@@ -2,10 +2,11 @@
 
 ## ⚠️ 长期规则（必须遵守）
 
-- **产物大小红线**：每次交付的单个产物文件不得超过 **20 MB**；任何产物超过 20 MB，必须先分卷再呈现。
-  - 分卷优先用**裸字节分片**（`split` / `cat` 拼回），不依赖解压 App；每片 ≤ 20 MB。
-  - 分卷后在日志中记录每片大小、顺序与合并后 MD5，方便校验。
-  - 该规则用户于 2026-12-06 22:53 明确要求，适用于此后**每一次**产物交付。
+- **产物交付规则（2026-12-19 16:33 更新，取代旧的 20MB 分卷规则）**：APK 交付统一打成**单个 zip 文件**推送，不分包、不分卷。
+  - 做法：`zip -0 -q <名字>.zip -j <完整APK>`，zip 内直接放完整 `.apk`；用户解压即得 apk，无需合并。
+  - 原因：旧「单产物≤20MB 必须裸字节分卷」规则源于早期分享面板/微信 ~100MB 上限的假设；2026-12-19 实测 189M 单文件 zip 可一次推送成功（v6.53），38 片 `.part` 批量反被 vivo 面板拒（连续 4 次 dismiss）。分卷只增加合并步骤与出错点，已废弃。
+  - 日志仍需记录整包 MD5 供校验。
+  - 旧规则（2026-12-06 22:53 提出、已作废）：单产物≤20MB、裸字节 split/cat 拼回。仅供历史追溯，不再执行。
 
 ## 2026-12-06 18:59 · LumetroLauncher3 v2.3：AI 窗改为纯全屏 WebView
 
@@ -3779,3 +3780,605 @@ v6.25 反馈包任务2 闲鱼搜"手机"跑 12 轮、input=71789、全价 10221�
 **签名**：debug key（10f78c03），需卸载旧版再装。
 **缓存**：codexd.py 零改动，system 前缀逐字节不变，命中率不因本版归零。
 **用法**：历史面板（导出调试反馈旁）点「诊断完整反馈」切到"开"→跑一次会触发18秒等待的任务→导出反馈包，观察段显示【完整原文·未截断】，逐字复制那一轮 user 原文 + 对应 system 前缀，即可离线重放打 API 测真实耗时。默认关，测完记得关回，避免反馈包过大/含屏内容泄敏。
+
+## 2026-12-18 20:35 · v6.35.0-searchfix（统一 appsearch 口径：尝试到达+看屏校验+禁止重复，消除规则1前后矛盾）
+
+**用户反馈**：用户指出规则1「前后矛盾」并附反馈包 FILE_1797596796044（v6.34/172，20:26）。AskUserQuestion 三选项，用户选「统一口径+屏幕校验（推荐）」——授权改 AGENT_DECIDE_PROMPT 红线符号、缓存归零一次。
+
+**矛盾坐实（数据+代码，非推测）**：同一 appsearch 动作，prompt 里 4 处描述互相打架——
+- :1175 action 定义「一步打开应用**并搜索**」、:1187 规则1前半「已知别名用 appsearch **一步搜索**」、:3635 主编排「**已经打开应用并输入关键词回车**」、:9836 模块DIY「**一步直达搜索页**」——都暗示关键词能落地；
+- :1187 规则1后半却说「appsearch **只会把应用打开、并不会输入关键词**」。
+- 反馈包实证：「打开淘宝搜索玩具车」（淘宝是别名）T-1 预处理 appsearch→弹「下个页面不受我们控制」安全提示没进结果；T2 模型又 appsearch 同一关键词（违反「别重复搜同一关键词」）→又弹同样提示；直到 T5 tap 输入框→T6 text 玩具车（ACTION_SET_TEXT 命中）→T7 点搜索→T13 才 finish。bili 轮 appsearch 后框里留旧词「音乐」、模型再 text 重输。三任务最终都成功、命中率 88.6%/85.6%/76.6% 健康——属「文本矛盾导致绕路+重复」，非任务失败。
+- 代码根因（PhoneControl.kt:846-892）：appsearch 走官方 deep link（taobao://s?keyword=词 等）拼 intent，或未知包名（闲鱼/jd/baidu）只 monkey 拉起不带词。**关键词能否真落地由应用决定**——「总能一步搜」和「从不输入词」两种绝对说法都错，真相是「尝试带词、不保证落地、必须看屏验证」。
+
+**改动（仅 codexd.py，4 处文案统一口径）**：
+1. :1175 action 定义：appsearch 改为「尝试打开应用到搜索页（有的能带词、有的只打开不带词），不保证关键词已输入，执行后必须看屏确认」。
+2. :1187 规则1：任何应用都先试 appsearch 到达搜索页、不保证关键词真进输入框；appsearch 后必须看屏——已在框且出结果则继续，否则（旧词/空词/安全提示/只打开未到搜索态）按「点输入框→text→点搜索键」逐步补做（点框前看【输入框定位·本地】）；同一关键词最多试一次 appsearch，绝不重复搜。
+3. :3635 DEVICE_PLAN_PROMPT 第9条：搜索类「先试」应用内搜索模块、不保证真进输入框，闭环看屏确认没落地就补做，末尾编排「识别当前屏幕」。
+4. :9836 模块DIY prompt 第5条：appsearch「可先用…尝试直达、不保证真输入、看屏没落地用 tap+text 补做」。
+
+**缓存/红线影响**：AGENT_DECIDE_PROMPT 属 5 块红线符号之一，本版改动使其哈希 c5f7d81b→c320df39，**缓存一次性归零**（用户明确授权）；/tmp/check_redline.py 基线已同步更新为新值。其余 4 块符号哈希不变。system 前缀因 prompt 改动而变，属本版预期代价。输入通道（Kotlin）、止损、诊断等逻辑本版零改动。
+
+**验证**：py_compile OK；红线新基线 5 块 ALL PASS（c320df39 为新 AGENT_DECIDE_PROMPT）；BUILD SUCCESSFUL；包内 codexd.py 红线新基线 ALL PASS + py_compile OK、新口径落点 2 处确认；aapt versionCode=173/versionName=6.35.0-searchfix；签名 SHA-256 10f78c03...（debug，一致）；整包 MD5 2d7f659361c2d3ac0cfc43881ff4d39c；split_v635 19 片合并 MD5 一致。已清理 v6.34 旧包与 split_v634。
+
+**版本号**：172→173，versionName 6.35.0-searchfix。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：本版改动 system 前缀（appsearch 口径），命中率归零一次属用户授权的预期代价；后续轮次以 c320df39 为新基线重新累积。
+**待实机验收**：①「打开淘宝搜索玩具车」appsearch 后若弹安全提示/框里旧词，AI 应按新口径改为点输入框+text 补做，不再重复 appsearch 同一关键词；②bili 搜歌 appsearch 后框里没落地则 text 补做；③已知别名与包名口径一致（都是「先试+看屏校验」），不再自相矛盾；④缓存归零后重新累积，稳定后命中率回到 ~80%。
+
+## 2026-12-18 21:00 · v6.36.0-searchbrief（规则1精简为提醒式：不教流程，前缀瘦身 541 字节）
+
+**用户反馈**：v6.35 把规则1写成 200+ 字流程说明，用户质疑「为什么要教给 AI 怎么做？难道它不知道哪些应用可以跳搜索吗？只需要提醒一下就行了」，附反馈包 FILE_1797597812567（v6.35/173，20:43）。
+
+**反馈包数据（非推测）**：v6.35 三任务（淘宝/闲鱼/bili 搜玩具车/有声小说）全部 T5/T6 finish 成功、无失败记录、do_appsearch 零重复、输入都靠 ACTION_SET_TEXT 落地——长规则 functionally 有效。但命中率 79.8%/77.8%/77.9%，比 v6.34 的 88.6% 低约 10 个点；根因是规则1 变长抬高 system 前缀（AGENT_DECIDE_PROMPT 4772 字节），每次全价重算那部分变多。用户判断成立：详细流程是冗余（规则6 已完整覆盖「点输入框→text→点搜索键」），既啰嗦又费 token。
+
+**改动（仅 codexd.py，4 处文案精简为提醒式，不再教流程）**：
+1. 规则1(:1187) 200+字 → 「appsearch 可一步到搜索页，但不保证关键词已输入；执行后看屏确认，没搜到就按常规操作补做（见规则6）。同一关键词不要重复搜。」——只留两条必要约束（不保证输入、别重复），流程交给规则6。
+2. action 定义(:1175) 精简括注为「一步打开应用到搜索页（可能已输入关键词、也可能只打开，需看屏确认）」。
+3. 主编排 DEVICE_PLAN_PROMPT(:3635) 第9条精简为「可用应用内搜索模块一步到搜索页，不保证已输入，闭环会看屏确认并补做；末尾编排识别当前屏幕」。
+4. 模块DIY(:9836) 第5条精简为「用 appsearch 一步到搜索页（不保证关键词已输入，看屏确认再补做）」。
+
+**缓存/红线**：AGENT_DECIDE_PROMPT 哈希 c320df39→a37e1afb，前缀 4772→4231 字节（省 541 字节），缓存归零一次（改 system 前缀的既定代价）；/tmp/check_redline.py 基线已更新。其余 4 块符号哈希不变。预期稳定后命中率因前缀变短略优于 v6.35。
+
+**验证**：py_compile OK；红线新基线 5 块 ALL PASS（a37e1afb）；BUILD SUCCESSFUL；包内 codexd.py 红线新基线 ALL PASS + py_compile OK、精简规则落点确认；aapt versionCode=174/versionName=6.36.0-searchbrief；签名 SHA-256 10f78c03...（debug，一致）；整包 MD5 9870f08e10f4f76a8959e478eb9708c8；split_v636 19 片合并 MD5 一致。已清理 v6.35 旧包与 split_v635。
+
+**版本号**：173→174，versionName 6.36.0-searchbrief。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：system 前缀精简，命中率归零一次；以 a37e1afb 为新基线重新累积。
+**待实机验收**：①搜索行为与 v6.35 一致（appsearch 一步到搜索页、没落地靠规则6补做、不重复搜）；②system 前缀变短后命中率稳定值较 v6.35 略回升；③AI 不被啰嗦规则干扰、行为正常。
+
+## 2026-12-18 22:08 · v6.37.0-searchhelper（本地搜索助手：把搜索落地从模型多轮下沉为本地一次完成，框架可扩展）
+
+**用户诉求**：用户提出「AI 的知识库知道哪个应用支持 appsearch，规则1应放权给 AI」并附反馈包 FILE_1797599386931（v6.36/174，21:09，诊断完整版）。AskUserQuestion 问改动范围，用户未提供选项答案，而在回答里明确新方向：「增加一个针对搜索这个动作的辅助模块，本地处理这一步骤，其他类似高频操作也可以模块化」。据此确定：不改 prompt 措辞，改为新增**本地动作助手框架**接管搜索落地。
+
+**反馈包数据坐实（非推测）**：三任务全部成功但 appsearch 落地行为不一——
+- 淘宝搜手机壳：`taobao://s/手机壳` 命中系统外链安全提示页（「下个页面不受我们控制…取消/浏览器打开」），关键词没落地；模型被迫 T1 点取消回首页→T2 点输入框→T3 text→T4 点搜索，多绕约 4 步。
+- B站听小说/听歌：`bilibili://search/小说|音乐` 已带词直达结果页，模型却又 tap 输入框→text 重搜一遍（重复劳动）。
+- 命中率 75.9%~78.3%，偏低主因是每轮整屏全价（input 15047/19345）。两种浪费的共性：把「appsearch 是否真落地关键词」交给模型逐轮看屏判断。
+
+**架构洞察（代码实证）**：这三类任务里 appsearch 都是**主编排层**（DEVICE_PLAN，T-1 现场组装）执行的，视觉闭环拿到的是搜索后的 `first_screen` + `prior_lines`（「已执行 应用内搜索（appsearch bili 小说）」），模型全程不再输出 appsearch 动作。因此助手必须挂在**两个接入点**才生效：① 视觉闭环入口 step1（主编排已 appsearch）；② 闭环内 action==appsearch 分支（模型自己输出 appsearch）。
+
+**改动（仅 codexd.py，五块冻结符号全不碰）**：
+1. 新增可扩展注册表 `LOCAL_ACTION_HELPERS = {action: fn(ctx)}` + `@register_local_helper` 装饰器 + 总开关 `LOCAL_HELPERS_ENABLED`；后续高频动作（播放/打开设置项等）按同签名注册即可。
+2. 新增 `appsearch` 助手 `_local_search_helper(ctx)`：读屏→若命中外链安全提示本地 tap「取消」→读屏；若 `_keyword_landed`（关键词已在页面）则落定绝不重复搜；否则本地 `tap 输入框(xy)→text 关键词→key ENTER` 一次补做，并把最终屏回写供下一轮模型用。输入框坐标复用既有 `_input_box_hint`（覆盖闲鱼自绘搜索栏）。
+3. 接入点①（step1，:5143）：从 prior_lines 用 `_appsearch_keyword_from_prior` 抽出「别名 关键词」（正则截止到 `）`，支持多词），命中即本地接管。
+4. 接入点②（闭环 do_appsearch 之后，:5679）：模型自输出 appsearch 时同样本地兜底。
+5. 全程 emit vstep 进时间线（不单独摘出），history 注入一行【本地搜索助手·未耗token】标注。
+
+**缓存红线核算**：AGENT_DECIDE_PROMPT/DEVICE_ACTIONS/device_validate/AGENT_ACTIONS/CTX_CONTRACT 五符号哈希全不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a37e1afb），system 前缀逐字节不变，助手逻辑零 token、不进发给模型的字节 → **命中率不归零**。规则1文案未动（仍 a37e1afb）。
+
+**验证（代码+真实数据，非推测）**：
+- 抽取纯函数对反馈包真实屏幕文本单测：`_appsearch_keyword_from_prior` 正确抽出 `bili 小说`/`淘宝 手机壳`/`bili 周杰伦 晴天`（无尾括号）；`_keyword_landed` 对 bili 结果页 True（不重复搜）、淘宝安全页/首页 False；`_SAFETY_MARKS` 命中淘宝安全页「不受我们控制/浏览器打开」不误伤 bili；`_input_box_xy_from_screen` 对淘宝首页真实 a11y 返回 `281 268`。
+- 模拟 ctx 跑三条路径断言：bili 已落地→handled 且零 submit；淘宝安全页→tap取消→tap 281 268→text 手机壳→ENTER 全序列；无关键词→交回模型。全部通过。
+- `/tmp/check_redline.py` ALL PASS；py_compile OK；BUILD SUCCESSFUL（默认 debug 签名，见下方说明）；包内 codexd.py 红线 ALL PASS + py_compile OK、助手落点 6 处确认；aapt versionCode=175/versionName=6.37.0-searchhelper；签名 SHA-256 10f78c03...（与 v6.36 一致）；整包 MD5 97177924c532e18158e12987bc0c69ea；split_v637 19 片合并 MD5 一致。已清理 v6.36 旧包与 split_v636。
+
+**版本号**：174→175，versionName 6.37.0-searchhelper。
+**签名**：debug key（10f78c03），需卸载旧版再装。本次构建注意：不能用 `KEYSTORE_FILE=/root/.android/debug.keystore`（该 keystore 是 JKS，而 build.gradle 的 release signingConfig 写死 `storeType=PKCS12` 且需配套密码环境变量，会报 storePassword 缺失）；直接 `env -u KEYSTORE_FILE ... ./gradlew assembleDebug` 走 AGP 默认 debug 签名即可，指纹一致。
+**缓存**：system 前缀与五符号零改动，命中率不因本版归零；后续轮次沿用 a37e1afb 基线继续累积。
+**待实机验收**：①淘宝搜词 appsearch 后应本地自动关安全提示+补做输入+提交，模型不再逐轮绕；②bili 已带词落地时助手直接落定，不再重复 text 同一关键词；③闲鱼自绘搜索栏输入定位仍走既有 _input_box_hint 坐标；④反馈包时间线里本地步骤按时间交织、各轮命中率较 v6.36 回升（少烧 3~4 轮全价屏）；⑤助手异常（读屏误判/坐标失效）时 handled=False 自动交回模型兜底，不硬卡。
+
+## 2026-12-18 22:40 · v6.38.0-searchmodule（按用户定义重写搜索模块：识屏读输入框当前文本 + 重启应用重做 + 找发送键提交）
+
+**用户诉求**：附反馈包 FILE_1797603534811（v6.37/175，22:18，诊断完整版）。用户明确指出「你根本没理解我说的辅助搜索模块是什么」，并给出精确定义：用户指令→AI 编排决定使用『搜索模块』并给出搜索词 A→模块拿 A 尝试 appsearch 并识屏找出输入框、发送按钮、输入框内是否已有 A；有 A 则把识屏结果交回 AI；没有 A 则重启应用等待加载→识屏找输入框+发送键→填入 A→发送→识屏→结果页交回 AI。据此**重写整个 helper**，不是打补丁。
+
+**v6.37 反馈包数据坐实（非推测）**：三任务——
+- 听歌（bili 音乐）：成功，76.4%。v6.37 helper 用「全屏出现『音乐』即落地」误判，实际靠模型后续自搜周杰伦晴天完成，helper 逻辑错但没毁任务。
+- 打开蓝心小V发送你好：成功，71.6%。openapp 场景，helper 未介入。
+- 打开淘宝搜玩具车：**失败（用户主动停止）**。T-1 appsearch 命中外链安全页→helper 本地点『取消』→这台 vivo/Android16 上『取消』=拒绝深链=整个淘宝退到后台→helper 返回 handled=False 但不回写屏幕→模型拿旧安全页又点一次取消（扑空）→observe 拍到控制槽自身界面→模型 appsearch 重试×2（T2/T4）→每次 helper 又点一次取消（入口+dispatch hook 共触发 3 次）→应用被反复踢出前台→死循环。命中率 81.2% 却在空转——省了 token 却死了任务。
+
+**v6.37 三处根本错误（本次全部推翻）**：①判定用『全屏出现关键词』而非『输入框内是否已有 A』；②撞安全页去点『取消』（本机=退出应用，酿成死循环）；③没找发送键、没走『重启应用』路径。
+
+**改动（仅 codexd.py，五块冻结符号全不碰）**：重写 `_local_search_helper`，新增纯本地函数：
+1. `_APP_ALIAS_PKG` + `_alias_to_pkg()`：别名/包名→官方包名，供『重启应用』用（本地常量，不进模型字节）。
+2. `_screen_input_info(screen)`：识屏三要素——`input_text`（输入框/搜索栏当前文字，取屏幕顶部+控件区 (Input)/顶部 label）、`input_xy`（(Input) 控件坐标，退化 _input_box_hint 推断）、`send_xy`（①疑似发送键 ②与输入框同行最右的搜索/检索/放大镜键 ③顶部搜索键 ④发送 label）。修复了 v6.37 未识别发送键的问题。
+3. `_input_has_keyword(input_text,keyword)`：输入框当前文字是否含 A（去空格/零宽）——这才是『已落地』的正确判据。
+4. `_local_search_helper` 新流程：①识屏三要素；②输入框内有 A→emit helper_done『交回识屏结果』，handled=True 零设备动作；③没有 A→`device_submit("openapp", pkg)` 重启应用→等加载→识屏→tap 输入框→`_input_residue_and_clear` 清残留→text A→点 send_xy（退化 ENTER）→等加载→observe 结果页→final_screen 交回 AI。
+5. 删除 `_SAFETY_MARKS` / `_keyword_landed` 及所有『点取消』逻辑（grep 确认无残留引用）；入口 hook 注释同步更新为 v6.38 口径。
+
+**缓存红线核算**：五符号哈希全不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a37e1afb），system 前缀逐字节不变（4231），模块逻辑零 token、不进发给模型的字节 → **命中率零归零**。规则1文案未动（仍 a37e1afb）。
+
+**验证（代码+真实数据，非推测）**：
+- 抽纯函数对反馈包真实屏幕单测 `_screen_input_info`：bili 结果页 input_text 含『音乐』、淘宝安全页 input_text 仅『淘宝』（无 A）、淘宝首页 input_xy=281 268 / send_xy=947 268、聊天页 send_xy=966 1477（疑似发送键）——全部正确。修了一个真实 bug：原 `y<260` 阈值漏掉淘宝 y=268 的搜索键，改为『与输入框同行取最右搜索键』后命中。
+- 模拟 ctx 跑完整路径断言：bili 已落地→handled=True 且零设备动作、交回识屏结果；淘宝安全页→openapp com.taobao.taobao→tap 281 268→text 玩具车→tap 947 268 完整序列、handled=True。全部通过。
+- 红线 ALL PASS；py_compile OK；BUILD SUCCESSFUL（默认 debug 签名，不用 KEYSTORE_FILE——JKS/PKCS12 冲突，见 v6.37 记录）；包内 codexd.py 红线 ALL PASS + py_compile OK、新模块 15 处落点确认、有害逻辑（点取消/全屏落地）grep 为空；aapt versionCode=176/versionName=6.38.0-searchmodule；签名 SHA-256 10f78c03...（与旧版一致）；整包 MD5 f56d054e422b0a0e6e7af0675c81cad1；split_v638 19 片合并 MD5 一致。已清理 v6.37 旧包与 split_v637。
+
+**版本号**：175→176，versionName 6.38.0-searchmodule。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：system 前缀与五符号零改动，命中率不因本版归零；后续轮次沿用 a37e1afb 基线继续累积。
+**待实机验收**：①淘宝搜词 appsearch 撞安全页后，模块应本地重启应用→首页识屏找输入框/发送键→填入玩具车→点搜索→结果页交回 AI，模型不再点取消、不空转、不反复 appsearch；②bili 已带词落地时模块识屏输入框有 A→直接交回识屏结果，不再重搜；③闲鱼自绘搜索栏走 _input_box_hint 推断坐标；④聊天类『发送消息』场景 send_xy 用疑似发送键；⑤反馈包时间线里模块步骤按时间交织、任务全部完成、命中率较 v6.37 回升。
+
+## 2026-12-18 22:56 · v6.39.0-searchprompt（提示词同步搜索模块口径：告诉 AI 模块已交回结果页，禁止重复搜）
+
+**用户诉求**：附反馈包 FILE_1797605460212（v6.38/176，22:50）。用户指出「有了搜索模块提示词也要同步改，不然 ai 不知道模块存在又自己搜一遍」。核对反馈包确认属实。
+
+**反馈包数据坐实（非推测）**：
+- 听小说（失败/退出码1）：模块 T1 本地重启→点输入框→输入「听小说」→点发送键→helper_done「交回结果页」，屏幕已是听小说结果页（顶部输入框含「听小说」、下方有声小说结果列表）。但模型决策轮1 仍 tap 469 604（点输入框）→T2 text「听小说」→T3 tap_text 搜索→T4 网络失败。模块做完了，AI 又从头搜一遍，白烧 4 轮全价屏，最终任务失败。
+- 听歌（成功但白烧）：模块 T1 helper_done「输入框已有『音乐』，交回识屏结果」，屏幕已是音乐结果页。模型却又 tap 445 189→text「周杰伦 晴天」→提交→wait→点歌，多绕 4 轮才 finish。
+- 两个元凶：①AGENT_DECIDE_PROMPT 规则1「appsearch 不保证关键词已输入，没搜到就按常规补做」+ appsearch 动作描述「可能只打开，需看屏确认」——AI 不知道模块已接管；②【输入框定位·本地】动态提示在结果页仍注入「下一步先 tap 输入框调起键盘，再 text 输入关键词」（反馈包 166/430 行），直接诱导重复搜。
+
+**改动（五处提示词口径 + 一处动态提示抑制）**：
+1. AGENT_DECIDE_PROMPT appsearch 动作描述：改为「此动作由本地搜索模块接管：自动识屏、填词、提交，交回的就是搜好的结果页；无需也不应再自己 tap 输入框/text/提交」。
+2. AGENT_DECIDE_PROMPT 规则1：改为「用 appsearch 即可，模块自动完成输入提交并交回结果页；看到结果页就直接处理结果，绝不重复 tap/text/提交；只有历史标注『交回模型兜底』才按规则6自己补做」。比 v6.35 长规则大幅精简（提醒式、不教流程）。
+3. AGENT_DECIDE_PROMPT 规则6 末尾补一句「结果页已经是搜好的，别再对结果页做这套输入」。
+4. DEVICE_PLAN_PROMPT（主编排）规则9：改为「模块自动识屏填词提交并交回结果页，无需再安排补做输入；末尾编排识别当前屏幕后直接处理结果页，不要重复搜」。
+5. 模块 DIY 生成 prompt（draft 第5条 / repair 第3条）：同步「本地模块自动识屏填词提交并交回结果页，不用另排补做输入」。
+6. 动态提示抑制：入口 hook（step1）与 dispatch hook 中模块 handled=True 且 final_screen 存在时置位 `input_box_hint_done[0]=True`，使 5339 行的注入判断 `if not input_box_hint_done[0] and text_was_search[0] is None` 跳过——结果页不再注入【输入框定位·本地】诱导。仅 handled 成功时置位；模块交回模型兜底（handled=False）时保留提示给模型。纯本地零 token。
+
+**缓存红线核算**：五个冻结符号中 CTX_CONTRACT/DEVICE_ACTIONS/device_validate/AGENT_ACTIONS 哈希全不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda）；仅 AGENT_DECIDE_PROMPT 因提示词改动 a37e1afb→a37c9d07，前缀 4231→4599 字节（比 v6.35 的 4772 更短）。system 前缀变化 → **缓存命中率归零一次**（改提示词的既定代价，用户已知并接受），后续轮次以 a37c9d07 为新基线重新累积。已同步更新 /tmp/check_redline.py 基线。
+
+**验证（代码+真实数据，非推测）**：
+- 反馈包真实时间线逐轮核对：确认模块 done 后模型仍重复输入（tap 469 604→text→提交 / tap 445 189→text 周杰伦晴天），两个元凶都定位到具体代码行。
+- 改动落点 grep 确认 6 处文案 + 2 处抑制置位齐全；主/dispatch hook 时序正确（入口 hook 在 5339 注入判断前，置位直接抑制首轮；dispatch hook 抑制下一轮）。
+- py_compile OK；红线更新后 5 符号 ALL PASS（4 符号不变 + 提示词新基线）；BUILD SUCCESSFUL（默认 debug 签名，不用 KEYSTORE_FILE，见 v6.37 记录）；包内 codexd.py 红线 ALL PASS + py_compile OK + 提示词落点确认；aapt versionCode=177/versionName=6.39.0-searchprompt；签名 SHA-256 10f78c03...（与旧版一致）；整包 MD5 d07712f361f31f2a28277947bd0a8d79；split_v639 19 片合并 MD5 一致。已清理 v6.38 旧包与 split_v638。
+
+**版本号**：176→177，versionName 6.39.0-searchprompt。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：system 前缀 a37e1afb→a37c9d07（4231→4599 字节），命中率归零一次，后续以新基线累积。
+**待实机验收**：①听小说：模块交回结果页后，模型应直接处理结果（点进有声小说/finish），不再 tap 输入框/text/提交；②听歌：模块交回音乐结果页后直接点一条播放，不再自搜「周杰伦晴天」；③结果页不再出现【输入框定位·本地】诱导提示；④命中率归零后逐轮回升；⑤模块 handled=False 兜底场景仍正常注入输入框提示、模型可自行补做。
+
+## 2026-12-18 23:12 · v6.40.0-searchpoll（修淘宝遗留 bug：重启后轮询等首页 + handled=False 也同步最新屏）
+
+**用户诉求**：附反馈包 FILE_1797606388986（v6.39/177，23:06）。用户质疑「看起来跟我想的不一样？」。核对反馈包后诊断：**提示词已生效**（闲鱼任务模块全包→AI 第1轮直接 finish，只花 1 轮模型往返 input 2124），真正出问题的是淘宝这个被掩盖的遗留 bug，与提示词无关。用户选择「轮询等待+屏幕同步」方案。
+
+**反馈包三任务数据坐实（非推测）**：
+- 闲鱼·玩具车（23:02）：✅ 成功。主编排 appsearch com.taobao.idlefish（无深链→monkey 启动），模块重启→点输入框 277,312→text 玩具车→点发送键 984,180→helper_done 交回结果页；AI 第1轮看到结果页直接 finish，零重复搜。命中率66.9%，本轮仅 1 次模型往返（input 2124），其余全本地。这就是设计目标。
+- 淘宝·玩具车（23:03）：❌ 失败（用户停止）。主编排 appsearch 淘宝（taobao://s/ 深链撞安全拦截页）→模块重启应用→固定 sleep 1.2s 就识屏→淘宝冷启动慢、首页搜索栏未加载→handled=False「重启后未识别输入框」→**入口 hook 只在 handled=True 时用 final_screen 覆盖 screen**，模块记录的重启后最新屏被丢弃→模型拿到的是模块运行前的旧安全页→tap_text「取消」（应用早已重启到首页，点空）→拍到控制槽自身界面→模型 openapp 重开→自己 tap 281 268/text 玩具车/tap_text 搜索→wait×3→想点搜索建议「玩具小车」时 tap_text 扑空（屏幕已变）→用户停止。命中率85.6%但烧 32596 input、空转死循环。
+- 蓝心小V·你好（23:00）：❌ 失败但非代码问题。openapp 聊天任务、模块不介入；输入流程全对（tap 输入框→ACTION_SET_TEXT 成功输入你好→tap 疑似发送键 966,1477），最后**模型服务端响应超时 71.2s**（多次「服务端响应中，已等…27秒」）。属网络/服务端波动，本次不改。
+
+**根因（代码+数据双重）**：入口/dispatch hook 的 `if _hres.get("handled") and _hctx.get("final_screen")` 条件——模块重启过应用、做了设备动作，但只要补做判失败（handled=False），重启后最新屏就不写回主循环 screen，模型基于过期旧屏决策，点「取消」点空酿成连锁死循环。叠加模块重启后固定 1.2s 等待不足（淘宝冷启动慢）。
+
+**改动（仅 codexd.py，五符号全不碰、system 前缀不动）**：
+1. `_local_search_helper` 重启段：固定 `sleep(1.2)+单次 observe` 改为轮询——`for _poll in range(5)`，首次 1.2s、后续每 0.7s observe 一次并识屏找输入框，找到即 break，最多约 3.5s（1.2+4×0.7）。每次 observe 都写 `ctx["final_screen"]=screen`。治淘宝冷启动慢。
+2. 入口 hook 与 dispatch hook：`if _hctx.get("final_screen"): screen = ...` 不再要求 handled=True——只要模块重启过应用记录了最新屏就同步给模型；`input_box_hint_done=True` 仍仅在 handled=True（搜索真完成时）置位。handled=False 时模型也能基于重启后首页决策，不再拿旧安全页点取消。
+3. 兜底语义保留：模块始终加载不出输入框时返回 handled=False，但 final_screen 已设，交回模型在最新屏上自己补做。
+
+**缓存红线核算**：五符号哈希全不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a37e1afb 基线已随 v6.39 更新为 a37c9d07），system 前缀逐字节不变（4599），模块逻辑零 token、不进模型字节 → **命中率零归零**。本版未动提示词。
+
+**验证（代码+真实数据，非推测）**：
+- 抽纯函数模拟 ctx 跑三路径：①冷启动轮询——前3次 observe 加载中(无输入框)、第4次首页，模块轮询7次后等到输入框，动作序列 openapp→tap 281 268→text 玩具车→ENTER，handled=True、final_screen 已设；②始终加载中——handled=False 但 final_screen 仍设为最新屏（★hook 同步所需）；③bili 已落地——零设备动作交回。全部断言通过。
+- py_compile OK；红线 5 符号 ALL PASS；BUILD SUCCESSFUL（默认 debug 签名，不用 KEYSTORE_FILE）；包内 codexd.py 红线 ALL PASS + py_compile OK + 轮询/屏幕同步落点 4 处确认；aapt versionCode=178/versionName=6.40.0-searchpoll；签名 SHA-256 10f78c03...；整包 MD5 91b23ce52f2fc4c03997a55bf11758c1；split_v640 19 片合并 MD5 一致。已清理 v6.39 旧包与 split_v639。
+
+**版本号**：177→178，versionName 6.40.0-searchpoll。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：system 前缀与五符号零改动，命中率不因本版归零；沿用 a37c9d07 基线继续累积。
+**待实机验收**：①淘宝搜词撞安全页后，模块应重启→轮询等到首页→补做输入提交→交回结果页，AI 直接 finish，不再点取消、不死循环；②若淘宝冷启动超 3.5s 仍失败，模型应基于重启后首页（非旧安全页）自己补做；③闲鱼/bili 成功路径不受影响；④蓝心小V 服务端超时属网络波动，非本版范围；⑤反馈包命中率不因本版归零。
+
+## 2026-12-19 08:14 · v6.41.0-searchmemory（搜索模块经验总结：卡点/结局/成功方式本地沉淀，越用越聪明）
+
+**用户诉求**：用户说「基本上可以了，接下来给搜索模块增加经验总结能力，比如淘宝第一次任务什么情况卡住又以什么方式结束，第二次以哪种方式成功，我希望模块越用越聪明」，附反馈包 FILE_1797638452475（v6.40/178，08:00）。用户后续补充关键信息：「一次冷启动后淘宝出现了广告所以多轮后我选择手动停止」。AskUserQuestion 确认两点：复用方式=教训式策略调整（改策略参数、不写死动作序列）、控制台加查看/清空经验入口。
+
+**反馈包数据坐实（非推测）**：三任务全部无失败记录归档，但完整往返里——
+- 蓝心小V·你好（07:58 前一轮）：成功，命中率 73.8%，openapp 聊天任务、模块不介入。
+- 淘宝·玩具车 第一次（12-18 23:15）：❌ 用户停止（T15 stop）。模块重启→轮询3.5s未识别输入框→交回模型；模型 T1 点取消→回首页→每屏都挂着「消费券失效提醒背景 @540,1137 + 关闭按钮 @540,1864」广告弹层（T3-T15 恒在），搜索框「玩具车 @180,244」已输入却被弹层遮挡，反复 tap/text/ENTER/wait 都提交不了→空转→用户手动停止。命中率 87.6% 却烧 92104 input。
+- 淘宝·玩具车 第二次（12-19 07:58）：✅ 成功，命中率 78.8%。模块同样轮询失败交回模型；模型 tap 281 268→text 玩具车→tap_text 搜索→finish。**关键差异**：这次没被广告卡住，靠【输入框定位·本地】坐标补做成功。
+- 反馈包顶部写「（无失败记录）」——现有 FailedTaskStore 只在 JS 侧 archiveFailedTask 调用时记，用户停止（stop）没触发，这类"卡住后手动停止"此前完全没沉淀。本次经验库补齐这一环。
+
+**改动（仅 codexd.py + WebConsoleActivity.java + device.html，五符号全不碰、system 前缀逐字节不变）**：
+1. Python 经验库（codexd.py）：新增 `SEARCH_EXP_FILE=/root/codex-web/search_exp.json`（与 Java getFilesDir()/home 共享目录），`_exp_load/_exp_save`（原子写）/`_exp_app_key`（别名归一到包名主键）/`_exp_get`/`_exp_append`（按应用 FIFO 上限12，聚合 success/fail/lessons）/`_exp_finalize_loop`（闭环收尾按结局写教训）/`_ad_close_xy_from_screen`（识别冷启动广告弹层的关闭按钮坐标）。
+2. 教训式策略调整：`_local_search_helper` 读该应用历史 lessons——①有 `ad_blocked` 教训则入口+轮询每屏先检测并 tap 关掉广告弹层（按当前屏实时识别，不写死坐标）；②有 `hint_xy_ok`/`model_text_ok` 教训则轮询识屏找不到 (Input) 控件时用 `_input_box_hint` 定位坐标兜底。成功路径回写 `_exp_scenario`（hint_xy_ok/restart_ok/already_landed/model_text_ok/no_inputbox）。
+3. 闭环贯穿：入口 hook 与 dispatch hook 填充 `self._va_search_exp`（app_key/alias/keyword/scenario），每轮 observe 后检测广告置 `ad_seen`，上层 `_run_device` 统一收尾调用 `_exp_finalize_loop(success)`（单一收尾点，覆盖 6+ return，含用户停止/触顶/未确认）。
+4. 教训映射：success + scenario→hint_xy_ok/model_text_ok/restart_ok/already_ok/search_ok；fail + ad_seen→ad_blocked（"冷启动广告弹层遮挡搜索框，多轮空转后用户停止"）；fail + no_inputbox→no_inputbox；其余 other_fail。
+5. Java（WebConsoleActivity）：NativeBridge 加 `getSearchExp()`/`clearSearchExp()`（读写 home/search_exp.json）；反馈包导出段追加「搜索经验摘要」（各应用成功/失败次数 + 教训中文名×次数 + 最近4次 attempt）。
+6. UI（device.html）：histFoot 加「🧠 搜索经验」查看按钮（modal 弹层展示各应用教训/成功次数/最近尝试）+「清空经验」按钮（confirm 后调 clearSearchExp）。
+
+**缓存红线核算**：五符号哈希全不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a37c9d07），system 前缀逐字节不变（4599），经验库逻辑纯本地、零 token、不进任何发给模型的字节、不新增 action → **命中率零归零**。本版未动提示词。
+
+**验证（代码+真实数据，非推测）**：
+- 抽纯函数用反馈包两次淘宝数据单测：①首次失败 ad_seen=True→写入 lessons={ad_blocked:1}, fail=1；②第二次成功 scenario=model_text_ok→写入 lessons 增 model_text_ok=1, success=1/fail=1；③别名 taobao/包名 com.taobao.taobao 均命中同一条目；④`_ad_close_xy_from_screen` 对反馈包真实广告屏返回 `540 1864`、对正常搜索页返回空（不误伤）；⑤know_ad/know_hintxy 教训可被模块读到驱动策略；⑥FIFO 上限 12（用真实包名 com.jingdong.app.mall 验证）。全部断言通过。
+- py_compile OK；红线 5 符号 ALL PASS；BUILD SUCCESSFUL（默认 debug 签名，Java 编译通过仅有无关 deprecation 警告）；包内 codexd.py 红线 ALL PASS + py_compile OK + 经验模块落点 11 处、device.html 经验 UI 落点 6 处；aapt versionCode=179/versionName=6.41.0-searchmemory；签名 SHA-256 10f78c03...（一致）；整包 MD5 3c30db8cffee8968853ebe97dbb76531；split_v641 19 片合并 MD5 一致。已清理 v6.40 旧包与 split_v640。
+
+**版本号**：178→179，versionName 6.41.0-searchmemory。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：system 前缀与五符号零改动，命中率不因本版归零；沿用 a37c9d07 基线继续累积。
+**待实机验收**：①淘宝首次搜索若冷启动弹广告，模块应据历史教训本地先关广告弹层再识屏补做，不再空转；②多次搜索后 device.html「搜索经验」面板应显示淘宝 ad_blocked/model_text_ok 等教训与成功次数；③反馈包尾部应含「搜索经验摘要」；④「清空经验」后经验归零可重新积累；⑤命中率不因本版归零。
+
+## 2026-12-19 08:30 · v6.42.0-bindretry（修后端 exit(1) 死循环：端口残留占 8123 + bind 静默失败）
+
+**用户诉求**：用户贴两段 boot 日志，反复出现 `[boot] proot 已启动` → `[boot] 后端已退出(1)` → `[guard] backend down (alive=false), restarting` 死循环，后端起不来。未附新反馈包（最新包仍为 v6.40/178 的 FILE_1797638452475，设备 vivo V2352A / Android 16）。
+
+**诊断（代码+日志双重坐实，非推测）**：
+- 两段日志全程零 ` | ` 前缀的子进程输出行。codexd.py 的 `log()` 只写 LOG_PATH 文件、不写 stdout；pump 只透传带 ` | ` 的子进程 stdout/stderr。因此"exit(1)+零 ` | ` 行"不是没跑，而是**静默退出路径被吞掉**。
+- 全文件 `sys.exit(1)` 仅一处：`main()` 里 `ThreadingHTTPServer((BIND,PORT))` bind 失败（EADDRINUSE）。`CXINFO ready` 只在 bind 成功后 print。日志无 ready、exit=1 → 命中这条唯一路径。
+- 根因链：guard 重启用 `p.destroy()` 只给 proot 主进程发信号，proot 内部 `exec` 出来的 codexd 子进程存活并继续占用 8123 → 新 boot 的 codexd bind 失败 → exit(1) → guard 再重启 → 死循环。v6.41 只改 codexd.py 提示词经验库/Java WebConsole/device.html，未动 proot/loader/rootfs/launch.sh/端口逻辑，故本故障与经验库改动无关。
+- 附带发现（日志显示 bug，非故障因）：`BackendService` 428/431 行 `prootExe.getParentFile().equals(nativeDir)` 是 `File.equals(String)`，恒为 false，故日志恒显 `native=false`；路径证据（/data/app/.../lib/arm64、len 与 APK 库一致、canExec=true）证明实际用的就是 native 库。本版保留原样（纯显示、不影响启动，留待后续顺手修）。
+
+**改动（三处，五符号全不碰、system 前缀逐字节不变）**：
+1. codexd.py `main()` bind 段：单次 bind 改为最多 20 次、每次间隔 0.4s（约 8s）重试，等待残留进程释放 8123；占用期间按 attempt 0/5/10/15 打印 `CXDBG bindwait N <err>` 到 stdout（非 `CXINFO ` 前缀，不触发 ready 判定），最终失败打印 `CXDBG bindfail`。pump 会显示为 ` | CXDBG ...`，补齐此前缺失的诊断可见性。
+2. launch.sh 第 5 行静默退出点：`cd /codexweb || exit 1` 改为 `|| { echo "CXDBG cd-failed /codexweb"; exit 1; }`，让另一条静默 exit(1) 路径也可被 pump 看见。
+3. BackendService guard：`p.destroy()` → `p.destroyForcibly()`；重启前新增 `waitPortFree(8123, 6000)` 轮询端口真正释放（连不上=空闲）再 boot，并打 `[guard] port 8123 free/busy` 日志。治本：不再让新进程和残留子进程抢端口。
+
+**缓存红线核算**：五符号哈希全不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a37c9d07），system 前缀逐字节不变（4599）；改动仅在 main() 启动逻辑、launch.sh、Java guard，均不进任何发给模型的字节 → **命中率零归零**。
+
+**验证（代码+真实数据，非推测）**：
+- 本地实跑 bind 重试逻辑：先用 socket 占住端口，后端启动打印 `CXDBG bindwait 0/5 [Errno 98] Address already in use`，端口释放后成功 `CXINFO ready`。证明重试有效且诊断输出走 stdout。
+- py_compile OK；红线 5 符号 ALL PASS；BUILD SUCCESSFUL（默认 debug 签名，Java 编译仅 WebConsoleActivity 无关 deprecation 警告）；包内 codexd.py MD5 与源码一致（12fea689…）、红线 ALL PASS、修复落点 CXDBG bindwait×1 + CXDBG cd-failed×2（注释+代码）；aapt versionCode=180/versionName=6.42.0-bindretry；签名 SHA-256 10f78c03...（一致）；整包 MD5 f5f1b3714dd60effeff1678aee17a596；split_v642 38 片合并 MD5 一致。已清理 v6.41 旧包与 split_v641。
+- LIGHT_ASSETS hash 机制覆盖 codexd.py/launch.sh，覆盖安装即刷新，无需 bump RuntimePayload.VERSION。
+
+**版本号**：179→180，versionName 6.42.0-bindretry。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：system 前缀与五符号零改动，命中率不因本版归零；沿用 a37c9d07 基线继续累积。
+**待实机验收**：①反复重启不再出现 exit(1) 死循环，后端稳定 `CXINFO ready`；②若仍失败，日志应出现 ` | CXDBG bindwait/bindfail` 或 ` | CXDBG cd-failed`，可据此定位是端口占用还是 /codexweb 挂载；③guard 重启日志出现 `[guard] port 8123 free, restarting`；④搜索经验库与命中率不受影响。
+
+## 2026-12-19 08:47 · v6.43.0-focusbeforetext（修软键盘收起复发：自绘输入框未聚焦致 SET_TEXT 失败→回退硬件 PASTE）
+
+**用户诉求**：用户反馈"又出现了虚拟键盘无法弹出，还是之前那样：手机控制自动输入一些东西，结束后软键盘就无法弹出"，附反馈包 FILE_1797640979461（v6.42/180，08:42，vivo V2352A / Android 16）。
+
+**诊断（节点快照+历史 WORKLOG 双重坐实，非推测）**：
+- 唯一收键盘机制（v6.33 WORKLOG 已坐实）：text 动作回退到 `input keycombination 113 29; input keyevent 279`（硬件 Ctrl+A+PASTE）→ Android 判定有物理键盘 → 收起软键盘 → 用户点输入框弹不出。
+- 反馈包诊断段 `inputbox_diag.log` 两次输入快照对比：①08:33:25 玩具车（淘宝，成功）——输入框 `editable=true focused=true setTextAction=true acts=[...SET_TEXT...]` → ACTION_SET_TEXT 命中、键盘保持；②08:35:08 手机（闲鱼兜底，收键盘）——输入框 `editable=true focused=false setTextAction=false acts=[CLICK|0x40]`（自绘框未聚焦态）→ performAction(SET_TEXT) 返回 false → 回退 PASTE → 收键盘。关键变量是"输入框是否聚焦"，同应用聚焦态命中、未聚焦态失败。
+- 上游诱因（非本版范围）：闲鱼任务模块 T1 `helper_done` 交回结果页，但顶部残留旧词"玩具车× @161,142"，模型据此判定"没搜到手机"→点删除→重搜→落到自绘框未聚焦态→text 回退 PASTE。这是 v6.39 想抑制但复发的"模块交回后重复搜"，提示词层已写"结果页直接处理、绝不重复 tap/text"，本版不动提示词（守缓存红线），留待观察。
+- v6.43 只修 native 输入通道，与 v6.42 的 bind 修复、v6.41 经验库无关。
+
+**改动（仅 PhoneControl.kt，五符号全不碰、system 前缀逐字节不变）**：
+- `trySetTextViaAccessibility` 第一次扫描定位到输入框后，若 `!isFocused`：按 actionList 优先 `ACTION_FOCUS`、退 `ACTION_CLICK`、再退 `ACTION_FOCUS` 主动聚焦（触屏语义、零硬件 keyevent），打点 `text pre-focus focusOk=...`；等 300ms 后重新全树扫描，优先聚焦可编辑节点、兜底按中心坐标 ±28px 匹配，再 performAction(SET_TEXT)。已聚焦输入框（v6.33 起的成功路径）因 `if(!isFocused)` 守卫不受影响、零回归。
+- 目的：让自绘框未聚焦态先聚焦、暴露 SET_TEXT action 后走无障碍通道，全程不回退 PASTE、不注入硬件 keyevent、不收软键盘。仍失败才保留原 PASTE 兜底（防御性，不误伤标准框）。
+- v6.42 发现的 `native=false` 日志 bug（`getParentFile().equals(nativeDir)` 是 File.equals(String) 恒 false）本版仍保留，纯显示、不影响启动，留待后续顺手修。
+
+**缓存红线核算**：五符号哈希全不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a37c9d07），system 前缀逐字节不变（4599）；改动仅 native Kotlin 输入通道、不进任何发给模型的字节 → **命中率零归零**。
+
+**验证（代码+真实数据，非推测）**：
+- 反馈包 20000 字诊断段逐条核算，锁定两次快照的输入框节点形态差异（focused/setTextAction/acts）与回退链条；核对 executeUnicodeText 通道选择代码确认 PASTE 触发条件。
+- Kotlin 编译通过（compileDebugKotlin）；红线 5 符号 ALL PASS；BUILD SUCCESSFUL（默认 debug 签名）；aapt versionCode=181/versionName=6.43.0-focusbeforetext；签名 SHA-256 10f78c03...（一致）；classes.dex 内确认 `text pre-focus focusOk=`/`focusOk`/lambda 符号 `PhoneControl$trySetTextViaAccessibility$...$focusOk` 落点；整包 MD5 bc0d3b57ffae70bcf6c620418ce5f6e5；split_v643 38 片合并 MD5 一致。已清理 v6.42 旧包与 split_v642。
+
+**版本号**：180→181，versionName 6.43.0-focusbeforetext。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：system 前缀与五符号零改动，命中率不因本版归零；沿用 a37c9d07 基线继续累积。
+**待实机验收**：①闲鱼/淘宝自绘框输入后软键盘保持可用（不再 focused=false active=false），用户点输入框能正常弹出；②诊断段应出现 `text pre-focus focusOk=true` 且 do_text out 仍为"已通过无障碍 ACTION_SET_TEXT 输入"，不再走"剪贴板输入（全选替换）"；③标准框（蓝心小V 等）已聚焦路径零回归；④若仍回退 PASTE，日志会记录 focusOk=false，下版据 actionList 精确定夺（可能需要恢复 commitText 通道，v6.27 曾因 appsearch 卡在输入之前未验证价值）；⑤模块交回后重复搜的残留旧词问题若反复，另起版本处理提示词/结果页校验（会碰缓存，需用户确认）。
+
+## 2026-12-19 11:31 · v6.44.0-imerecover（修任务完成后点输入框键盘弹不出：设备控制把窗口焦点/IME 会话挂到外部 app，结束未归还）
+
+**用户诉求**：用户反馈"又出现了一次任务完成后键盘无法点击输入框呼出，必须切换到微信或者快捷页点输入框才能恢复"，附反馈包 FILE_1797650487474（v6.43/181，11:21，vivo V2352A / Android 16）。用户进一步指出"是最后一个任务导致的，看最后完整流程"。
+
+**诊断（输入通道排除法 + 最后任务时间线 + 代码链路三重坐实，非推测）**：
+- 输入通道本次**完全正常**，与 v6.43/v6.33 机制都不同：反馈包诊断段 7 次快照的输入框节点全部 `focused=true、有 SET_TEXT action`，do_text out 明写"已通过无障碍 ACTION_SET_TEXT 输入"，零 PASTE、零 `input keyevent 279`。v6.43 的 pre-focus 守卫只在 `!isFocused` 时触发，本次零次触发 → v6.43 修复对本次无效。
+- 排除硬件键盘机制（v6.33）：物理键盘判定是全局状态，切 app 不会恢复；用户"切微信/快捷页点输入框才恢复"说明 IME 服务本身正常，只是**当前窗口的 IME 会话/焦点被挂起**。
+- 最后任务（11:20:41 到b站搜deep seek）流程：`appsearch 深链 → do_openapp tv.danmaku.bili（重启应用抢前台焦点）→ do_tap 输入框 → do_tap 清残留 → input text deep seek（纯 ASCII走 input text，非 PASTE）→ do_tap 发送 → do_tap_text 点进视频 → finish`。关键特殊点是 do_openapp 把 bili 拉到前台，系统窗口焦点/IME 会话随之转到外部 app 窗口。
+- 代码链路缺口（三处叠加）：①任务期间所有 `input tap`/`input keyevent` 经 Shizuku shell 注入到外部 app，焦点外移；②前端 `case end → autoArchiveAndClear()` 只清 chatLog、不 re-focus `#prompt`、不通知 native 恢复 IME；③native `WebAiChatWindow.focusInputBox()` 只在 `show()`/`onPageFinished` 调用，任务结束路径完全不触发，且其注释明确"故意不碰 IME、靠用户点 WebView 输入框触发"。结果：用户点 WebView 里的 `#prompt` 时，窗口 IME 会话仍挂在外部 app/已挂起态，`showSoftInput` 被系统静默忽略 → 键盘弹不出；切到微信/快捷页使窗口焦点重新分配、IME 会话重建 → 恢复。与用户描述严丝合缝。
+- 主线对话窗确认为 `WebAiChatWindow`（AppListPanel:550 实例化），非 AiChatOverlay（曾一度误查，已纠正）。
+
+**改动（仅 native/WebView 两层，五符号全不碰、system 前缀逐字节不变、codexd.py 本版零改动）**：
+1. `WebAiChatWindow` companion 新增 `@JvmStatic onTaskFinished()`：拿 activeRef，双守卫（可见 + windowAdded）下调用实例方法。
+2. `WebAiChatWindow.restoreImeAfterTask()`：所有 WebView/IME 操作经主线程 handler 串行（finishFromResult 可能来自 SSE 后台线程）；先 `hideSoftInputFromWindow` 解除挂在外部 app 的旧会话 → `web.requestFocus()` + JS `document.getElementById('prompt').focus()` 重新聚焦 → 延时 120ms/400ms 两次 `showSoftInput(web, 0)`/`SHOW_FORCED` 强制重建 IME 会话（兼容 vivo 首次静默忽略）。双守卫确保用户已切走/收起浮层时不打扰。
+3. `AiConsoleClient.finishFromResult()` 在 `notifyListeners()` 后调用 `WebAiChatWindow.onTaskFinished()`（runCatching 包裹，失败不影响收尾）。精准命中"任务完成后"这一刻。
+
+**为何等价于用户手动恢复**：用户切 app 的本质是让窗口焦点重新分配、IME 会话重建；本修法在任务结束瞬间主动执行 hide→refocus→show，达到同样效果但自动化，用户无需再切 app。
+
+**缓存红线核算**：codexd.py 本版完全未改，五符号哈希全不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a37c9d07），system 前缀 4599 字节不变；改动仅 native Kotlin（WebAiChatWindow/AiConsoleClient），不进任何发给模型的字节 → **命中率零归零**。
+
+**验证（代码+真实数据，非推测）**：
+- 反馈包 20000 字诊断段逐条核算，确认输入通道全正常、7 次快照节点形态、最后任务 do_openapp 焦点转移链；核对 executeUnicodeText/搜索模块 build() 确认纯 ASCII 走 input text 非 PASTE；核对前端 case end/autoArchiveAndClear 确认无 IME 恢复；核对 native finishFromResult/render 确认无焦点归还；核对 WebAiChatWindow focusInputBox 注释确认故意不碰 IME。
+- Kotlin 编译通过（仅 SHOW_FORCED deprecated 警告）；红线 5 符号 ALL PASS；BUILD SUCCESSFUL（默认 debug 签名）；aapt versionCode=182/versionName=6.44.0-imerecover；签名 SHA-256 10f78c03...（一致）；classes.dex 内确认 `onTaskFinished`/`restoreImeAfterTask`/`restoreImeAfterTask: hide+refocus+show scheduled` 及 lambda 符号落点；整包 MD5 fb343f146682d74374fd930fdd34c5f6；split_v644 38 片合并 MD5 一致。已清理 v6.43 旧包与 split_v643。
+
+**版本号**：181→182，versionName 6.44.0-imerecover。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：codexd.py 与五符号零改动，命中率不因本版归零；沿用 a37c9d07 基线继续累积。
+**待实机验收**：①任务完成后直接点对话输入框即可弹出软键盘，无需再切微信/快捷页；②标准输入框输入与发送不受影响，restoreImeAfterTask 不误伤正常对话/自动朗读；③用户已切走或收起浮层时双守卫生效，不自动弹键盘打扰；④若仍弹不出，下版在 restoreImeAfterTask 加更详细的窗口焦点/IME token 诊断（本版先记录 `restoreImeAfterTask: hide+refocus+show scheduled` 到 ExternalLogger），据反馈包精确定夺；⑤v6.43 提的"模块交回后残留旧词重复搜"问题本版仍未动（会碰提示词、缓存归零），如反复出现另起版本并先确认。
+
+## 2026-12-19 12:16 · v6.45.0-inputprimitive（第一步：输入链路机械层公共化，零缓存影响）
+
+**用户诉求**：用户转述隔壁 AI 建议"把输入链路这种可逐步验证的动作链下沉为本地原语，本地逐步执行+逐步验证，失败交回模型；模型只在链路前后做决策"，并要求"①和②一起做，机械层先出再改提示词"。本版为①机械层（先出），②提示词结构化入口留下一版。
+
+**架构调研（代码实证，非推测）**：
+- 主编排 prompt = DEVICE_PLAN_PROMPT（:4094），内置模块清单 = builtin_modules()（:2191）；二者拼成 `sys_prompt = DEVICE_PLAN_PROMPT + catalog`（:4986）发给主编排。都不在五符号红线内，但改它们会让主编排缓存（反馈包 cached=1536/1408 那段）归零——这正是②的代价，本版不碰。
+- 五符号红线：CTX_CONTRACT/DEVICE_ACTIONS/device_validate/AGENT_ACTIONS/AGENT_DECIDE_PROMPT。DEVICE_ACTIONS（动作白名单校验常量，不进 system 前缀缓存）属于红线之一，加 chat 动作要动它——留给②。
+- 用户"流程一样"的直觉对一半：搜索模块机械段（点框→清残留→text→点发送→等结果，原 codexd.py:1378-1415）确实是通用输入链，可复用；但搜索能零 token 接管的真正前提是主编排产出了 appsearch 这个带关键词的结构化单动作（_appsearch_keyword_from_prior 从 prior_lines 抽 "<别名> <关键词>"）。对话任务（如"向蓝心小V问候"）主编排只产出 openapp，要输入的内容是模型现想的，本地无从提前得知——所以必须②加结构化入口才能让对话也零 token。
+
+**改动（仅 codexd.py 本地 helper 区，五符号全不碰、system 前缀逐字节不变）**：
+1. 新增公共机械层 `_local_input_chain(ctx, keyword, xy, screen, acts, tag, wait_after=1.2)`：把"点输入框→清残留→text→点发送键/ENTER→等结果"封装为逐步执行+逐步验证的公共函数；每步 observe 都写回 ctx["final_screen"]（失败前也保留最新屏供交回模型）；tag 只用于反馈包 emit 文案，不进模型字节。
+2. `_local_search_helper` 机械段改为调用公共层（tag="搜索模块"，wait_after=1.2），行为等价；原内联代码删除。
+3. 新增 `@register_local_helper("chat")` = `_local_chat_helper`：arg="<应用别名或包名> <内容>"，打开应用→轮询识屏找输入框（写回最新屏）→复用公共机械层输入并发送（wait_after=1.6 等对方回复）→交回结果页；找不到输入框则 handled=False 交回模型。本版仅就位、未接主编排入口（②再接）。
+
+**缓存红线核算**：五符号哈希全不变（b015910e/28c7ce1d/c1b117e9/e0ef5eda/a37c9d07），AGENT_DECIDE_PROMPT 4599/DEVICE_PLAN_PROMPT 2469/CTX_CONTRACT 1743 字节逐字节不变；改动仅在本地 helper 函数体，不进任何发给模型的字节 → **命中率零归零**。codexd.py MD5 12fea689→8bcdbc17。
+
+**验证（代码+单测，非推测）**：py_compile OK；红线 5 符号 ALL PASS；公共层存在性/注册单测（_local_input_chain/_local_chat_helper 可调用、chat/appsearch 已注册）；mock ctx 跑公共层动作序列 = tap 输入框→text→退化 ENTER、acts 与 final_screen 写回正确；确认 search helper 调用公共层（_local_input_chain in source）。BUILD SUCCESSFUL（默认 debug 签名）；aapt versionCode=183/versionName=6.45.0-inputprimitive；签名 SHA-256 10f78c03...（一致）；包内 codexd.py MD5 8bcdbc17 与源码一致、公共层落点 _local_input_chain×5 + chat helper×1、红线 ALL PASS；整包 MD5 767b3fd3b9f5f8de94ea47faaa3bfcd0；split_v645 38 片合并 MD5 一致。已清理 v6.44 旧包与 split_v644。
+
+**版本号**：182→183，versionName 6.45.0-inputprimitive。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：system 前缀与五符号零改动，命中率不因本版归零。
+**已知边界**：①本版 chat helper 未接主编排入口，对话任务行为与 v6.44 完全一致（本版是地基，用户看不到对话变化，属预期）；②search 重构为公共层后行为等价（已单测动作序列），实机请顺带确认闲鱼/淘宝/bili 搜索不受影响；③第二步（v6.46）将加 chat 内置模块 + DEVICE_PLAN_PROMPT 规则 + DEVICE_ACTIONS 白名单（动红线基线）+ 两处 hook 入口，缓存归零后再重累积。
+
+## 2026-12-19 12:26 · v6.46.0-chatentry（第二步：对话输入链接入主编排结构化入口，缓存部分归零）
+
+**用户诉求**：接 v6.45，"①和②一起做，机械层先出再改提示词"。本版为②——给对话输入链一个像 appsearch 那样的结构化入口，让"向蓝心小V问候"这类任务也走本地逐步执行、从 5 轮压到 1-2 轮。
+
+**改动（codexd.py + PhoneControl.kt，复用 v6.45 公共机械层）**：
+1. `DEVICE_ACTIONS` 加 `"chat"`（175->183 字节，md5 28c7ce1d->1bc5cb5d）——**五符号中唯一变动项**，红线基线已更新（/tmp/check_redline.py，旧版备份 check_redline.py.bak_v645）；该常量是动作白名单校验常量、不进 system 前缀缓存。
+2. `DEVICE_ARG_RE["chat"]` 加宽松正则（第一段别名/包名、第二段内容）；chat 经本地 helper 拦截执行，native 仅兜底 openapp，安全性由 native launchTargetPkg 的别名白名单+包名正则双层保证。
+3. `_APP_ALIAS_PKG` 加对话应用别名（蓝心小V/小V/元宝/豆包/通义/文心一言）。
+4. `builtin_modules()` 新增内置模块 `sk-chat0001`「对话输入」(action=chat, 参数 应用/发送内容)。
+5. `DEVICE_PLAN_PROMPT` 加规则10：发消息/问候/提问类用「对话输入」模块，末尾编排识别当前屏幕；原规则10顺延为11。**这是主编排 system 前缀的一部分 → 主编排缓存归零（反馈包 cached=1408~1536 那段一次性 miss）**。
+6. 新增 `_chat_arg_from_prior()`；两处 hook（视觉闭环 step_no==1 入口 + AI 输出 chat 动作后）加 chat 本地接管分支，交回后 `input_box_hint_done[0]=True` 抑制重复输入。
+7. `PhoneControl.kt`：actions() 加 "chat"→对话输入；launchTargetPkg 支持 chat（复用别名/包名解析）；shell build 加 chat 分支兜底为 monkey 拉起应用（解析第一段别名/包名），主编排 deterministic 阶段 submit chat 时不报错。
+
+**缓存红线核算（与用户明确约定的代价）**：
+- `AGENT_DECIDE_PROMPT` 4599 字节 / md5 a37c9d07 **未动**——视觉闭环每轮缓存（反馈包里 cached=1024~4224 的大头）**不受影响**，token 成本上升有限。
+- `DEVICE_PLAN_PROMPT` + catalog（内置模块清单）变了 → 主编排那一次调用的 system 前缀缓存归零，首次运行新版一次性 miss，之后重新累积。这是本版唯一缓存代价，用户已明确接受"改提示词缓存归零"。
+- 五符号：CTX_CONTRACT/device_validate/AGENT_ACTIONS/AGENT_DECIDE_PROMPT 哈希全不变，DEVICE_ACTIONS 有意变更并更新基线 → 红线 ALL PASS（新基线）。
+- codexd.py MD5 v6.45 8bcdbc17→v6.46 1236bdfa。
+
+**验证（代码+单测，非推测）**：py_compile OK；红线 5 符号按新基线 ALL PASS；chat 参数校验（蓝心小V/包名/豆包 pass、非法别名由下层 alias_to_pkg 交回模型兜底）；别名解析、_chat_arg_from_prior 提取、内置对话模块 action=chat、主编排规则10 含"对话输入/发消息"、chat helper 注册全部单测通过；chat helper 端到端 mock（打开应用→轮询→找不到输入框→handled=False 交回模型 + final_screen 写回）验证失败路径安全。BUILD SUCCESSFUL（默认 debug 签名）；aapt versionCode=184/versionName=6.46.0-chatentry；签名 SHA-256 10f78c03...（一致）；包内 codexd.py MD5 1236bdfa 与源码一致、红线 ALL PASS、native 对话别名落点（com.vivo.ai.copilot/com.doubao.chat）在 dex；整包 MD5 5e943852ae6c7cf290aef466c1373e9c；split_v646 38 片合并 MD5 一致。已清理 v6.45 旧包与 split_v645。
+
+**版本号**：183→184，versionName 6.46.0-chatentry。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：主编排缓存归零（一次性 miss 后重累积），视觉闭环每轮缓存零影响；红线基线更新为 DEVICE_ACTIONS=1bc5cb5d。
+**待实机验收**：①"向蓝心小V问候"类任务主编排产出「对话输入」模块，视觉闭环第1轮本地接管、轮次从 5 压到 1-2，反馈包出现"【本地对话输入助手·未耗token】"；②对话发送后对方回复页不再被诱导重复 tap/text（input_box_hint_done 抑制生效）；③搜索任务（闲鱼/淘宝/bili）零回归（公共机械层 v6.45 已等价验证）；④主编排缓存首次 miss 属预期，观察后续轮次命中率回升；⑤若对话页面识屏找不到输入框（自绘框/未聚焦），本地交回模型、不误操作；⑥AGENT_DECIDE_PROMPT 未动，若对话交回后 AI 仍重复输入，再考虑同步该符号（会动视觉闭环缓存，需另起版本并确认）。
+
+## 2026-12-19 12:37 · v6.47.0-chatdidtext（chat 助手 did_text 登记缺失修复：消除重复发送 + 退出码1假失败）
+
+**用户诉求**：最后几轮蓝心小V测试反馈包 FILE_1797654881370.json 暴露新问题——"告诉蓝心小V：行"这一轮 chat 助手明明已发送成功，却重复发了一遍、且归档退出码1。
+
+**根因（时间线+代码双向坐实，非推测）**：
+1. chat 助手（v6.46 公共机械层）在闭环外本地执行完整输入链（do_openapp→do_tap→do_text→do_tap→helper_done），反馈包 T1 坐实已发送「行」。
+2. 模型 T1 报 finish 却被通用达成校验驳回："本轮还没有输入过任何文字"。原因：目标"**告诉**蓝心小V：行"命中 `_SEND_TEXT_INTENT_RE`（含"告诉"），`goal_achieved()` 要求 `did_text=True`；但 `did_text[0]` 仅在两处置位——闭环内 `action=="text"`（6043行）与主编排 history 扫描 `已执行...（text `（5391-5395行）。chat 助手经 `_local_input_chain` 在闭环外以 `submit("text",...)` 执行，emit 文案是"对话模块:输入内容"、history 写的是"【本地对话输入助手】"，两处都登记不到 → did_text 恒 False → 误判 not_yet。
+3. 驳回后模型照提示又 tap_text 输入框→text「行」→tap 发送键，**重复发了一遍**（反馈包 T5 屏幕出现两条"行"@929,1151 与 @929,1652）。
+4. `goal_reject_count` 累积到 1，T5 第二次 finish 时 screen=「正在思考…」无终态信号、verdict=unknown 且 count≥1 → `goal_unconfirmed=True` → 归档 `exit=1` 假失败（反馈包顶部失败记录）。
+5. 对照组：前两轮"讲个笑话""再来一个"goal 不含"告诉/发送/输入"等词，不触发发送类校验，故正常——唯独"告诉X：内容"句式命中才暴露此契约缺口。
+
+**改动（codexd.py 一处，v6.47）**：在 chat 助手 `if _hres.get("handled"):` 分支补 `did_text[0]=True`（5593-5599行）。handled 即代表公共机械层已执行 text，显式登记消除达成校验误驳回。
+
+**红线/缓存**：五符号哈希全不变（CTX_CONTRACT=b015910e / DEVICE_ACTIONS=1bc5cb5d / device_validate=c1b117e9 / AGENT_ACTIONS=e0ef5eda / AGENT_DECIDE_PROMPT=a37c9d07），AGENT_DECIDE_PROMPT 仍 4599 字节——system 前缀零改动，视觉闭环每轮缓存不受影响，命中率不归零；修复后反而少一轮重复模型往返、省 token。仅闭环内运行态变量，不碰任何发给模型的字节。
+
+**验证（代码+单测，非推测）**：py_compile OK；红线 ALL PASS（源码+包内双跑）；chat helper handled 分支 did_text 置位、发送意图正则命中"告诉"、两处 did_text 原置位路径未动——全部核对。BUILD SUCCESSFUL（默认 debug 签名）；aapt versionCode=185/versionName=6.47.0-chatdidtext；签名 SHA-256 10f78c03...（一致）；包内 codexd.py MD5 7c054086 与源码一致、落点 assets/payload/codexweb/codexd.py；整包 MD5 1f48f3e2e9ca47febe3a68d2ed1c47a9；split_v647 38 片合并 MD5 一致、cmp 相同。
+
+**版本号**：184→185，versionName 6.47.0-chatdidtext。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：零归零——五符号与 system 前缀未动，命中率不受影响。
+**待实机验收**：①"告诉蓝心小V：行"类句式不再重复发送、不再 exit=1，反馈包失败记录消失；②"讲个笑话""再来一个"等非发送意图句式行为不变；③对话交回后对方回复页仍不诱导重复 tap/text（input_box_hint_done 抑制仍在）；④搜索/删除/播放类任务零回归（did_text 仅 chat handled 分支新增置位）。
+
+## 2026-12-19 13:11 · v6.48.0-localcommit（所有输入共用同一套本地提交动作：text 后本地保守点发送键，省 AI 一轮往返）
+
+**用户诉求**：微信那轮反馈包 FILE_1797655524340.json——"去微信文件传输助手发送：1"用了 5 轮决策（进会话→点框→text→tap发送→finish），用户觉得顺利应 4 次识屏内完成、用不到一万多 token；并问超长等待是 AI 还是本地。上一轮已答：token 是累计流量口径非计费（真实全价 input 仅约 2079、命中率 84.7%）、超长等待是 DeepSeek 服务端 `urlopen` 阻塞（看门狗 5701-5714）。用户随后定调"我觉得所有输入行为都可以用那一套本地动作"——即不给微信开特例，把公共机械层推广为所有 text 输入的统一底座。
+
+**方案（遵守"机械层先出、缓存零归零"）**：视觉闭环 `action=="text"` 成功后，本地补一个保守提交动作——native text 已自带"聚焦+写入+读回"，本地不重复点框（v6.25 实证 text 前额外 tap 会点掉焦点、收起键盘）。text 写回最新屏后，若屏上有 a11y 标注"疑似发送键·输入行最右"且刚输入文字确实落地，本地直接 tap 该坐标提交、等结果页写回 screen；AI 下一轮看到已发送页自然 finish，省掉它单独输出一次 tap 发送键的决策往返。数字键盘/表单/搜索页无"疑似发送键"标注 → 不自动提交，交回 AI 决定下一步，零误伤。
+
+**改动（codexd.py 三处，v6.48）**：
+1. 新增 `_local_commit_xy(screen, content)`（1279 行）：纯本地判定，双条件（疑似发送键标注 + 输入文字落地）才返回坐标 "x y"，否则 ""。
+2. 闭环状态新增 `_local_commit_done=[False]`（5404 行）：每任务只自动提交一次，防 AI 后续重复 text 时再次自动提交致重复发送。
+3. 闭环 text 后的 observe 写回点插入通用本地提交段（6151 行）：命中则 tap 发送键→等→observe 写回→抑制 input_box_hint/enter_pending_nudge→history 写"本地提交"说明；零 token。
+
+**单测（ast 提取真实判定函数 + 反馈包真实屏幕，7/7 PASS）**：微信聊天页+文字落地→提交 @954,2154；微信页文字未落地→不提交；设闹钟数字键盘→不提交；表单保存→不提交；搜索页搜索键→不提交；空屏→不提交；蓝心小V聊天页→提交 @954,1468。py_compile OK。
+
+**红线/缓存**：五符号哈希全不变（CTX_CONTRACT=b015910e / DEVICE_ACTIONS=1bc5cb5d / device_validate=c1b117e9 / AGENT_ACTIONS=e0ef5eda / AGENT_DECIDE_PROMPT=a37c9d07），AGENT_DECIDE_PROMPT 仍 4599 字节——system 前缀零改动，视觉闭环每轮缓存不受影响、命中率不归零。本版只加运行态执行逻辑与本地提示，不改任何发给模型的 system 字节；省一轮模型往返、省 token。
+
+**验证**：BUILD SUCCESSFUL（默认 debug 签名）；aapt versionCode=186/versionName=6.48.0-localcommit；签名 SHA-256 10f78c03...（一致）；包内 codexd.py MD5 1c9229d4 与源码一致、落点 assets/payload/codexweb/codexd.py；包内红线 ALL PASS；整包 MD5 63020eeed4d18872c9584ffd887bdea4；split_v648 38 片合并 MD5 一致、cmp 相同。
+
+**版本号**：185→186，versionName 6.48.0-localcommit。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：零归零——五符号与 system 前缀未动，命中率不受影响。
+**待实机验收**：①微信"进文件传输助手发送 1"从 5 轮降到约 3 轮（进会话→text[本地自动发送]→finish），不再单独 tap 发送键、token 明显下降；②设闹钟/表单/搜索/删除/播放类零误伤（无"疑似发送键"标注不自动提交）；③蓝心小V/微信聊天页已发送后 AI 不重复输入、不重复点发送（_local_commit_done + input_box_hint 抑制）；④长等待仍属服务端波动，本版不涉及。
+
+## 2026-12-19 13:28 · v6.49.0-bindfix（launch.sh 启动前清理残留 codexd 孤儿进程，根治 8123 bindfail 死循环）
+
+**用户诉求**：实机 boot 日志再现后端死循环——`CXDBG bindwait 0/5/10/15 Address in use → bindfail → 后端已退出(1) → [guard] backend down (alive=false), restarting`，反复重启后端始终起不来。
+
+**根因（日志+代码双向坐实，非推测）**：
+1. codexd 自身 bind 重试 20 次×0.4s≈8s 全失败（codexd.py 11140-11152），说明这 8 秒内 8123 一直被占，非瞬时抖动。
+2. 关键在 `alive=false`：`p.destroyForcibly()`（BackendService.java 316 行，v6.42 加）只能杀 Java 直接启动的 proot 父进程——但它已死；proot 内部 exec 出来的 codexd 子进程成了**孤儿**，继续监听 8123，destroyForcibly 根本够不到它。
+3. `waitPortFree(8123,6000)`（318 行）等 6 秒，孤儿不会自己退，必然 false；但 319 行是 `still busy, restarting anyway`——明知端口占用照样重启，新 codexd 必然再次 bindfail → guard 再重启，死循环。
+4. 这是 v6.42 修复的盲区：当时假设"父进程活着、子进程残留"，靠 destroyForcibly 杀父；本次场景是"父进程已死、只剩孤儿"，destroyForcibly 无从下手。Java 层看不到 proot 内部 PID，无法按端口杀进程。
+
+**改动（launch.sh 一处，v6.49）**：在 `exec python3` 之前，遍历 `/proc/[0-9]*/cmdline`（25-38 行），凡 cmdline 含 `codexd.py` 且非自身 `$$` 的进程，一律 `kill -9`，并打 `CXDBG stale-codexd-kill <pid>` 到 stdout 供诊断。此刻本脚本是 `/bin/sh /codexweb/launch.sh`，cmdline 不含 codexd.py；`$$` 二次保险——双重保证不误杀。每次 boot（含首次冷启动）都执行，能清掉任何历史残留孤儿；清理后由 codexd 原有 8 秒重试兜底。
+
+**红线/缓存**：launch.sh 改动不触碰 codexd.py 五符号（CTX_CONTRACT=b015910e / DEVICE_ACTIONS=1bc5cb5d / device_validate=c1b117e9 / AGENT_ACTIONS=e0ef5eda / AGENT_DECIDE_PROMPT=a37c9d07），AGENT_DECIDE_PROMPT 仍 4599 字节——system 前缀零改动、视觉闭环与主编排缓存均不受影响、命中率不归零。未改任何发给模型的字节。
+
+**验证（代码+单测+包内，非推测）**：shell 清理逻辑单测（模拟 /proc 四个进程）——只命中两个 codexd.py（111/444），本脚本(222)与 zygote(333)不误杀，PASS；py_compile OK；sh -n OK；红线源码+包内 ALL PASS；包内 codexd.py MD5 1c9229d4 与源码一致；包内 launch.sh 含清理逻辑且语法 OK。BUILD SUCCESSFUL（默认 debug 签名）；aapt versionCode=187/versionName=6.49.0-bindfix；签名 SHA-256 10f78c03...（一致）；整包 MD5 dffad01ac078a22824c8abfb07de863e；split_v649 38 片合并 MD5 一致、cmp 相同。
+
+**版本号**：186→187，versionName 6.49.0-bindfix。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：零归零——五符号与 system 前缀未动，命中率不受影响。
+**待实机验收**：①复现该死循环场景（反复重启后端）不再 bindfail、后端能起来，日志出现 `CXDBG stale-codexd-kill <pid>` 证明清理生效；②正常冷启动无残留时不影响启动速度、不误杀；③搜索/对话/输入等视觉闭环功能零回归（未碰 codexd.py）。
+
+## 2026-12-19 14:00 · v6.50.0-sendfinish（补发送类就地成功检测：消除"消息已发出却空转 swipe 到 exit=1"假失败）
+
+**用户诉求**：验收包 FILE_1797659587191.json 里微信「文件传输助手发送2/3」两轮都失败（退出码1），都卡在反复 swipe"查看最新消息"。用户上一轮反馈蓝心小V新问题已修（v6.47）；本轮聚焦微信这类"进会话发短消息"。用户 declined 修复范围选择题，按既定原则直接执行最小改动方案。
+
+**根因（反馈包时间线+代码双向坐实，非推测）**：
+1. 两轮消息其实都**真正发出去了**——发送2 T5 `do_tap_text 发送 ✓ arg=发送`、发送3 T4 `do_tap_text 发送 ✓ arg=发送`；`did_text[0]` 也早已 True（text "2"/"3" 成功）。
+2. 但短数字淹没在长聊天记录里，屏幕 OCR 看不到刚发的"2"/"3"，AI 无法确认发送成功，就一直 `swipe 向上滑动查看最新消息`（发送2 T7/T8、发送3 T6/T7），从不主动报 finish。
+3. `goal_achieved()` 的发送分支（1860 行）只在 AI **主动报 finish** 时才被调用（5979 行）；AI 不报 finish → 该判定永不触发 → 16 步触顶（6320 行 `未能确认完成`）或中途网络失败 → 归档 `exit=1` 假失败。
+4. 对照：播放类（6290 行 `screen_has_playback` 就地检测）、删除类（6306 行 `delete_confirm_seen` 就地检测）都有"就地成功检测、立即收尾"，唯独**发送类缺这一环**——这是架构缺口，不是提示词问题（上一轮已用 history 注入解决"别重复发送"，但解决不了"看不到回显就空转"）。
+5. v6.48 本地提交在此场景也帮不上：`_local_commit_xy` 只认 a11y 标注"疑似发送键"，微信聊天页控件段无此标注 → 返回空，是 AI 自己 tap_text "发送"发出的。
+
+**修复（纯本地、零 token、不碰五符号/system 前缀）**：给发送类补齐与播放/删除平级的"就地成功检测"，四处改动：
+1. 新增 `_is_send_key_arg(arg)`（1304 行）：精确判定 tap 目标是否真是"发送"键——只认 `发送/发送键/发送按钮/send`（去坐标、去括号、去空白），**不认** `发送验证码/发送文件/转发/搜索/保存`，杜绝表单场景误判。
+2. 新增 `_MULTI_SEND_RE`（1300 行）：识别"分别/依次/先发再发/每条"等一次发多条意图，这类任务不做就地收尾（要等全部发完）。
+3. 闭环状态新增 `send_commit_done=[False]`（5426 行）+ 状态维护（6095-6099 行）：新 text 输入重置标志（支持一次发多条），随后成功 tap 精确"发送"键且 did_text 为真则置位；v6.48 本地提交点发送键也置位（6198 行）。
+4. 循环末尾就地检测（6350-6365 行）：`目标为发送意图 && 非多条 && did_text && send_commit_done` → `emit_vstep("finish", ..., "文字已输入且已点发送键提交，就地确认发送完成")` 并 return，不再让 AI 多走一步空转。
+
+**判定稳健性（严防假成功，比假失败更恶劣）**：双真门槛（确实 text 过 + 确实点过发送键）才收尾；只点开输入框/只点发送键/tap 非发送按钮都不置位；多条发送任务显式排除；发送类 goal 才触发（_SEND_TEXT_INTENT_RE），导航/播放/删除/设闹钟零影响。
+
+**单测（ast 提取真实判定函数，26/26 PASS）**：①发送键 arg 精确匹配 7/7（发送/发送键/发送按钮/send/带坐标/带括号/带空白→True）；②非发送键不误伤 9/9（发送验证码/发送文件/搜索/保存/转发/确定/提交订单/空/发给张三→False）；③多条排除 7/7（单条发送/告诉/给A发消息→False，分别/依次/先发再发/每条→True）；④状态机 3/3（text 重置、点发送置位、多条不提前收尾）。py_compile OK。
+
+**红线/缓存**：五符号哈希全不变（CTX_CONTRACT=b015910e / DEVICE_ACTIONS=1bc5cb5d / device_validate=c1b117e9 / AGENT_ACTIONS=e0ef5eda / AGENT_DECIDE_PROMPT=a37c9d07），AGENT_DECIDE_PROMPT 仍 4599 字节——system 前缀零改动、视觉闭环与主编排缓存均不受影响、命中率不归零。本版只加运行态执行逻辑与本地提示，不改任何发给模型的 system 字节；消除 3-4 轮 swipe 空转，反而省 token。
+
+**验证**：BUILD SUCCESSFUL（默认 debug 签名）；aapt versionCode=188/versionName=6.50.0-sendfinish；签名 SHA-256 10f78c03...（一致）；包内 codexd.py MD5 cb683304 与源码一致、落点 assets/payload/codexweb/codexd.py；包内红线 ALL PASS；整包 MD5 66358fce01d7c96c74cf2fbc63677341；split_v650 38 片合并 MD5 一致、cmp 相同。v6.49 launch.sh bindfix 逻辑保留未动。
+
+**版本号**：187→188，versionName 6.50.0-sendfinish。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：零归零——五符号与 system 前缀未动，命中率不受影响。
+**待实机验收**：①微信"文件传输助手发送2/3"点发送后立即收尾，不再 swipe 空转、不再 exit=1，日志出现 finish 就地确认；②一次发多条（分别发给A和B）不被提前收尾，等全部发完；③发送验证码/搜索/保存/转发等非聊天发送场景零误伤；④蓝心小V/微信单条发送、搜索/删除/播放/设闹钟零回归；⑤v6.49 bindfix 保留，后端死循环不复发。
+
+## 2026-12-19 14:45 · v6.51.0-pageexp（首屏页面类型提示 + 经验库从搜索推广到所有任务）
+
+**用户诉求**：验收包 FILE_1797661871499.json 两个新问题——①"目标应用启动后不在主页 AI 就不知如何做"，用户给两个选择（让 AI 知道在哪一页 / 先复位）；②"经验积累能力不要只限于搜索"。用户 declined 选择题，按既定原则直接执行。
+
+**问题1 根因（反馈包+代码坐实）**：
+- 发送4：openapp 微信后首屏已是「文件传输助手」会话页（聊天记录 Word/share_file.json），AI 拿到这屏不知自己已在对的页面，T1 点 + → T2 text「4」→ T3 ENTER → T4 又点输入框，空转到用户停止。
+- 发送5：openapp 后首屏是会话列表主页，AI 正确 tap_text「文件传输助手」进会话→输入→点发送→v6.50 就地检测成功 finish ✅。
+- 根因在 5223-5233（现偏移）：主编排 openapp+识别屏幕后把 OCR 首屏直接喂闭环，无任何"当前在哪一页"本地判断。
+
+**问题1 修复（选"识屏告知页码"，非复位——复位有 BACK 退出应用风险）**：
+1. 新增 `_screen_page_kind(screen)`（1349 行）：本地识别 chat_thread（会话页：底部相册/拍摄/发送/问小微/收藏≥3 + 时间戳 + +号）/ chat_list（会话列表：顶部应用名 + ≥3 组散布时间戳）/ unknown。判不准返回 unknown 不注入。
+2. 新增 `_chat_target_from_goal(goal)`：从"去微信的文件传输助手发送4"抽会话名"文件传输助手"（三条句式）。
+3. 闭环首轮注入 `page_context_line`（5864 行附近）：会话页→"当前已在会话页，直接输入发送，别点+/别重找会话"；列表页→"当前在会话列表，先 tap_text 点目标会话"。仿 input_box_line 槽位+幂等标志 page_context_done，只首轮一次。
+
+**问题2 根因**：`_va_search_exp` 只在 appsearch 搜索任务填充（hook 5594 区），闭环收尾 `_exp_finalize_loop` 只在搜索任务写回——反馈包顶部经验摘要只有闲鱼/bili/淘宝三条，微信发消息类零沉淀。
+
+**问题2 修复（经验库通用化，搜索保持兼容）**：
+1. `_exp_append` 加 `tt`(task_type)字段（默认 search，旧记录无 tt 按 search 兼容）。
+2. 新增 `_exp_finalize_task(va_self, success, goal)`（1137 行）：非搜索的发消息任务按应用写 chat 经验（scene: in_thread/local_helper/entered_thread；卡点: saw_swipe_stall→chat_swipe_stall）。有 _va_search_exp 时跳过，零双写。
+3. 新增 `_exp_hint_for_task(goal)`（1170 行）：首轮读回该应用最近一条 chat 经验，注入"【任务经验·本地】发消息时上次…"提示（如"发送后滑动找回显卡住，发出去就 finish 别空转"）。
+4. 闭环新增 `self._va_chat_exp` 运行态（5432 行重置/发消息任务初始化；chat hook 置 local_helper；会话页置 in_thread；swipe"查看最新消息"置 saw_swipe_stall）；收尾 5367 调 `_exp_finalize_task`。
+5. WebConsoleActivity 经验摘要 UI：标题"搜索经验摘要"→"任务经验摘要"，补 chat lesson 中文映射，attempts 行加 [tt] 类型前缀。
+
+**单测（ast 提取真实函数，26/26 PASS）**：页面识别——反馈包发送4会话页→chat_thread、发送5列表页→chat_list、空屏/搜索页→unknown；会话名提取 4/4；经验写回 tt=chat/lesson/count、swipe 卡点、搜索不双写、读回注入、旧记录兼容全过。py_compile OK。
+
+**红线/缓存**：五符号哈希全不变（CTX_CONTRACT=b015910e / DEVICE_ACTIONS=1bc5cb5d / device_validate=c1b117e9 / AGENT_ACTIONS=e0ef5eda / AGENT_DECIDE_PROMPT=a37c9d07），AGENT_DECIDE_PROMPT 仍 4599 字节——system 前缀零改动、视觉闭环与主编排缓存均不受影响、命中率不归零。本版提示全部走 user 段运行时注入（首轮新增 1-2 句，仅首轮一次性），不改任何 system 字节。
+
+**验证**：BUILD SUCCESSFUL（默认 debug 签名，仅 deprecation 警告）；aapt versionCode=189/versionName=6.51.0-pageexp；签名 SHA-256 10f78c03...（一致）；包内 codexd.py MD5 55d58fc8 与源码一致；包内红线 ALL PASS；包内六处新代码落点确认；整包 MD5 6b6a9ecf35e3a94c3cd664e633ce4d48；split_v651 38 片合并 MD5 一致、cmp 相同。
+
+**版本号**：188→189，versionName 6.51.0-pageexp。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：零归零——五符号与 system 前缀未动，命中率不受影响。
+**待实机验收**：①微信启动后已在会话页时首屏出现【页面识别·本地】提示、AI 直接输入发送不再点 +/空转；②落在会话列表时提示先点进目标会话；③发消息任务结束后反馈包【任务经验摘要】出现 [chat] 记录、下次同类任务首屏出现【任务经验·本地】提示；④搜索经验显示兼容（[search] 前缀）、零回归；⑤判断不准时页面提示不注入（unknown），交回 AI 自己看屏不误伤。
+
+## 2026-12-19 15:13 · v6.52.0-backguard（v6.51 验收包三问题修复：拦 openapp 后误编排 BACK + 启动器页检测 + 会话页判据 + 经验场景置位）
+
+**用户诉求**：验收包 FILE_1797663985421.json（v6.51.0-pageexp）——三个微信任务里发送6(15:03)、发送7(15:05)成功 finish，但暴露三问题。用户按惯例只甩包无文字，依既定原则直接执行最小稳妥方案。
+
+**反馈包实证（三任务对比）**：
+- 任务2「发送6」15:05:11 ✓：openapp→页面识别提示生效→tap 文件传输助手→点框→text 6→tap 发送→v6.50 就地检测 finish（命中率80.6%）。
+- 任务3「发送7」15:05:43 ✓ 但提示判错：openapp 后已在会话页（文件传输助手+share_file.json+时间戳+底部可按住转文字/+号），【页面识别·本地】却误判"会话列表页，先点进会话"——结果对是侥幸，提示错会误导将来。
+- 任务1「发送6」15:03:53 ✗ 用户停止：T-1 现场组装产出 openapp→wait→识别屏幕→**key BACK**，BACK 把微信退后台；T1 点击落到启动器快捷抽屉页（本机搜索/AI对话/手机控制/自定义模式）；自身界面检测不认此页→AI 把"输入应用名"当输入框、点+、text、ENTER、误入相机页，空转12步到用户停止。
+
+**根因（代码+反馈包双向坐实）**：
+1. BACK 退后台源头：现场组装执行循环（5257区）对主编排 step 照单全收，`openapp` 后紧跟的 `key BACK` 直接执行→应用退后台。此类 BACK 几乎都是误编排（正常"返回"是闭环内后续 AI 决策，不会紧跟 openapp）。
+2. 自身界面检测盲区：`_is_console_self_screen` markers 只含控制槽 WebView 文案（编排说明/退出到控制台等），不含启动器快捷页文案，误落启动器页时无"openapp 重开"提示，AI 迷失。
+3. 会话页判据过严：`_screen_page_kind` chat_thread 要求 `input_marks>=3`+has_plus，而会话页未聚焦输入区时只有"可按住转文字"+号共1个标记→不满足，反被 chat_list（顶部1标题+多时间戳）捞走。
+4. 经验 scenario 全空：三条 `[chat] scenario=` 皆空；`_exp_finalize_task` 有 `entered_thread` 分支，但全代码无任何地方置位（scene 只被设为 in_thread/local_helper），最常见"从列表进会话"场景从未沉淀。
+
+**修复（四处，全部本地层/零 token/不碰五符号+system 前缀）**：
+1. 源头拦 BACK（5305区）：新增 `_last_real_action` 状态，wait/ocr 透明不改；遇 `key BACK` 且 last==`openapp` 则跳过并打"本地拦截:openapp后紧邻BACK"说明。连续两个 BACK 都拦（防连退后台）。只拦现场组装阶段，不影响闭环内 AI 主动 BACK。
+2. 扩自身界面检测（1801区）：新增 `_LAUNCHER_SELF_MARKERS`（本机搜索/自定义模式/手机控制/十新增/尚无快捷/输入应用名），命中≥2 判自身界面→走既有 openapp 重开提示，不再迷失。独立计数避免与 tok 状态条混算误伤。
+3. 放宽会话页判据（1370区）：新增 `has_input_hint`（可按住转文字/转文字），chat_thread 条件改为 `time_rows and (has_input_hint or has_plus or input_marks>=1)`，去掉 input_marks>=3 强约束；会话列表页底部是导航栏无输入区特征，仍稳判 chat_list。
+4. 补场景置位（6306区）：闭环 tap_text 成功且 arg 命中目标会话名、scene 未设时置 `entered_thread`，经验库可区分"从列表进会话"、不再笼统 chat_ok。不覆盖 in_thread/local_helper。
+
+**单测（ast 提取真实函数+反馈包真实屏幕，15/15 PASS）**：页面识别（任务3会话页→chat_thread / 任务2列表页→chat_list / 空屏→unknown）；自身界面检测（启动器页 True / 控制槽 True / 微信列表 False / 普通文本 False）；会话名提取4/4；BACK 拦截判定链4/4（openapp→wait→ocr→BACK 拦；openapp→tap/text→BACK 不拦；连续两BACK都拦）。py_compile OK。
+
+**红线/缓存**：五符号哈希全不变（CTX_CONTRACT=b015910e / DEVICE_ACTIONS=1bc5cb5d / device_validate=c1b117e9 / AGENT_ACTIONS=e0ef5eda / AGENT_DECIDE_PROMPT=a37c9d07），AGENT_DECIDE_PROMPT 仍 4599 字节——system 前缀零改动、视觉闭环与主编排缓存均不受影响、命中率不归零。四处改动均在执行层/本地判定/运行态，不改任何发给模型的 system 字节；拦掉误编排 BACK 反而少一次退后台空转、省 token。
+
+**验证**：BUILD SUCCESSFUL（默认 debug 签名，Kotlin daemon 启动警告无碍）；aapt versionCode=190/versionName=6.52.0-backguard；签名 SHA-256 10f78c03...（一致）；包内 codexd.py MD5 a5680a0d 与源码一致；包内红线 ALL PASS；四处新代码落点确认；整包 MD5 79701ebafecb00d33e181833002886c2；split_v652 38 片合并 MD5 一致、cmp 相同。v6.49 launch.sh bindfix 与 v6.50/6.51 逻辑均保留未动。
+
+**版本号**：189→190，versionName 6.52.0-backguard。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：零归零——五符号与 system 前缀未动，命中率不受影响。
+**待实机验收**：①复现任务1场景（openapp 后主编排出 BACK）不再退后台、不再落启动器页空转，日志出现"本地拦截:openapp后紧邻BACK"；②万一仍误落启动器页，首屏给出 openapp 重开提示而非迷失；③任务3那种已在会话页的首屏【页面识别·本地】正确显示"当前已在会话页"；④发消息成功后经验摘要 scenario 从空变为 entered_thread/in_thread 具体场景；⑤闭环内 AI 主动 BACK、搜索/删除/播放/设闹钟零回归。
+
+## 2026-12-19 16:16 · v6.53.0-powerbase（耗电基线测量：装上先量化，优化前基线）
+
+**用户诉求**：新测反馈包 FILE_1797667652214.json（v6.52.0-backguard）核对后确认功能闭环无需再优化（3 轮全成功、经验摘要 4 应用零失败、命中率 70–76% 均在红线上、唯一"失败"是用户主动停止），转入耗电量优化。用户明确"先做一份耗电基线测量，装上先量化"——本版不改动耗电行为，只加测量能力，先把优化前基线坐实。
+
+**实现（纯原生层，零 token，不碰 system 前缀与五符号红线）**：
+1. 新增 `PowerBaseline.java`（web 包单例）——量化三类数据：
+   - 电量下降速率 %/小时：BatteryManager 读电量% + 墙钟时间，基线起点落 SharedPreferences（cx_power_baseline），起点在充电则不计放电速率。
+   - 进程 CPU 占用率：读 `/proc/self/stat` 的 utime+stime（jiffies，CLK_TCK=100），与墙钟算活跃秒数/占用%。
+   - PARTIAL_WAKE_LOCK acquire 次数 + 持锁跨度（guard 每 60s 续 2min，重叠持有≈全程）。
+   - 轮询计数：device/poll、guard、ime 各原子计数，算 device/poll 次/分。
+2. 打点（内存原子变量、零磁盘 IO，采集本身不变成新耗电大户）：
+   - BackendService maybeStartBoot 首次 acquire、guard 续锁 acquire → markWake()；guard 每轮 → incGuardTick()；DevicePump 每次 device/poll → incDevicePoll()。
+   - WebAiChatWindow ime 布局轮询 → incImeTick()。
+3. 导出/查看入口：
+   - exportDebugLog 反馈包追加"===== 耗电基线测量（本地采集·零 token）====="段，snapshot() 输出可读报告。
+   - NativeBridge 新增 `getPowerBaseline()`（实时读）/`resetPowerBaseline()`（重置起点）JS 接口；首次 acquire 自动建立基线（ensureStart），装上即开始记录。
+
+**红线/缓存**：五符号哈希全不变（CTX_CONTRACT=b015910e / DEVICE_ACTIONS=1bc5cb5d / device_validate=c1b117e9 / AGENT_ACTIONS=e0ef5eda / AGENT_DECIDE_PROMPT=a37c9d07），AGENT_DECIDE_PROMPT 仍 4599 字节——system 前缀零改动、视觉闭环与主编排缓存均不受影响、命中率不归零。全部改动在原生采集层与反馈包导出，不碰任何发给模型的字节。
+
+**验证**：RED LINE ALL PASS；py_compile OK；BUILD SUCCESSFUL（默认 debug 签名，仅 deprecation 警告）；aapt versionCode=191/versionName=6.53.0-powerbase；签名 SHA-256 10f78c03...（一致）；包内 codexd.py MD5 a5680a0d 与源码一致、落点 assets/payload/codexweb/codexd.py；包内红线 ALL PASS；classes4.dex 确认含 PowerBaseline/cx_power_baseline/getPowerBaseline/resetPowerBaseline；整包 MD5 155428808fe85364c738dffe05ab4d48；split_v653 38 片合并 MD5 一致、cmp 相同。旧分卷 split_v652 与旧散落 APK 已清理。
+
+**版本号**：190→191，versionName 6.53.0-powerbase。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：零归零——五符号与 system 前缀未动，命中率不受影响。
+**待实机验收（基线采集，非耗电行为变更）**：①装上后首次启动后端自动建立基线（前台 acquire 即计时）；②拔电静置数小时（不插电、不操作屏幕）后，导出反馈包出现【耗电基线测量】段，含观测时长/电量下降速率 %/小时/进程CPU占用%/持锁跨度/device-poll 次每分；③也可在控制槽 JS 调 CXNative.getPowerBaseline() 实时读、resetPowerBaseline() 重置起点重新计时；④确认采集本身不明显增耗（打点纯内存零 IO）；⑤搜索/发送/播放等视觉闭环零回归。拿到基线数据后再定具体省电优化项（WakeLock 按需持有、轮询降频）。
+
+**分享卡补记（16:27）**：v6.53 38 片 `.part` 直接批量分享，vivo 系统面板连续 4 次 dismiss/提示不支持（批量 38 文件被拒）。改为把 38 片打成单个 zip（`Lumetro-v6.53.0-powerbase-parts.zip`，zip -0 store，189M，内含 38 片，完整性校验通过）后一次推送成功（shared to user-selected app）。**经验：以后出包分享统一用 zip 单文件，不要直接批量推 .part。**
+
+**交付方式切换（16:33）**：按用户"清除分卷惯性、合并重推"，长期规则已从「20MB 裸字节分卷」改为「完整 APK 打单个 zip 推送」。v6.53 重推为 `Lumetro-v6.53.0-powerbase.zip`（zip -0 store，内含完整 app-debug.apk，189M，完整性校验通过，解压 apk MD5=155428808fe85364c738dffe05ab4d48 与源包逐字节一致），推送成功（shared to user-selected app）。旧 split_v653 与 parts zip 已清理。以后所有 APK 交付一律 zip 单文件、解压即装，不再分卷、不再让用户合并 38 片。
+
+## 2026-12-19 18:45 · v6.54.0-pollbackoff（耗电优化第一步：device/poll 自适应退避）
+
+**用户诉求**：v6.53 基线反馈（观测 1h56m，电量 29%→41% 是在充电、放电速率 -6.2%/h 无效不可作基线；CPU 5.0%、PARTIAL_WAKE_LOCK 全程持有、device/poll 25583 次≈219 次/分）。用户无长时间静置条件，要求据现有数据先做简单省电优化，并指出轮询次数偏多。
+
+**根因（代码+基线双向坐实）**：device/poll 是即时返回的短轮询（codexd.py:10360 handler 直接 device_poll() 返回内存队列），native DevicePump 固定 250ms 一次（v6.7.5 从 700ms 提上来保视觉闭环响应）。基线 219 次/分几乎全是空闲空转，每次一次 HTTP 往返 + JSON 解析，唤醒 CPU/proot 后端——这是 CPU 5% 与待机耗电主因。
+
+**优化（纯原生单处改动，零 token，不碰 codexd.py/五符号/system 前缀）**：BackendService.DevicePump.loop 改自适应退避：
+1. 拿到任务 -> gap 立即重置 250ms + continue 连查（视觉闭环逐动作提交响应零变化）。
+2. 活跃窗口：拿到任务后 15s 内空 poll 也保持 250ms（闭环每步间隔内不降频，手感零影响）。
+3. 超窗口且持续空 poll -> 250/500/1000ms 逐步退避，上限 1000ms。
+4. 最坏情况：久置后新任务首步最多等 1s 拾取，之后立即恢复 250ms 连查。
+
+**未动项（防功能风险）**：PARTIAL_WAKE_LOCK 全程持有不碰——它保活 proot codexd 进程，释放会让后端被 Doze 冻结、任务唤醒延迟/丢失，属功能红线；guard 每 3s/60s 续锁保活不变。本版只砍绝对大头 device/poll，稳妥优先。
+
+**省电效果（代码状态机模拟）**：空闲 1h poll 14400→3646 次，省 74.7%；稳态空闲约 60 次/分（原 219）。活跃窗口内仍 250ms，任务响应零退化。
+
+**红线/缓存**：五符号哈希全不变、AGENT_DECIDE_PROMPT 仍 4599 字节、codexd.py MD5 a5680a0d 未动——system 前缀零改动、缓存零归零、命中率不受影响。
+
+**验证**：红线 ALL PASS；py_compile OK；BUILD SUCCESSFUL；aapt versionCode=192/versionName=6.54.0-pollbackoff；签名 10f78c03（一致）；包内 codexd.py MD5 a5680a0d 与源码一致、包内红线 ALL PASS；classes4.dex 含 IDLE_MAX_MS/ACTIVE_WINDOW_MS 退避常量；整包 MD5 cd6169257191a87ba092cbb323291bff；zip 单文件解压 apk MD5 一致（按 16:33 新交付规则，不再分卷）。
+
+**版本号**：191→192，versionName 6.54.0-pollbackoff。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：零归零。
+**待实机验收**：①放置数小时后导出反馈包，device/poll 次数/分应从 219 降到约 60；②任务执行期间与刚结束 15s 内响应手感与旧版一致（250ms 快轮询）；③久置后下指令首步最多延迟 1s、后续连查正常；④微信发消息/搜索/播放/设闹钟零回归；⑤WakeLock 持有与后端保活不变，后端不死循环。下一步视新基线再评估 WakeLock 按需持有（需更谨慎，防 Doze 冻结）。
+
+## 2026-12-19 20:16 · v6.55.0-taskui（任务记录界面风格统一 + 搜索经验改名任务经验）
+
+**用户诉求**：优化任务记录界面，让风格与主应用统一；指出"搜索经验似乎需要改名等"。
+
+**诊断（代码实证）**：
+1. 风格不统一：`device.html` 的 `.histPanel` 系列样式用了主应用主题体系里不存在/过时的变量与硬编码色——`var(--text,#e8e8ec)`（主题里根本没有 `--text`，浅色主题下会变成白底白字）、`var(--layer2,#242429)`/`var(--label-3,#9a9aa2)`/`var(--border-l2,#3a3a44)`（旧深色 fallback）、失败色 `#e8887a`、三个按钮内联 `style="color:#e8887a"`，不随明暗主题切换。
+2. 名不副实：后端 v6.51 已把经验库从搜索专属推广到所有任务（`_exp_append(task_type=search/chat/other)`、`_exp_finalize_task`），Java 反馈包早已改叫"任务经验摘要"，唯独界面还叫"搜索经验"。
+
+**改动（纯前端 device.html + 2 处 Java 文案，不碰 codexd.py/五符号/system 前缀）**：
+1. `.histPanel` 全套样式改用主应用主题变量：`--bg`/`--layer2`/`--label-1/2/3`/`--border-l1`/`--border-l2`/`--hover`/`--brand-text`/`--brand-50`/`--shadow-lv3`；tab 选中态对齐 `.navItem.active`（brand-50 底 + brand-text 字）；失败色与危险按钮改用 `--err`，去内联 style 改 `.danger` class；条目加 `--border-l1` 描边。明暗双主题自动跟随。
+2. 改名"搜索经验"→"任务经验"：按钮 title/文案、弹窗标题、空态、清空确认/toast（含 Java `clearSearchExp` toast 与导出 catch 文案），共 7 处；桥接方法名 `getSearchExp`/`clearSearchExp` 保留不动（前端依赖）。
+3. 经验弹窗 CN 映射补 chat 类 lesson（chat_in_thread_ok/chat_enter_ok/chat_helper_ok/chat_no_thread/chat_swipe_stall），attempts 每条加 `[搜索/对话/其他]` 类型前缀（读 `tt` 字段）。
+
+**红线/缓存**：五符号哈希全不变、AGENT_DECIDE_PROMPT 仍 4599 字节、codexd.py MD5 a5680a0d 未动——system 前缀零改动、缓存零归零、命中率不受影响。
+
+**验证**：RED LINE ALL PASS；py_compile OK；JS 语法 node --check OK；BUILD SUCCESSFUL；aapt versionCode=193/versionName=6.55.0-taskui；签名 10f78c03（一致）；包内 device.html MD5 90ee8008 与源码一致、任务经验 7 处/搜索经验 0 处、落点 assets/payload/codexweb/ui/device.html；包内红线 ALL PASS；整包 MD5 4a612247fa2e1c2c7477ccfab2f0e99c；zip 单文件解压 apk MD5 一致（按新规则不分散）。
+
+**版本号**：192→193，versionName 6.55.0-taskui。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：零归零。
+**待实机验收**：①任务记录面板在浅色主题下文字/卡片正常（不再白底白字），深色主题同样协调；②tab 选中态、危险按钮配色与主应用一致；③经验按钮显示"🧠 任务经验"，弹窗标题/空态/清空确认均为"任务经验"，无"搜索经验"残留；④经验条目能正确显示对话类 lesson 中文与 [搜索/对话] 类型前缀；⑤任务执行、导出反馈、清空等既有功能零回归。
+
+## 2026-12-19 20:53 · v6.56.0-taskdrawer（任务记录从底部弹层改为左侧汉堡抽屉·套用设置风格）
+
+**用户诉求**：v6.55 任务记录界面（底部 sheet 堆 9 按钮 + tab）用户觉"太乱了"，要求改成左侧汉堡侧边栏、套用启动器设置风格布局。
+
+**改动（纯前端 device.html，不碰 codexd.py/五符号/system 前缀，缓存零归零）**：
+1. 底部 sheet（.histPanel/.histSheet/.histFoot 一堆按钮）→ 左侧滑出抽屉（.taskDrawer/.tdMask/.tdSheet，translateX(-100%)→0 动画，宽 352px、max calc(100vw-44px)）。
+2. 内容套用设置页 setCard 风格分 4 组：①任务归档（成功/失败 tab + 列表）②任务经验（查看/清空）③反馈与诊断（导出/调试记录开关/诊断完整反馈开关）④清理数据（清空失败记录/清空调试数据）。每组 h3 图标 + sdesc 说明 + tdRow 行，不再堆按钮。
+3. 入口仍是顶栏「历史记录」btnHist（openHistoryPanel/closeHistoryPanel 的 .open 切换逻辑不变）；新增 tdMask 点击关闭 + ESC 关闭。
+4. 修复两个隐患：①renderDebugBtn/renderDiagFullBtn 原用 textContent 会清掉图标/箭头 → 改用 querySelector(".trowLabel") 只改文字；②设置页引用但根本没 symbol 的坏图标 i-flash → 换成已存在的 i-guide。
+5. 清空失败记录改为常驻分区行，去掉原随 tab 显隐的 clearBtn.style.display 逻辑。
+
+**红线/缓存**：五符号哈希全不变、AGENT_DECIDE_PROMPT 4599 字节、codexd.py MD5 a5680a0d 未动——system 前缀零改动、缓存零归零。
+
+**验证**：RED LINE ALL PASS；py_compile OK；JS node --check OK；全部 13 个桥接 id 唯一；BUILD SUCCESSFUL；aapt versionCode=194/versionName=6.56.0-taskdrawer；签名 10f78c03（一致）；包内 device.html MD5 5a7c399d 与源码一致、含 taskDrawer 标记、搜索经验 0 残留；包内红线 ALL PASS；整包 MD5 ac1e29f5d8a885f38f9be9713f43f7e6；zip 单文件解压 apk MD5 一致，旧 zip 已清。
+
+**版本号**：193→194，versionName 6.56.0-taskdrawer。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：零归零。
+**待实机验收**：①点「历史记录」从左侧滑出抽屉，遮罩/×/ESC 均可关；②四组设置卡片排版清晰，明暗主题跟随主应用；③任务归档 tab/列表/回放/管理按钮正常；④调试记录、诊断完整反馈开关切换后文字正确更新、图标/箭头不丢；⑤任务经验弹窗、各清空操作、导出反馈零回归。
+
+## 2026-12-19 21:43 · v6.57.0-taskreplay（回放规则收紧+回放指示器可打断+任务经验折叠+清空二次确认）
+
+**用户诉求**：①任务归档条目不再支持重命名、不再支持点击回放，必须收藏后从快捷列表回放；②回放过程底部工作台和正常任务一样显示指示器并支持点击打断；③任务经验改为侧边栏折叠列表（不单独开窗口）；④清空任务经验需二次确认。另问「调试记录与诊断完整反馈是否重叠、是否只开一个」。
+
+**问题回答（代码实证）**：两开关不重叠、是上下游关系——调试记录(KEY_DEBUG_RECORD，默认开)控制是否写入 AI 往返/会话备份(debug_enabled.json)；诊断完整反馈(KEY_DIAG_FULL，默认关)只控制导出时 user 原文是否截断(开=完整可重放,关=220字摘要)。要导出完整原文需两个都开（有数据+不截断），只开一个不够。日常默认即可。
+
+**改动（前端 device.html + 原生，不碰 codexd.py/五符号/system 前缀，缓存零归零）**：
+1. 前端归档条目：去掉 ✎重命名 按钮、去掉 row.onclick 点击回放；保留 ⭐收藏（唯一回放入口）/🔍流程审查/🗑删除；meta 文案改"收藏后从快捷列表回放"；sdesc 同步；`.histItem` cursor 改 default、fail 仍 pointer。
+2. 前端任务经验：由点击弹 modal 改为侧边栏卡片内 `.expFold` 折叠列表（max-height 动画 + 箭头旋转），点击"任务经验"行 toggle 展开/收起，展开时 renderExpFold 填充；CN/TT 映射保留。[搜索经验] 0 残留。
+3. 前端清空经验：两次 confirm（第一步确认清空 / 第二步确认不可撤销）后才调 clearSearchExp，清理后刷新折叠列表。
+4. 原生回放指示器+打断：executeReplayFlow 复用 AiConsoleClient.pushWebLog(start/step/end) 驱动工作台 AiLogOverlay 显示"运行中"指示器与逐步正文（纯状态、零 token、不碰缓存）；新增静态 activeReplayRunner 引用，emergencyStop()（工作台指示器点击链路）先 cancel 它；FlowRunner 加 @Volatile cancelled + cancel()/isCancelled()，run 每步开头检查（当前步跑完再停，与正常任务一致）；结束 toast 区分"已由用户打断"。
+
+**红线/缓存**：五符号哈希全不变、AGENT_DECIDE_PROMPT 仍 4599 字节、codexd.py MD5 a5680a0d 未动——system 前缀零改动、缓存零归零、命中率不受影响。回放指示器走的是本地状态推送，不产生任何发模型的字节。
+
+**验证**：RED LINE ALL PASS；py_compile OK；JS node --check OK；前端 4 项确认(expFold=1/重命名按钮已去/runArchivedTask 回放调用=0/二次确认=1/搜索经验=0)；BUILD SUCCESSFUL；aapt versionCode=195/versionName=6.57.0-taskreplay；签名 10f78c03（一致）；包内 device.html MD5 fdad4a28 与源码一致、含 expFold、runArchivedTask 回放 0、搜索经验 0；包内红线 ALL PASS；classes.dex 等含 isCancelled；整包 MD5 1f469fc00c6e0e5184be0d5b4164b9d4；按用户要求直接交付 apk 本体（不再套 zip），旧 v6.56 zip 已清。
+
+**版本号**：194→195，versionName 6.57.0-taskreplay。
+**签名**：debug key（10f78c03），需卸载旧版再装。
+**缓存**：零归零。
+**交付**：Lumetro-v6.57.0-taskreplay.apk（裸 apk，解压即装，不套 zip）。
+**待实机验收**：①任务归档条目点按无回放、无重命名入口，仅收藏/审查/删除；②收藏至快捷栏后从快捷列表点按可回放；③回放过程工作台显示"回放中"指示器与逐步正文，点指示器可打断（当前步跑完即停、toast 显示"已由用户打断"）；④任务经验在侧边栏内折叠展开/收起正常、无独立弹窗；⑤清空经验需过两次 confirm；⑥搜索/发送/播放/导出等既有功能零回归。

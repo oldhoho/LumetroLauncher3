@@ -73,6 +73,24 @@ class WebAiChatWindow(
             }
         }
 
+        /**
+         * v6.44（反馈包 FILE_1797650487474 最后一个 bili 任务实证）：设备控制任务结束后，
+         * AI 用 shell input tap/key 操作外部 app（本例 do_openapp 重启 bili 抢前台焦点），
+         * 系统窗口焦点/IME 会话被挂到外部 app 窗口；任务结束前端 autoArchiveAndClear 只清
+         * chatLog、不恢复 IME，native focusInputBox 也只在 show/onPageFinished 调用——结果
+         * 用户点 WebView 里的 #prompt 时 showSoftInput 被系统静默忽略，键盘弹不出；切到微信
+         * 或快捷页再回来，窗口焦点重新分配、IME 会话重建才恢复。
+         * 这里在任务结束的确切时刻主动重置 IME 会话（hide→重新聚焦 #prompt→延时 show），
+         * 等价于用户"切 app 恢复"的效果但自动化。纯 native/WebView 层，不碰任何发给模型的
+         * 字节（codexd.py/system 前缀/五符号零改动）→ 缓存命中率零影响。
+         */
+        @JvmStatic
+        fun onTaskFinished() {
+            val w = activeRef?.get() ?: return
+            if (!w.isVisible() || !w.windowAdded) return
+            w.restoreImeAfterTask()
+        }
+
         private const val TAG = "WebAI"
     }
 
@@ -542,6 +560,39 @@ class WebAiChatWindow(
         if (token != null) imm.hideSoftInputFromWindow(token, 0)
     }
 
+    /** v6.44: 任务结束后重建 IME 会话。见 companion.onTaskFinished 注释。
+     *  先 hide 掉可能仍绑在外部 app 的旧会话，再让 WebView/#prompt 重新聚焦，
+     *  分两次延时强制 showSoftInput（vivo/部分 ROM 第一次常被静默忽略）。
+     *  若用户此刻已主动离开（窗口不可见/未挂载），直接跳过，不打扰。 */
+    private fun restoreImeAfterTask() {
+        // finishFromResult 可能来自 SSE 后台线程，全部 WebView/IME 操作串行到主线程。
+        handler.post {
+            val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE)
+                as? android.view.inputmethod.InputMethodManager ?: return@post
+            runCatching {
+                // 1) 解除旧会话（外部 app 窗口可能还占着 IME）
+                val tok = windowToken
+                if (tok != null) imm.hideSoftInputFromWindow(tok, 0)
+                // 2) 让 WebView + #prompt 重新拿焦点
+                web.requestFocus()
+                web.evaluateJavascript(
+                    "(function(){var e=document.getElementById('prompt');if(e){e.focus();}})();", null)
+            }
+            fun grabIme() {
+                if (!isAttachedToWindow || visibility != VISIBLE) return
+                runCatching {
+                    web.requestFocus()
+                    if (!imm.showSoftInput(web, 0)) {
+                        imm.showSoftInput(web, android.view.inputmethod.InputMethodManager.SHOW_FORCED)
+                    }
+                }
+            }
+            handler.postDelayed({ grabIme() }, 120)
+            handler.postDelayed({ grabIme() }, 400)
+            log("restoreImeAfterTask: hide+refocus+show scheduled")
+        }
+    }
+
     private fun attachImeWatcher() {
         if (imeWatcher != null) return
         val listener = object : ViewTreeObserver.OnGlobalLayoutListener {
@@ -559,6 +610,7 @@ class WebAiChatWindow(
         val task = object : Runnable {
             override fun run() {
                 if (!isVisible() || !windowAdded) return
+                PowerBaseline.get().incImeTick() // 耗电基线：IME 布局轮询计数
                 applyImeLayout()
                 handler.postDelayed(this, 250)
             }

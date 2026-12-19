@@ -831,32 +831,55 @@ svg{display:block;flex-shrink:0}
 #sider,.drawerMask,#menuBtn{display:none!important}
 /* v5.3: 专属开场——青绿主题徽章 + 图标 */
 #welcome .logo{background:linear-gradient(135deg,#0ea5a4,#0891b2);color:#fff;border-radius:16px;width:66px;height:66px;padding:14px;box-shadow:0 8px 24px rgba(8,145,178,.28)}
-/* v5.3: 历史记录面板（归档任务管理，纯本地） */
-.histPanel{position:fixed;inset:0;z-index:120;background:rgba(0,0,0,.48);display:none;align-items:flex-end;justify-content:center}
-.histPanel.open{display:flex}
-.histSheet{width:100%;max-width:var(--maxw,640px);max-height:78vh;background:var(--bg,#1a1a1e);color:var(--text,#e8e8ec);border-radius:18px 18px 0 0;display:flex;flex-direction:column;box-shadow:0 -8px 32px rgba(0,0,0,.4)}
-.histHead{display:flex;align-items:center;gap:8px;padding:14px 18px 10px;border-bottom:1px solid var(--border-l2,#2a2a30)}
-.histHead h3{margin:0;font-size:15px;flex:1}
-.histHead .hclose{background:none;border:none;color:var(--label-3,#9a9aa2);font-size:22px;line-height:1;cursor:pointer;padding:0 4px}
-.histList{overflow-y:auto;padding:8px 12px 18px;flex:1}
-.histItem{position:relative;padding:12px 12px 12px 14px;border-radius:12px;background:var(--layer2,#242429);margin-bottom:9px;cursor:pointer}
-.histItem .ht{font-size:13.5px;font-weight:600;line-height:1.4;padding-right:56px}
-.histItem .hm{font-size:11px;color:var(--label-3,#9a9aa2);margin-top:5px}
-.histItem .hops{position:absolute;top:9px;right:8px;display:flex;gap:2px}
-.histItem .hops button{background:none;border:none;color:var(--label-2,#b8b8c0);font-size:14px;padding:3px 5px;cursor:pointer;border-radius:6px}
-.histItem .hops button:hover{background:var(--hover,#333339);color:#fff}
-.histEmpty{text-align:center;color:var(--label-3,#9a9aa2);font-size:12.5px;padding:36px 12px;line-height:1.7}
-/* v6.0: 历史面板双 tab（成功归档 / 失败记录） */
-.histTabs{display:flex;gap:6px;padding:10px 18px 0}
-.histTab{flex:1;padding:8px 0;border:none;border-radius:9px 9px 0 0;background:var(--layer2,#242429);color:var(--label-3,#9a9aa2);font-size:13px;cursor:pointer}
-.histTab.on{background:var(--layer3,#2f2f36);color:var(--text,#e8e8ec);font-weight:600}
+/* v5.3: 任务记录面板；v6.56: 从底部弹层改为左侧汉堡抽屉，内部套用设置页 setCard 风格（分组清晰，不再堆按钮） */
+.taskDrawer{position:fixed;inset:0;z-index:120;display:none}
+.taskDrawer.open{display:block}
+.tdMask{position:absolute;inset:0;background:rgba(0,0,0,.45)}
+.tdSheet{position:absolute;top:0;bottom:0;left:0;width:352px;max-width:calc(100vw - 44px);
+  background:var(--bg);color:var(--label-1);display:flex;flex-direction:column;
+  box-shadow:var(--shadow-lv3);transform:translateX(-100%);transition:transform .25s var(--ease)}
+.taskDrawer.open .tdSheet{transform:none}
+.tdHead{display:flex;align-items:center;gap:11px;padding:calc(13px + env(safe-area-inset-top)) 15px 12px;border-bottom:1px solid var(--border-l1)}
+.tdHeadIcon{display:flex;align-items:center;justify-content:center;width:38px;height:38px;flex-shrink:0;border-radius:11px;background:var(--brand-50);color:var(--brand-text)}
+.tdHeadIcon .ic{width:20px;height:20px}
+.tdHeadTitle{display:flex;flex-direction:column;gap:2px;min-width:0}
+.tdHeadTitle b{font-size:16px;font-weight:700}
+.tdHeadTitle span{font-size:11px;color:var(--label-3)}
+.tdClose{margin-left:auto;flex-shrink:0;background:none;border:none;color:var(--label-3);font-size:24px;line-height:1;cursor:pointer;padding:0 4px}
+.tdBody{flex:1;min-height:0;overflow-y:auto;padding:13px;display:flex;flex-direction:column;gap:12px;scrollbar-color:var(--scroll) transparent}
+.tdBody .setCard{margin:0}
+.tdRow{display:flex;align-items:center;gap:8px;width:100%;min-height:41px;margin-top:8px;padding:0 12px;border:1px solid var(--border-l2);border-radius:10px;background:var(--bg);color:var(--label-1);font-size:12.5px;text-align:left;cursor:pointer}
+.tdRow:hover{background:var(--hover)}
+.tdRow .trowIc{width:16px;height:16px;color:var(--brand-text);flex-shrink:0}
+.tdRow .trowArrow{margin-left:auto;color:var(--label-3);font-size:16px}
+.tdRow.danger{color:var(--err);border-color:var(--err)}
+.tdRow.danger .trowIc,.tdRow.danger .trowArrow{color:var(--err)}
+.tdRow.dbgOn{color:var(--ok);border-color:var(--ok)}
+.tdRow.dbgOn .trowIc{color:var(--ok)}
+.tdRow.dbgOff{color:var(--err);border-color:var(--err)}
+.tdRow.dbgOff .trowIc{color:var(--err)}
+/* 归档列表（嵌在 setCard 内） */
+.histTabs{display:flex;gap:6px;margin:2px 0 10px}
+.histTab{flex:1;padding:8px 0;border:none;border-radius:9px;background:var(--bg);color:var(--label-3);font-size:12.5px;cursor:pointer}
+.histTab.on{background:var(--brand-50);color:var(--brand-text);font-weight:600}
+.histList{display:flex;flex-direction:column;gap:8px;max-height:46vh;overflow-y:auto}
+.histItem{position:relative;padding:11px 12px 11px 13px;border-radius:11px;background:var(--bg);border:1px solid var(--border-l2);cursor:default}
+.histItem .ht{font-size:13px;font-weight:600;line-height:1.4;padding-right:56px;color:var(--label-1)}
+.histItem .hm{font-size:11px;color:var(--label-3);margin-top:5px}
+.histItem .hops{position:absolute;top:8px;right:7px;display:flex;gap:2px}
+.histItem .hops button{background:none;border:none;color:var(--label-2);font-size:14px;padding:3px 5px;cursor:pointer;border-radius:6px}
+.histItem .hops button:hover{background:var(--hover);color:var(--brand-text)}
 .histItem.fail{cursor:pointer}
-.histItem.fail .hm{color:#e8887a}
-.histFoot{display:flex;flex-wrap:wrap;gap:8px;padding:6px 18px 12px;border-top:1px solid var(--border-l2,#2a2a30)}
-.histFoot button{flex:1 1 44%;padding:9px 0;border:1px solid var(--border-l2,#3a3a44);border-radius:9px;background:none;color:var(--label-2,#b8b8c0);font-size:12.5px;cursor:pointer}
-.histFoot button:hover{background:var(--hover,#333339);color:#fff}
-.histFoot button.dbgOn{color:#7fc98a;border-color:#3a6b44}
-.histFoot button.dbgOff{color:#e8887a;border-color:#6b3a3a}
+.histItem.fail .hm{color:var(--err)}
+.histEmpty{text-align:center;color:var(--label-3);font-size:12.5px;padding:28px 12px;line-height:1.7}
+/* v6.57: 任务经验侧边栏折叠列表（替代原独立弹窗） */
+.expFold{overflow:hidden;max-height:0;opacity:0;transition:max-height .22s ease,opacity .18s ease}
+.expFold.open{max-height:52vh;overflow-y:auto;opacity:1;padding:2px 4px 6px}
+.expApp{margin:9px 0 3px;font-weight:700;color:var(--label-1);font-size:12.5px}
+.expApp .s{font-weight:400;opacity:.7;font-size:11px}
+.expLn{margin-left:10px;opacity:.85;font-size:11.5px;color:var(--label-2);line-height:1.65}
+.expAt{margin-left:10px;opacity:.55;font-size:11px;color:var(--label-3);line-height:1.6}
+.trowArrow.open{transform:rotate(90deg);display:inline-block}
 </style>
 </head>
 <body>
@@ -1410,27 +1433,51 @@ svg{display:block;flex-shrink:0}
   </div>
 </div>
 
-<!-- v5.3: 历史任务记录面板（手机控制槽归档任务，纯本地零 token） -->
-<div class="histPanel" id="histPanel">
-  <div class="histSheet">
-    <div class="histHead">
-      <svg class="ic" style="width:18px;height:18px"><use href="#i-sessions"/></svg>
-      <h3>任务记录</h3>
-      <button class="hclose" id="histClose" title="关闭">×</button>
+<!-- v5.3/v6.56: 任务记录——左侧汉堡抽屉，套用设置页 setCard 分组风格（纯本地零 token） -->
+<div class="taskDrawer" id="histPanel">
+  <div class="tdMask" id="tdMask"></div>
+  <aside class="tdSheet">
+    <div class="tdHead">
+      <div class="tdHeadIcon"><svg class="ic"><use href="#i-sessions"/></svg></div>
+      <div class="tdHeadTitle"><b>任务记录</b><span>本地归档 · 越用越聪明 · 零 token</span></div>
+      <button class="tdClose" id="histClose" title="关闭">×</button>
     </div>
-    <div class="histTabs">
-      <button class="histTab on" id="histTabDone" data-tab="done">✓ 成功归档 · 最近10</button>
-      <button class="histTab" id="histTabFail" data-tab="fail">✗ 失败记录 · 最近20</button>
+    <div class="tdBody">
+      <!-- 卡片1：任务归档 -->
+      <div class="setCard">
+        <h3><svg class="ic"><use href="#i-sessions"/></svg>任务归档</h3>
+        <p class="sdesc">成功任务与失败记录分列。收藏到快捷栏后从快捷列表回放。</p>
+        <div class="histTabs">
+          <button class="histTab on" id="histTabDone" data-tab="done">✓ 成功归档</button>
+          <button class="histTab" id="histTabFail" data-tab="fail">✗ 失败记录</button>
+        </div>
+        <div class="histList" id="histList"></div>
+      </div>
+      <!-- 卡片2：任务经验（v6.57: 侧边栏内折叠列表，不再单独开窗口） -->
+      <div class="setCard">
+        <h3><svg class="ic"><use href="#i-guide"/></svg>任务经验</h3>
+        <p class="sdesc">各应用 / 任务类型的卡点·结局·成功方式本地沉淀，越用越聪明。</p>
+        <button class="tdRow" id="btnSearchExp" title="展开/收起任务经验列表"><svg class="ic trowIc"><use href="#i-guide"/></svg>任务经验<span class="trowArrow" id="expArrow">›</span></button>
+        <div class="expFold" id="expFold"></div>
+        <button class="tdRow danger" id="btnClearExp" title="清空任务经验，下次任务从零重新积累"><svg class="ic trowIc"><use href="#i-trash"/></svg>清空经验<span class="trowArrow">›</span></button>
+      </div>
+      <!-- 卡片3：反馈与诊断 -->
+      <div class="setCard">
+        <h3><svg class="ic"><use href="#i-prompt"/></svg>反馈与诊断</h3>
+        <p class="sdesc">导出实机数据用于反馈；开关只影响本地记录，不影响对话。</p>
+        <button class="tdRow" id="btnExportLog" title="导出调试包：完整往返 + 失败记录，用于反馈"><svg class="ic trowIc"><use href="#i-down"/></svg>导出调试反馈<span class="trowArrow">›</span></button>
+        <button class="tdRow" id="btnDebugRecord" title="关闭后不再写入 AI 往返/会话备份"><svg class="ic trowIc"><use href="#i-file"/></svg><span class="trowLabel">调试记录：开</span><span class="trowArrow">切换</span></button>
+        <button class="tdRow" id="btnDiagFull" title="开启后导出包含每轮 user 原文（未截断），默认关闭"><svg class="ic trowIc"><use href="#i-file"/></svg><span class="trowLabel">诊断完整反馈：关</span><span class="trowArrow">切换</span></button>
+      </div>
+      <!-- 卡片4：清理 -->
+      <div class="setCard">
+        <h3><svg class="ic"><use href="#i-trash"/></svg>清理数据</h3>
+        <p class="sdesc">清理不可撤销；成功归档不受失败记录清理影响。</p>
+        <button class="tdRow danger" id="btnClearFail" title="清空全部失败记录"><svg class="ic trowIc"><use href="#i-trash"/></svg>清空失败记录<span class="trowArrow">›</span></button>
+        <button class="tdRow danger" id="btnClearDebug" title="彻底清空调试数据：失败记录 + 会话备份 + AI 往返"><svg class="ic trowIc"><use href="#i-trash"/></svg>清空调试数据<span class="trowArrow">›</span></button>
+      </div>
     </div>
-    <div class="histList" id="histList"></div>
-    <div class="histFoot">
-      <button id="btnExportLog" title="导出调试包：完整往返 + 失败记录，用于反馈">⬆ 导出调试反馈</button>
-      <button id="btnDebugRecord" title="全局开关：关闭后不再写入 AI 往返/会话备份，需要调试时再开启">调试记录：开</button>
-      <button id="btnDiagFull" title="诊断完整反馈：开启后导出的反馈包含每轮发给模型的 user 原文（未截断），可逐字复制重放测服务端耗时；默认关闭">诊断完整反馈：关</button>
-      <button id="btnClearFail" title="清空全部失败记录" style="color:#e8887a">清空失败记录</button>
-      <button id="btnClearDebug" title="彻底清空所有调试数据：失败记录 + 会话备份 + AI 往返（不影响正常对话与归档）" style="color:#e8887a">清空调试数据</button>
-    </div>
-  </div>
+  </aside>
 </div>
 <div class="pin" id="pinBox"><div class="card">
   <div class="t">局域网访问</div><div class="d">输入手机 App 中显示的 4 位 PIN</div>
@@ -2026,7 +2073,7 @@ function renderHistoryPanel(){
   var doneBtn=$("histTabDone"), failBtn=$("histTabFail");
   if(doneBtn) doneBtn.classList.toggle("on",histActiveTab==="done");
   if(failBtn) failBtn.classList.toggle("on",histActiveTab==="fail");
-  var clearBtn=$("btnClearFail"); if(clearBtn) clearBtn.style.display=(histActiveTab==="fail")?"":"none";
+  /* v6.56: 清空失败记录已改为常驻分区行（左侧抽屉），不再随 tab 显隐 */
   var arr=[];
   try{
     if(histActiveTab==="fail"){
@@ -2049,7 +2096,7 @@ function renderHistoryPanel(){
     var when=""; try{ when=new Date(t.ts).toLocaleString(); }catch(e){}
     var txt=document.createElement("div"); txt.className="ht"; txt.textContent=title;
     var meta=document.createElement("div"); meta.className="hm";
-    meta.textContent=(when?when+" · ":"")+((t.steps||0)+" 步")+(isFail?(" · 失败："+(t.reason||"未知")):" · 点击回放");
+    meta.textContent=(when?when+" · ":"")+((t.steps||0)+" 步")+(isFail?(" · 失败："+(t.reason||"未知")):" · 收藏后从快捷列表回放");
     var ops=document.createElement("div"); ops.className="hops";
     function mkOp(label,title,fn){
       var b=document.createElement("button"); b.type="button"; b.textContent=label; b.title=title;
@@ -2066,11 +2113,9 @@ function renderHistoryPanel(){
       }));
       row.onclick=function(){ if(window.CXNative&&CXNative.showFailedTask) CXNative.showFailedTask(t.id); };
     }else{
-      ops.appendChild(mkOp("⭐","收藏至快捷（加入本地搜索快捷栏，点按直接执行）",function(){
+      /* v6.57: 重命名入口去掉；回放入口去掉——只能收藏后从快捷列表回放 */
+      ops.appendChild(mkOp("⭐","收藏至快捷栏（收藏后从快捷列表点按回放）",function(){
         if(window.CXNative&&CXNative.favoriteArchivedTask) CXNative.favoriteArchivedTask(t.id);
-      }));
-      ops.appendChild(mkOp("✎","重命名",function(){
-        if(window.CXNative&&CXNative.renameArchivedTask) CXNative.renameArchivedTask(t.id,title);
       }));
       ops.appendChild(mkOp("🔍","流程审查（手动调整步骤）",function(){
         if(window.CXNative&&CXNative.reviewArchivedTask) CXNative.reviewArchivedTask(t.id);
@@ -2080,10 +2125,7 @@ function renderHistoryPanel(){
           if(window.CXNative&&CXNative.removeArchivedTask) CXNative.removeArchivedTask(t.id);
         }
       }));
-      row.onclick=function(){
-        if(window.CXNative&&CXNative.runArchivedTask) CXNative.runArchivedTask(t.id);
-        closeHistoryPanel();
-      };
+      /* v6.57: 不再 row.onclick 回放——成功归档条目点击无回放行为 */
     }
     row.appendChild(txt); row.appendChild(meta); row.appendChild(ops);
     listEl.appendChild(row);
@@ -2122,7 +2164,7 @@ function bindHistoryPanel(){
   var dr=$("btnDebugRecord");
   function renderDebugBtn(on){
     if(!dr) return;
-    dr.textContent="调试记录："+(on?"开":"关");
+    var lab=dr.querySelector(".trowLabel"); if(lab) lab.textContent="调试记录："+(on?"开":"关");
     dr.classList.toggle("dbgOn",!!on); dr.classList.toggle("dbgOff",!on);
   }
   if(window.CXNative&&CXNative.getDebugRecord){ try{ renderDebugBtn(CXNative.getDebugRecord()); }catch(e){} }
@@ -2136,7 +2178,7 @@ function bindHistoryPanel(){
   var dfb=$("btnDiagFull");
   function renderDiagFullBtn(on){
     if(!dfb) return;
-    dfb.textContent="诊断完整反馈："+(on?"开":"关");
+    var lab=dfb.querySelector(".trowLabel"); if(lab) lab.textContent="诊断完整反馈："+(on?"开":"关");
     dfb.classList.toggle("dbgOn",!!on); dfb.classList.toggle("dbgOff",!on);
   }
   if(window.CXNative&&CXNative.getDiagFull){ try{ renderDiagFullBtn(CXNative.getDiagFull()); }catch(e){} }
@@ -2146,6 +2188,53 @@ function bindHistoryPanel(){
     if(window.CXNative&&CXNative.setDiagFull){ CXNative.setDiagFull(next); renderDiagFullBtn(next); }
     else toast("当前入口不支持切换诊断完整反馈");
   };
+  /* v6.57: 任务经验库——侧边栏内折叠列表（search/chat/other，不再单独开窗口） */
+  var expFold=$("expFold"), expArrow=$("expArrow");
+  function renderExpFold(){
+    if(!expFold) return;
+    var raw="{}"; try{ if(window.CXNative&&CXNative.getSearchExp) raw=CXNative.getSearchExp(); }catch(e){}
+    var apps={}; try{ apps=(JSON.parse(raw||"{}").apps)||{}; }catch(e){}
+    var body="";
+    var keys=Object.keys(apps);
+    if(!keys.length){ body='<div class="hint" style="line-height:1.8">暂无任务经验。跑几次搜索/对话任务后，模块会把「卡点·结局·成功方式」沉淀到这里，越用越聪明。</div>'; }
+    else {
+      var CN={ad_blocked:"冷启动广告弹层遮挡卡死",model_text_ok:"靠模型输入补做成功",hint_xy_ok:"靠定位坐标成功",
+              restart_ok:"重启后识屏成功",no_inputbox:"重启后未识别输入框",already_ok:"打开即已落地",
+              chat_in_thread_ok:"已在会话页直接发送成功",chat_enter_ok:"从列表点进会话后发送成功",
+              chat_helper_ok:"对话助手本地发送成功",chat_no_thread:"未定位到目标会话卡住",
+              chat_swipe_stall:"发送后滑动找回显空转",
+              other_fail:"未确认完成",search_ok:"搜索完成"};
+      var TT={search:"搜索",chat:"对话",other:"其他"};
+      keys.forEach(function(k){
+        var e=apps[k]||{}, alias=e.alias||k, succ=e.success||0, fail=e.fail||0;
+        body+='<div class="expApp">🧠 '+esc(alias)+
+              ' <span class="s">成功 '+succ+' / 失败 '+fail+'</span></div>';
+        var ls=e.lessons||{}, lk=Object.keys(ls);
+        lk.forEach(function(l){ body+='<div class="expLn">· '+esc(CN[l]||l)+' ×'+ls[l]+'</div>'; });
+        var ats=e.attempts||[];
+        ats.slice(-4).forEach(function(a){
+          var tt=TT[a.tt||"search"]||(a.tt||"搜索");
+          body+='<div class="expAt">- ['+esc(tt)+'] '+esc(a.kw||'')+' · '+
+                esc(a.outcome||'')+' · '+esc(a.scenario||'')+'</div>';
+        });
+      });
+    }
+    expFold.innerHTML=body;
+  }
+  var se=$("btnSearchExp"); if(se) se.onclick=function(){
+    if(!expFold) return;
+    var opening=!expFold.classList.contains("open");
+    if(opening) renderExpFold();
+    expFold.classList.toggle("open",opening);
+    if(expArrow) expArrow.classList.toggle("open",opening);
+  };
+  var ce=$("btnClearExp"); if(ce) ce.onclick=function(){
+    /* v6.57: 二次确认 */
+    if(!confirm("第一步确认：清空全部任务经验？\n下次任务将从零重新积累。")) return;
+    if(!confirm("第二步确认：此操作不可撤销，确定要清空吗？")) return;
+    try{ if(window.CXNative&&CXNative.clearSearchExp){ CXNative.clearSearchExp(); renderExpFold(); } else toast("当前入口不支持清空任务经验"); }
+    catch(e){ toast("清空失败："+e.message); }
+  };
   var cd=$("btnClearDebug"); if(cd) cd.onclick=function(){
     if(confirm("清空调试数据？\n包括：全部会话备份、AI 往返记录。\n失败记录正常保留（用「清空失败记录」单独清）。\n不影响正常对话与成功归档。此操作不可撤销。")){
       if(window.CXNative&&CXNative.clearDebugData) CXNative.clearDebugData();
@@ -2154,6 +2243,7 @@ function bindHistoryPanel(){
   };
   var p=$("histPanel");
   if(p) p.addEventListener("click",function(ev){ if(ev.target===p) closeHistoryPanel(); });
+  var tdm=$("tdMask"); if(tdm) tdm.addEventListener("click",closeHistoryPanel);
   document.addEventListener("keydown",function(ev){ if(ev.key==="Escape") closeHistoryPanel(); });
 }
 

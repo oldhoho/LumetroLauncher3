@@ -2229,6 +2229,10 @@ object AiConsoleClient {
             }
         }
         notifyListeners()
+        // v6.44: 任务结束后重建对话浮层 IME 会话（反馈包 FILE_1797650487474 实证：
+        // 设备控制期间 shell input 操作把窗口焦点/IME 挂到外部 app，结束后点 #prompt
+        // 键盘弹不出，需切 app 才恢复）。纯 native/WebView，不碰发给模型的任何字节。
+        runCatching { ru.queuejw.lumetro.web.WebAiChatWindow.onTaskFinished() }
         // 后端 end 后再拉一次权威历史覆盖本地乐观消息，保证多轮对齐
         scope.launch {
             delay(400L)
