@@ -114,6 +114,200 @@ public class WebConsoleActivity extends Activity {
             // v4.4: 本机搜索框末尾 token → 工作台底部浮层实时应用匹配。
             try { AiConsoleClient.INSTANCE.submitAppQuery(token); } catch (Throwable ignored) {}
         }
+        /** v6.66: 本地搜索栏回车 → device 模式发指令，真实手机控制由后台 DevicePump 执行。
+         *  v6.69: 发送前用后端实时 cxkey 刷新原生鉴权头，修复空凭证导致的 HTTP 401。 */
+        @Override public void sendDeviceCommand(String text) {
+            ui.post(() -> {
+                try {
+                    // 关键：原生 sendTask 走 HTTP，必须带与 WebView 相同的实时凭证。
+                    // launch_key 每次后端重启会轮换，故每次发送都从 state.json 现读现用。
+                    BackendService.readState(BackendService.stateFile(WebConsoleActivity.this), state -> {
+                        String credUrl = BackendService.buildUrl(state);
+                        if (credUrl == null) {
+                            Toast.makeText(WebConsoleActivity.this,
+                                    "后端尚未就绪，请稍候再发", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        AiConsoleClient.INSTANCE.syncLocalCredential(credUrl);
+                        AiConsoleClient.INSTANCE.setModeLocal("device");
+                        AiConsoleClient.INSTANCE.sendTask(text, false, new kotlin.jvm.functions.Function2<Boolean, String, kotlin.Unit>() {
+                            @Override public kotlin.Unit invoke(Boolean ok, String msg) {
+                                logD("WebConsole", "localSearch device send ok=" + ok + " msg=" + msg);
+                                // v6.73: 重复提交/任务运行中/发送失败必须给用户明确提示。
+                                // 旧版只 logD，静默丢弃 → 用户以为没发出去、反复重发。
+                                final String hint = msg;
+                                if (!ok && hint != null && !hint.isEmpty()) {
+                                    ui.post(() -> Toast.makeText(WebConsoleActivity.this, hint,
+                                            Toast.LENGTH_SHORT).show());
+                                }
+                                return kotlin.Unit.INSTANCE;
+                            }
+                        });
+                    });
+                } catch (Throwable t) {
+                    Toast.makeText(WebConsoleActivity.this, "发送失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+        /** v6.84: 本地搜索「➤ AI」按钮——【总根因修复】会话新建在 AI 对话界面。
+         *  根因：chat.html 整个脚本被 IIFE 包裹，openSession/send/newSession 全在闭包内，
+         *  Java evaluateJavascript 全局作用域访问不到（typeof 永远不是 function）——
+         *  v6.74~v6.83 所有"从 Java 直接调 Web 函数 / 原生发完再让 Web 显示"的方案
+         *  全部因此失败。
+         *  修复：chat.html 闭包内暴露 window.__cxAIBtnSend(text)，内部 newSession → 填字
+         *  → send()，结果写 window.__cxAIBtnState。本方法只调该桥接函数并轮询状态，
+         *  会话从一开始就诞生在 AI 对话界面，发送与显示由 Web 页自己完成。 */
+        @Override public void sendToAiChat(String text) {
+            ui.post(() -> {
+                try {
+                    switchSlot(1);  // 先切到 AI 对话界面
+                    if (text == null || text.isEmpty()) return;  // 无内容仅跳转
+                    final String sendText = text;
+                    logD("WebConsole", "AIbtn v6.84 bridge send len=" + sendText.length());
+                    WebView w = slotWebs[1];
+                    if (w == null) {
+                        Toast.makeText(WebConsoleActivity.this, "对话页尚未就绪，请稍候再发", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    // 调用闭包内桥接函数（内部等 boot 就绪、等 busy 结束、newSession 新建会话、填字、send）。
+                    String js = "(function(){"
+                            + "if(typeof window.__cxAIBtnSend!=='function')return 'no-bridge';"
+                            + "window.__cxAIBtnState='';"
+                            + "window.__cxAIBtnSend(" + jsString(sendText) + ");"
+                            + "return 'called';})()";
+                    w.evaluateJavascript(js, value -> {
+                        String v = value == null ? "" : value.replace("\"", "");
+                        logD("WebConsole", "AIbtn bridge call result=" + v);
+                        if ("no-bridge".equals(v)) {
+                            // 页面尚未加载出桥接函数——记下待发送，由 onPageFinished 补注入链重试。
+                            pendingPrefill = sendText;
+                            prefillNewSession = true;
+                            prefillToken++;
+                            return;
+                        }
+                        pollAiBtnState(sendText, 0);
+                    });
+                } catch (Throwable t) {
+                    logD("WebConsole", "AIbtn outer exception: " + t.getMessage());
+                    Toast.makeText(WebConsoleActivity.this, "发送失败：" + t.getMessage(),
+                            Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        /** v6.83: 让槽1 WebView 打开原生刚发的会话（同源同 sid），显示其历史与回复。
+         *  v6.82 日志证明发送已成功、但此显示链从未成功（无 ok 日志）→ 用户以为没发送。
+         *  根因：一次性 evaluateJavascript 注入在切槽/页面导航期间被丢弃，且 Java 侧多次
+         *  evaluateJavascript 在页面重建时失效。改为【三条保险】：
+         *   1) 立刻写 localStorage + slotSids[1]——页面启动链 injectSlotBinding 每次都会读它并
+         *      openSession，即使本次注入丢失，页面就绪后也能加载正确会话（最可靠兜底）。
+         *   2) JS 内部 async 轮询：在页面内等 openSession/api 就绪后自己 openSession(sid)，
+         *      不依赖 Java 反复 evaluateJavascript（navigation 期间会被丢弃）。
+         *   3) Java 侧继续重试兜底，兼容带/不带引号的返回值。 */
+        private void openSessionInWeb(final String sid, final int attempt) {
+            WebView w = slotWebs[1];
+            // 保险1：Java 侧立刻记录 sid，injectSlotBinding/页面启动链会复用它。
+            slotSids[1] = sid;
+            if (w == null) {
+                if (attempt < 60) ui.postDelayed(() -> openSessionInWeb(sid, attempt + 1), 250);
+                return;
+            }
+            // 保险1（JS 侧）：先无条件写 localStorage，再 async 等待 openSession 就绪后切换。
+            String js = "(function(){"
+                    + "try{localStorage.setItem('cx.slot.sid.1'," + jsString(sid) + ");"
+                    + "localStorage.setItem('cx.chat.session'," + jsString(sid) + ");}catch(e){}"
+                    + "try{CXNative.cxSlotSid(1," + jsString(sid) + ");}catch(e){}"
+                    + "if(window.__cxOpenSid===undefined){window.__cxOpenSid='';}"
+                    + "if(window.__cxOpenSid===" + jsString(sid) + ")return true;"
+                    + "if(typeof openSession!=='function'||typeof api!=='function')return false;"
+                    + "window.__cxOpenSid=" + jsString(sid) + ";"
+                    + "(async function(){try{await openSession(" + jsString(sid) + ",false);}"
+                    + "catch(e){window.__cxOpenSid='';}})();"
+                    + "return true;})()";
+            try {
+                w.evaluateJavascript(js, value -> {
+                    String v = value == null ? "" : value.replace("\"", "");
+                    if ("true".equals(v)) {
+                        logD("WebConsole", "openSessionInWeb ok sid=" + sid);
+                    } else if (attempt < 60) {
+                        if (attempt % 8 == 0) logD("WebConsole", "openSessionInWeb retry=" + attempt + " not ready");
+                        ui.postDelayed(() -> openSessionInWeb(sid, attempt + 1), 250);
+                    }
+                });
+            } catch (Throwable t) {
+                if (attempt < 60) ui.postDelayed(() -> openSessionInWeb(sid, attempt + 1), 250);
+            }
+        }
+        /** v6.66: 汉堡栏「历史记录」——切到手机控制槽并打开其历史面板。 */
+        @Override public void openHistoryPanel() {
+            ui.post(() -> {
+                try {
+                    switchSlot(2);
+                    ui.postDelayed(() -> {
+                        WebView w = slotWebs[2];
+                        if (w != null) w.evaluateJavascript(
+                                "(function(){try{if(typeof openHistoryPanel==='function')openHistoryPanel();}catch(e){}})()", null);
+                    }, 500);
+                } catch (Throwable t) {
+                    Toast.makeText(WebConsoleActivity.this, "打开历史失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+        /** v6.66: 汉堡栏「手动编程」——开始录制悬浮球。 */
+        @Override public void startManualProgramming() {
+            ui.post(() -> {
+                try {
+                    ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService.startGestureRecord("手动编程");
+                    Toast.makeText(WebConsoleActivity.this, "已开始录制：正常操作手机，点悬浮球结束", Toast.LENGTH_SHORT).show();
+                } catch (Throwable t) {
+                    Toast.makeText(WebConsoleActivity.this, "无法开始录制：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+        /** v6.66: 汉堡栏「控制台」——原生服务控制台。 */
+        @Override public void openConsole() {
+            ui.post(WebConsoleActivity.this::showConsole);
+        }
+        /** v6.72: 汉堡栏「启动器设置」——打开工作台设置页（复用 Web 侧栏同款入口）。 */
+        @Override public void openLauncherSettings() {
+            ui.post(() -> {
+                try {
+                    startActivity(new Intent(WebConsoleActivity.this,
+                            ru.queuejw.lumetro.components.freeform.WorkbenchSettingsActivity.class));
+                } catch (Throwable t) {
+                    Toast.makeText(WebConsoleActivity.this, "无法打开设置：" + t.getMessage(),
+                            Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+        /** v6.67: 汉堡栏内嵌历史面板——收藏归档任务，复用 NativeBridge 既有逻辑。 */
+        @Override public void favoriteHistoryTask(String id) {
+            new NativeBridge().favoriteArchivedTask(id);
+        }
+        /** v6.67: 汉堡栏内嵌历史面板——查看失败详情，复用 NativeBridge 既有逻辑。 */
+        @Override public void showFailedTaskDetail(String id) {
+            new NativeBridge().showFailedTask(id);
+        }
+        /** v6.69: 任务记录——以下全部复用 NativeBridge 既有原生能力，零 token。 */
+        @Override public void exportTaskLog() { new NativeBridge().exportDebugLog(); }
+        @Override public void clearFailedTasks() { new NativeBridge().clearFailedTasks(); }
+        @Override public void clearDebugData() { new NativeBridge().clearDebugData(); }
+        @Override public boolean getDebugRecordState() { return new NativeBridge().getDebugRecord(); }
+        @Override public boolean toggleDebugRecord() {
+            NativeBridge nb = new NativeBridge();
+            boolean next = !nb.getDebugRecord();
+            nb.setDebugRecord(next);
+            return next;
+        }
+        @Override public boolean getDiagFullState() { return new NativeBridge().getDiagFull(); }
+        @Override public boolean toggleDiagFull() {
+            NativeBridge nb = new NativeBridge();
+            boolean next = !nb.getDiagFull();
+            nb.setDiagFull(next);
+            return next;
+        }
+        @Override public String getSearchExpJson() { return new NativeBridge().getSearchExp(); }
+        @Override public boolean clearSearchExpData() { return new NativeBridge().clearSearchExp(); }
         /** v5.1: 当前本地搜索筛选 token（收藏回写后保留快捷栏排序）。 */
         private String pendingFilter() {
             try { return searchPanel == null ? "" : searchPanel.currentFilter(); } catch (Throwable e) { return ""; }
@@ -270,8 +464,15 @@ public class WebConsoleActivity extends Activity {
     public static final String EXTRA_OPEN_CONSOLE = "cx_open_console";
     /** v5.0: 工作台字母匹配命中收藏任务时，从 Service 启动本 Activity 请求离线回放。 */
     public static final String EXTRA_REPLAY_TASK = "cx_replay_task";
+    /** v6.63: 工作台主页键前台复用——复位到指定槽（0=本机搜索页）。 */
+    public static final String EXTRA_GOTO_SLOT = "cx_goto_slot";
     private String pendingPrefill = null;
     private boolean prefillAutoSend = true;
+    // v6.79: 本地搜索「➤ AI」按钮发送时，为目标会话新建独立会话（而非复用旧会话）。
+    // 仅作用于 AI 按钮触发的发送；外部 intent prefill 链路保持惯用会话不变。
+    private boolean prefillNewSession = false;
+    // v6.79: 每轮 AI 发送唯一 token，隔离上一轮异步回调，避免快速连发时旧链污染新链状态。
+    private long prefillToken = 0;
 
     // 整合版：本 Activity 启动内置的 proot 后端（CodexWeb 已并入启动器），
     // 加载 127.0.0.1:8123。若内置后端启动失败，回退到用户配置的外部地址。
@@ -353,6 +554,12 @@ public class WebConsoleActivity extends Activity {
             pendingPrefill = null;
         }
         ui.postDelayed(this::focusActiveSlotInput, 120);
+        // v6.62: 可见性保险丝——无论后端是否就绪、#prompt 是否拿到焦点、onPageFinished
+        // 是否触发，都强制淡入 WebView，杜绝「打开就一直黑屏」（revealWeb 幂等）。
+        // 后端稍后就绪时 onPageFinished 会正常加载内容覆盖，不冲突。
+        if (!openConsole && web != null) {
+            ui.postDelayed(this::revealWeb, 1200);
+        }
     }
 
     private static void logD(String tag, String msg) {
@@ -381,10 +588,16 @@ public class WebConsoleActivity extends Activity {
                     ui.postDelayed(WebConsoleActivity.this::revealWeb, 60);
                 } else if (attempt < 24) {
                     ui.postDelayed(() -> focusPromptAndShowKeyboard(attempt + 1), 250);
+                } else {
+                    // v6.62: 焦点始终拿不到（后端页面未就绪/ROM 拦截 focus）时也必须显示 Web，
+                    // 绝不能让可见性依赖焦点成功——那是「打开就一直黑屏」的根因。
+                    logD("WebConsole", "focusPrompt exhausted, force reveal (focus-independent)");
+                    ui.post(WebConsoleActivity.this::revealWeb);
                 }
             });
         } catch (Throwable t) {
             if (attempt < 24) ui.postDelayed(() -> focusPromptAndShowKeyboard(attempt + 1), 250);
+            else ui.post(WebConsoleActivity.this::revealWeb);
         }
     }
 
@@ -650,7 +863,8 @@ public class WebConsoleActivity extends Activity {
      * 点击走 CXNative.switchSlot(index) → 原生 evaluateJavascript 调 Web 端切槽。
      * 按钮 tag 为槽索引，选中态由 updateSlotUi(index) 更新。
      */
-    private static final String[] SLOT_LABELS = {"本机搜索", "AI对话", "手机控制", "自定义模式"};
+    // v6.76: 底部三按钮文案统一为等长两字（搜索/对话/模式），风格协调；槽2 手机控制已隐藏。
+    private static final String[] SLOT_LABELS = {"搜索", "对话", "手机控制", "模式"};
     // v4.3: 槽3（自定义模式）名称可由用户长按底部按钮修改，存本地。
     private static final String KEY_CUSTOM_SLOT_NAME = "custom_slot_name";
     private String slotLabel(int i) {
@@ -669,8 +883,10 @@ public class WebConsoleActivity extends Activity {
         bar.setOrientation(android.widget.LinearLayout.HORIZONTAL);
         bar.setBackgroundColor(0xFF1E1E20);
         bar.setPadding(0, dp(6), 0, dp(6) + getNavigationBarSafeBottom());
-        int count = SLOT_LABELS.length;
-        for (int i = 0; i < count; i++) {
+        // v6.72: 手机控制已完整移植进本地搜索页，底部导航移除「手机控制」槽(2)入口。
+        // 槽2 WebView 保留为隐藏桥接载体（SSE/紧急刹车/历史面板仍可靠），仅不再显示按钮。
+        int[] visibleSlots = {0, 1, 3};
+        for (int i : visibleSlots) {
             TextView b = new TextView(this);
             b.setText(slotLabel(i));
             b.setTag(i);
@@ -715,7 +931,9 @@ public class WebConsoleActivity extends Activity {
                 View c = slotBar.getChildAt(i);
                 if (!(c instanceof TextView)) continue;
                 TextView b = (TextView) c;
-                boolean on = (i == active);
+                // v6.72: 用 tag（真实槽索引）匹配，因移除槽2后按钮 index 与槽号不再一致。
+                int slotIdx = (b.getTag() instanceof Integer) ? (Integer) b.getTag() : i;
+                boolean on = (slotIdx == active);
                 b.setBackgroundColor(on ? 0xFF4A7DFF : 0xFF2A2A2E);
                 b.setTextColor(on ? 0xFFFFFFFF : 0xFFB8B8BE);
                 b.setTypeface(null, on ? (android.graphics.Typeface.BOLD) : android.graphics.Typeface.NORMAL);
@@ -2429,6 +2647,8 @@ public class WebConsoleActivity extends Activity {
         currentBackendUrl = url;   // v4.1: 供懒加载槽复用。
         if (web == null) preloadBackendCarrier();   // v4.3: 默认槽0时确保有载体。
         web.loadUrl(url);
+        // v6.62: 回退地址也可能加载失败/拿不到焦点，补一次无条件淡入，避免永久黑屏。
+        ui.postDelayed(this::revealWeb, 300);
     }
 
     /** 把启动器入口带来的文本注入前端输入框；最多重试若干次等待 #prompt 就绪。 */
@@ -2477,8 +2697,16 @@ public class WebConsoleActivity extends Activity {
     private void injectSlotBinding(final WebView view, final int slotIdx, final int attempt) {
         String mode = SLOT_MODES[slotIdx];
         boolean ephemeral = SLOT_EPHEMERAL[slotIdx];
+        // v6.79: AI 按钮新建会话进行中，槽1旧绑定链直接让路（Java 字段快照，不受页面重载影响）。
+        final boolean skipSlot1Bind = (slotIdx == 1 && prefillNewSession);
         String js = "(function(){"
                 + "if(window.__cxSlotBound" + slotIdx + ")return true;"
+                // v6.79: AI 按钮新建会话链已接管槽1时，旧绑定链让路，不 openSession 旧 sid。
+                + (slotIdx == 1
+                   ? "if(" + skipSlot1Bind + "||window.__cxPrefillState!==undefined||window.__cxPrefillRunning"
+                     + "||window.__cxAIBtnState==='running'){"
+                     + "window.__cxSlotBound1=true;return true;}"
+                   : "")
                 + "if(typeof api!=='function'||typeof openSession!=='function'||typeof setWorkMode!=='function')return false;"
                 + "var IDX=" + slotIdx + ";var MODE=" + JSONObject.quote(mode) + ";var EPH=" + ephemeral + ";"
                 + "var SIDK='cx.slot.sid.'+IDX;"
@@ -2569,23 +2797,91 @@ public class WebConsoleActivity extends Activity {
         });
     }
 
+    /** v6.84: 轮询闭包内桥接函数 window.__cxAIBtnSend 的发送结果。
+     *  放在 Activity 顶层，sendToAiChat（内部宿主类）与 injectPrefill（Activity 方法）均可调用。 */
+    private void pollAiBtnState(final String text, final int attempt) {
+        WebView w = slotWebs[1];
+        if (w == null) { if (attempt < 120) ui.postDelayed(() -> pollAiBtnState(text, attempt + 1), 250); return; }
+        String js = "(function(){return (typeof window.__cxAIBtnState!=='undefined')"
+                + "?window.__cxAIBtnState:'wait';})()";
+        w.evaluateJavascript(js, value -> {
+            String v = value == null ? "" : value.replace("\"", "");
+            if ("ok".equals(v)) {
+                pendingPrefill = null;
+                prefillNewSession = false;
+                logD("WebConsole", "AIbtn bridge sent ok len=" + text.length());
+                Toast.makeText(WebConsoleActivity.this, "已在新会话发送", Toast.LENGTH_SHORT).show();
+            } else if ("err".equals(v)) {
+                pendingPrefill = null;
+                prefillNewSession = false;
+                logD("WebConsole", "AIbtn bridge send err len=" + text.length());
+                Toast.makeText(WebConsoleActivity.this, "发送失败，请在对话页重试", Toast.LENGTH_SHORT).show();
+            } else if (attempt < 120) {
+                if (attempt % 12 == 0) logD("WebConsole", "AIbtn bridge poll=" + attempt + " state=" + v);
+                ui.postDelayed(() -> pollAiBtnState(text, attempt + 1), 250);
+            } else {
+                pendingPrefill = null;
+                prefillNewSession = false;
+                Toast.makeText(WebConsoleActivity.this, "对话页处理中，请稍后查看", Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    /** v6.84: 本地搜索「➤ AI」按钮的 onPageFinished 补注入链——走闭包内桥接函数。
+     *  sendToAiChat 遇到桥接函数未就绪时设置 pendingPrefill/prefillNewSession，
+     *  由本方法在页面加载完成后补调 window.__cxAIBtnSend。 */
     private void injectPrefill(final WebView view, final int attempt) {
         final String text = pendingPrefill;
         if (text == null || text.isEmpty()) return;
-        String js = "(function(){var t=document.getElementById('prompt');"
-                + "if(!t)return false;"
+
+        if (prefillNewSession) {
+            // v6.84: onPageFinished 补注入链也改走闭包内桥接函数（旧逻辑直接调闭包内
+            // api/openSession/send，因 IIFE 全局不可见而 100% 失败）。
+            String js = "(function(){"
+                    + "if(typeof window.__cxAIBtnSend!=='function')return 'no-bridge';"
+                    + "window.__cxAIBtnState='';"
+                    + "window.__cxAIBtnSend(" + jsString(text) + ");"
+                    + "return 'called';})()";
+            view.evaluateJavascript(js, value -> {
+                String v = value == null ? "" : value.replace("\"", "");
+                if ("no-bridge".equals(v)) {
+                    if (attempt < 80) ui.postDelayed(() -> injectPrefill(view, attempt + 1), 250);
+                    return;
+                }
+                pollAiBtnState(text, 0);
+            });
+            return;
+        }
+
+        // v6.78 兼容链：外部 intent prefill / 非 AI 按钮场景，沿用当前会话，不新建。
+        String js = "(function(){"
+                + "if(window.__cxPrefillSent)return 'ok';"  // 本轮已真正发送，防止第二链重复
+                + "var t=document.getElementById('prompt');"
+                + "if(!t||typeof send!=='function'||typeof session==='undefined'||!session"
+                + "||(typeof busy!=='undefined'&&busy))return 'wait';"
                 + "t.value=" + jsString(text) + ";"
                 + "t.dispatchEvent(new Event('input',{bubbles:true}));"
                 + "t.focus();"
-                + (prefillAutoSend ? "if(typeof send==='function'){send();}"
-                : "t.setSelectionRange(t.value.length,t.value.length);")
-                + "return true;})()";
+                + (prefillAutoSend
+                   ? "window.__cxPrefillSent=true;try{send();return 'ok';}catch(e){return 'err';}"
+                   : "t.setSelectionRange(t.value.length,t.value.length);return 'ok';")
+                + "})()";
         view.evaluateJavascript(js, value -> {
-            boolean done = "true".equals(value);
-            if (done) {
+            String v = value == null ? "" : value.replace("\"", "");
+            if ("ok".equals(v)) {
                 pendingPrefill = null;
-            } else if (attempt < 20) {
+                logD("WebConsole", "injectPrefill sent len=" + text.length());
+            } else if ("err".equals(v)) {
+                pendingPrefill = null;
+                ui.post(() -> Toast.makeText(WebConsoleActivity.this,
+                        "发送失败，请在对话页重试", Toast.LENGTH_SHORT).show());
+            } else if (attempt < 80) {
+                // 最多 80×250ms=20s，覆盖 proot 后端冷启动 + 会话绑定 + 上一任务收尾
                 ui.postDelayed(() -> injectPrefill(view, attempt + 1), 250);
+            } else {
+                pendingPrefill = null;
+                ui.post(() -> Toast.makeText(WebConsoleActivity.this,
+                        "对话页尚未就绪，已打开 AI 对话，请手动发送", Toast.LENGTH_LONG).show());
             }
         });
     }
@@ -3573,6 +3869,24 @@ public class WebConsoleActivity extends Activity {
                     logD("WebConsole", "replay task via intent failed: " + t.getMessage());
                 }
             }, 600);
+        }
+        // v6.63: 工作台主页键前台复用——本机搜索页复位。切到槽0（本机搜索）并清空
+        // 上次残留的拼音/筛选 token、聚焦搜索框；用 removeExtra 防旋转/重建重复触发。
+        final int gotoSlot = intent.getIntExtra(EXTRA_GOTO_SLOT, -1);
+        if (gotoSlot >= 0 && gotoSlot < SLOT_COUNT) {
+            intent.removeExtra(EXTRA_GOTO_SLOT);
+            ui.postDelayed(() -> {
+                try {
+                    if (activeSlot != gotoSlot) switchSlot(gotoSlot);
+                    if (gotoSlot == 0 && searchPanel != null) {
+                        searchPanel.clearInput();
+                        if (!showingConsole) focusActiveSlotInput();
+                    }
+                    logD("WebConsole", "goto slot via home key -> " + gotoSlot);
+                } catch (Throwable t) {
+                    logD("WebConsole", "goto slot failed: " + t.getMessage());
+                }
+            }, 120);
         }
     }
 

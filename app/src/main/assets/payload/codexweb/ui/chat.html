@@ -5759,6 +5759,45 @@ async function boot(){
     try{ switchTool(location.hash.slice(1)||"chat"); }catch(_){}
   }
 })();
+/* ===== v6.84: 原生「➤ AI」按钮桥接（IIFE 内，可访问 newSession/send/session）=====
+ * 背景：整个脚本被 IIFE 包裹，Java 侧 evaluateJavascript 无法直接调 openSession/send。
+ * 本函数在闭包内暴露给原生：新建会话(会话诞生在 AI 对话界面) → 填字 → 用 Web 自身
+ * send() 发送 → 结果写 window.__cxAIBtnState('ok'/'err'/'running') 供 Java 确认。 */
+window.__cxAIBtnSend = async function(text){
+  try{
+    if (window.__cxAIBtnState==='running') return 'running';
+    // 等 boot 完成：prompt 元素存在 + session 变量已初始化（let session 声明提升为 undefined）。
+    var guard=0;
+    while((!document.getElementById('prompt') || typeof session==='undefined') && guard++<80){
+      await new Promise(function(rs){setTimeout(rs,250);});
+    }
+    if(!document.getElementById('prompt')){ window.__cxAIBtnState='err'; return 'err'; }
+    // 等上一任务结束（busy 是闭包内 let，可能暂时 undefined 视为 false）。
+    guard=0;
+    while((typeof busy!=='undefined' && busy) && guard++<40){
+      await new Promise(function(rs){setTimeout(rs,250);});
+    }
+    window.__cxAIBtnState='running';
+    // 会话新建在 AI 对话界面：调用闭包内 newSession()（POST /api/sessions + 切会话 + 清历史）。
+    try{ await newSession(); }catch(e){}
+    // newSession 后确保处于 chat 工具页，填字并发送。
+    try{ switchTool('chat'); }catch(e){}
+    var p=document.getElementById('prompt');
+    p.value = text || '';
+    p.dispatchEvent(new Event('input',{bubbles:true}));
+    p.focus();
+    var j0 = (typeof currentJob!=='undefined') ? currentJob : '';
+    await send();
+    var j1 = (typeof currentJob!=='undefined') ? currentJob : '';
+    // 有 currentJob 时用 job 变化判定真发送；无则退回检查输入框是否已清空。
+    var accepted = j1 ? (j1!==j0) : (p.value==='');
+    window.__cxAIBtnState = accepted ? 'ok' : 'err';
+    return window.__cxAIBtnState;
+  }catch(e){
+    window.__cxAIBtnState='err';
+    return 'err';
+  }
+};
 })();
 </script>
 </body>

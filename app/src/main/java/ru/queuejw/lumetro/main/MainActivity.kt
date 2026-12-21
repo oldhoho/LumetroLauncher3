@@ -25,6 +25,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import rikka.shizuku.Shizuku
 import ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService
+import ru.queuejw.lumetro.components.core.sidebar.AccessibilityRecovery
 import ru.queuejw.lumetro.components.freeform.WorkbenchManager
 import ru.queuejw.lumetro.components.freeform.WorkbenchSettings
 
@@ -52,6 +53,13 @@ class MainActivity : AppCompatActivity() {
     super.onResume()
     // 每次回到前台，检查权限是否给了
     checkAndReloadApps()
+    // v6.59: HOME 键/图标回到启动器时复查无障碍权限。修复假阳性：设置里显示开启
+    // 但服务实例没连上（被 ROM 杀掉未重绑）→ 经 Shizuku 静默恢复 + force-stop 重绑。
+    Handler(Looper.getMainLooper()).postDelayed({
+        try {
+            AccessibilityRecovery.scheduleIfNeeded(this, "main-resume")
+        } catch (e: Exception) { }
+    }, 800)
 }
 
 override fun onNewIntent(intent: Intent?) {
@@ -154,9 +162,19 @@ private fun checkAndReloadApps() {
 
         // 4. 无障碍服务
         if (!SidebarAccessibilityService.isServiceEnabled(this)) {
-            Toast.makeText(this, "请开启无障碍服务", Toast.LENGTH_LONG).show()
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            // v6.59: 设置里彻底没声明 → 先试 Shizuku 静默恢复；失败再引导手动开。
+            AccessibilityRecovery.scheduleIfNeeded(this, "check-permission")
+            Toast.makeText(this, "正在尝试自动恢复无障碍权限，若未恢复请手动开启", Toast.LENGTH_LONG).show()
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (!SidebarAccessibilityService.isServiceEnabled(this)) {
+                    try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (e: Exception) {}
+                }
+            }, 1500)
             return
+        }
+        // v6.59: 设置里声明了但服务没连上（假阳性/进程被杀）→ 自愈重绑，不跳设置页
+        if (SidebarAccessibilityService.getInstance() == null) {
+            AccessibilityRecovery.scheduleIfNeeded(this, "check-stale-connected")
         }
 
         initApp()

@@ -23,6 +23,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- v6.59: 无障碍权限自愈——开机/应用更新后静默恢复授权 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
     android:allowBackup="true"
@@ -104,6 +106,14 @@
              绕开 Android 8+ 对后台 startService 的限制（供 WebView 浮窗 AI 窗使用） -->
         <activity
             android:name=".web.BackendBootActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:exported="false" />
+
+        <!-- v6.61: 无障碍服务重绑用透明拉活 Activity（替代自毁式 am force-stop），瞬间结束、用户无感 -->
+        <activity
+            android:name=".components.core.receivers.A11yRebindActivity"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
             android:excludeFromRecents="true"
             android:noHistory="true"
@@ -269,6 +279,18 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="com.aishell.codexweb.action.OCR_REQUEST" />
+            </intent-filter>
+        </receiver>
+
+        <!-- v6.59: 无障碍权限自愈——开机/更新/解锁后经 Shizuku 静默恢复授权并重绑服务 -->
+        <receiver
+            android:name=".components.core.receivers.A11yRecoveryReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.USER_PRESENT" />
             </intent-filter>
         </receiver>
     </application>

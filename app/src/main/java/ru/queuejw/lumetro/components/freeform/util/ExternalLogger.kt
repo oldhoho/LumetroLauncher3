@@ -89,7 +89,9 @@ object ExternalLogger {
     // 完整往返记录（含前缀/token/本地标注），不再依赖 lumetro_debug.log。
     // 所有 log() 调用点无需改动（都包在 try-catch、且 log 本不影响业务）；
     // 需要恢复时把此开关改回 true 即可。logcat 仍保留一行，便于 adb 实时调试。
-    private const val ENABLED = false
+    // v6.81: 临时恢复落盘以诊断 AI 按钮发送链路（有 2MB 自动轮转上限；反馈包不导出此日志，
+    // 不污染用户反馈）。AIbtn 标签行可用于精确定位发送断点。修好后可再关回 false。
+    private const val ENABLED = true
 
     fun log(tag: String, msg: String) {
         if (!ENABLED) {

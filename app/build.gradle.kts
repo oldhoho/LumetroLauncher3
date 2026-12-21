@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 196
-        versionName = "6.58.0-manualrec"
+        versionCode = 223
+        versionName = "6.84-ai-bridge-newsession"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

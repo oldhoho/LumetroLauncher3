@@ -4,7 +4,6 @@ import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import ru.queuejw.lumetro.ai.AiConsoleActivity
 import ru.queuejw.lumetro.ai.CodexUi
 import ru.queuejw.lumetro.ai.CodexUi.actionCard
 import ru.queuejw.lumetro.ai.CodexUi.button
@@ -113,16 +112,13 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
                     "打开") { open(SearchEngineSettingsActivity::class.java) }
                 settingsActionCard("外观", "屏幕内容与 Pin 池的窗口模糊",
                     "打开") { open(AppearanceSettingsActivity::class.java) }
-                settingsActionCard("CodexWeb 控制台", "重启/停止服务、进入手机或远程 Web 前端、查看运行状态与日志",
-                    "打开") {
-                    startActivity(Intent(this@WorkbenchSettingsActivity,
-                        ru.queuejw.lumetro.web.WebConsoleActivity::class.java)
-                        .putExtra(ru.queuejw.lumetro.web.WebConsoleActivity.EXTRA_OPEN_CONSOLE, true))
-                }
+                // v6.73: 移除「CodexWeb 控制台」——它与汉堡栏「▤ 控制台」是同一入口
+                // （都进 WebConsoleActivity.showConsole），属重复项。控制台从本地搜索页
+                // 汉堡栏进入即可，无需在设置页再放一份。
                 settingsActionCard("CodexWeb 设置", "模型 / API / 能力 / 模式 / 提示词 / 助手 / 诊断，全部原生设置，与网页端共享配置",
                     "打开") { open(CodexConsoleSettingsActivity::class.java) }
-                settingsActionCard("AI 会话", "打开 CodexWeb 对话窗口",
-                    "打开") { open(AiConsoleActivity::class.java) }
+                // v6.74: 移除「AI 会话」——AI 对话已由本地搜索页右侧「➤ AI」按钮直达，
+                // 且汉堡栏/工作台九键均已有入口，设置页无需再放一份重复项。
             }
 
             section("应用管理") {

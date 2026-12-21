@@ -40,6 +40,12 @@ data class ChatMessage(
     val id: String = "",
     /** 该消息所属的审查轮次 id，删除整轮时用 */
     val turnId: String = "",
+    /** v6.70: 所属任务序号（同一轮 user+assistant 共享），UI 据此折叠旧任务、展开当前任务 */
+    var taskSeq: Int = 0,
+    /** v6.70: 本任务结束时的 token 计数快照（输入/输出/缓存/命中率），任务结束写入 */
+    var usage: String = "",
+    /** v6.71: 本任务真实落地的设备动作数（agent_do_ 白名单且 ok），不是 SSE 行数 */
+    var stepCount: Int = 0,
     /** P2b recall 建议：仅展示，用户确认后才恢复话题（role="suggestion"） */
     val suggestionTopic: String = "",
     val suggestionCardId: String = "",
@@ -93,11 +99,13 @@ object AiConsoleClient {
 
     /**
      * 客户端重试风暴去重窗口。后台被系统杀掉时，用户反复点发送会让同一条消息
-     * 被多次提交；后端虽有 12s 去重，但跨窗口或换实例仍会漏过，每条都成为新
-     * turn，纯对话模式再用 recent_history 全部重放 → 输入 token 雪球。
-     * 客户端在更长的窗口内拦截重复提交，从源头掐断重试风暴。
+     * 被多次提交；后端有 12s 去重。
+     * v6.73: 从 60s 收敛到 12s，与后端对齐。旧 60s 窗口会误伤手机控制的正常
+     * 重复测试——用户测完「打开微信」，40s 后再测同一句被客户端静默拦截，
+     * 表现为「发送后要等好久才运行 / 重复发送没反应」。12s 仍足以掐断真正的
+     * 双击重试风暴，又不会卡住正常的间隔复测；被拦时 UI 会明确提示（见 sendTask）。
      */
-    private const val SEND_DEDUP_WINDOW_MS = 60_000L
+    private const val SEND_DEDUP_WINDOW_MS = 12_000L
 
     /** 与后端 WORK_MODES 对齐的合法模式集合 */
     // v106: 只剩 4 个可选模式；secretary/lite 作为 legacy 仍可读取老会话 meta
@@ -248,6 +256,78 @@ object AiConsoleClient {
     @Volatile
     var usageCached = 0L
         private set
+
+    /** v6.70: 本任务 token 文本（含命中率），供本地搜索对话区每个任务显示。
+     *  数据即 usageInput/Output/Cached，与网页端 tbUsage 同源，零额外请求。 */
+    fun taskUsageText(): String {
+        if (usageInput <= 0 && usageOutput <= 0) return ""
+        val rate = if (usageInput > 0) 100.0 * usageCached / usageInput else 0.0
+        return "↯ 输入 ${fmt(usageInput)} · 输出 ${fmt(usageOutput)} · 缓存 ${fmt(usageCached)} · 命中 ${String.format(Locale.getDefault(), "%.0f", rate)}%"
+    }
+
+    /** v6.72: 本任务开始时间戳（sendTask 提交时置），用于标题栏实时速度 tok/s。 */
+    @Volatile
+    private var taskStartedAtMs = 0L
+    /** v6.72: 本任务编排收发详情（debug_io 事件累积），与 device.html 的「🔍 编排收发详情」对齐。 */
+    @Volatile
+    private var taskDebugIo = ""
+
+    /** v6.72: 任务速度文本——对齐网页端 run meter：累计 token / 已用秒数 = tok/s。
+     *  只用本地 usage 数据与时间戳，零 token、不碰后端。 */
+    fun taskSpeedText(): String {
+        val start = taskStartedAtMs
+        if (start <= 0) return ""
+        val tok = usageInput + usageOutput
+        if (tok <= 0) return ""
+        val elapsedMs = (System.currentTimeMillis() - start).coerceAtLeast(500)
+        val tps = tok * 1000f / elapsedMs
+        return if (tps >= 1000) String.format(Locale.getDefault(), "%.1f", tps / 1000f) + "k tok/s"
+               else String.format(Locale.getDefault(), "%.0f", tps) + " tok/s"
+    }
+
+    /** v6.72: 本任务编排收发详情（供 UI 折叠展示，任务结束/重置时清空） */
+    fun taskDebugIoText(): String = taskDebugIo
+
+    /** v6.70: 单调递增的任务序号，用于给 user/assistant 消息打任务边界标签 */
+    @Volatile
+    private var taskSeqCounter = 0
+    /** 当前（最新）任务的序号 */
+    @Volatile
+    var currentTaskSeq = 0
+        private set
+
+    // ===== v6.71: 本地搜索手机控制——真实步骤采集 + 归档 + 对话区管理 =====
+    /** 本任务真实落地的设备动作流程 [{action,arg,label,type,wait_ms}]，对齐 device.html 的 __taskSteps */
+    private val currentTaskSteps = org.json.JSONArray()
+    /** 本任务真实动作计数（仅 agent_do_ 白名单且 ok，避免把 think/decide/observe 算成步数） */
+    @Volatile
+    private var currentTaskStepCount = 0
+
+    /** 任务是否仍在运行（UI 据此决定「当前任务」是否默认展开；结束后折叠） */
+    fun isTaskRunning(): Boolean = running
+
+    /** v6.73: 清空对话区全部记录——任务消息（taskSeq>0）+「更早的对话」历史遗留
+     *  （taskSeq=0）。旧版只删 taskSeq>0，历史消息会被 400ms 后的 refreshHistory
+     *  与历史轮询从 /api/history 重新拉回，表现为「更早的对话清不掉」。
+     *  修复：把当前所有 user/assistant 指纹写入隐藏表（与「删除本轮」同源），
+     *  parseHistoryMessages 会持续过滤，刷新后不再复活。不动归档库、不动模型、零 token。 */
+    fun clearLocalTaskMessages() {
+        val prefs = favoritesPrefs()
+        if (prefs != null) {
+            val hidden = prefs.getStringSet(KEY_HIDDEN_MESSAGES, emptySet())?.toMutableSet() ?: mutableSetOf()
+            synchronized(_messages) {
+                _messages.forEach { m ->
+                    if ((m.role == "user" || m.role == "assistant") && m.text.isNotBlank()) {
+                        hidden.add(messageFingerprint(m.role, m.text))
+                    }
+                }
+            }
+            prefs.edit().putStringSet(KEY_HIDDEN_MESSAGES, hidden).apply()
+        }
+        synchronized(_messages) { _messages.clear() }
+        syncSignatureFromLocal()
+        notifyListeners()
+    }
 
     fun usageSnapshot(): String = "输入 ${fmt(usageInput)} · 输出 ${fmt(usageOutput)} · 缓存 ${fmt(usageCached)}"
 
@@ -758,6 +838,12 @@ object AiConsoleClient {
 
     fun currentMode(): String = currentMode
 
+    /** v6.72: 当前模式的中文名（如「手机控制」），供本地搜索标题栏展示 */
+    fun currentModeLabel(): String = modeLabel(currentMode)
+
+    /** v6.72: 当前模式是否正在运行任务，供标题栏显示运行态 */
+    fun isRunning(): Boolean = running
+
     private fun parseModeDefs(obj: JSONObject): Map<String, ModeCfg> {
         val defaults = MODE_DEFAULTS
         return defaults.mapValues { (key, base) ->
@@ -1237,6 +1323,17 @@ object AiConsoleClient {
         listeners.remove(listener)
     }
 
+    /** v6.66: Java(WebView 原生面板)友好桥——用 Runnable 订阅消息变化，包装成 Kotlin Function0。 */
+    private val javaListenerWrappers = java.util.concurrent.ConcurrentHashMap<Runnable, () -> Unit>()
+    fun addJavaListener(r: Runnable) {
+        val fn: () -> Unit = { r.run() }
+        javaListenerWrappers[r] = fn
+        addListener(fn)
+    }
+    fun removeJavaListener(r: Runnable) {
+        javaListenerWrappers.remove(r)?.let { removeListener(it) }
+    }
+
     fun addLocalReplyListener(listener: (String) -> Unit) {
         // 直接替换：旧 Activity 未注销时不会残留第二个朗读者
         localReplyListener = listener
@@ -1338,9 +1435,19 @@ object AiConsoleClient {
 
         submitInFlight = true
         // 乐观追加 user 消息 + assistant 占位（主线程之外的调用也安全）
+        // v6.70: 每条新指令分配递增 taskSeq，供 UI 折叠旧任务、只展开当前任务。
+        val seq = synchronized(this) { ++taskSeqCounter }.also { currentTaskSeq = it }
+        // v6.71: 新一轮重置真实步骤采集器（与 device.html 的 __taskSteps=[] 对齐）
+        synchronized(currentTaskSteps) {
+            while (currentTaskSteps.length() > 0) currentTaskSteps.remove(0)
+        }
+        currentTaskStepCount = 0
+        // v6.72: 重置任务速度计时与编排详情（与 device.html 新一轮 __taskSteps=[] 对齐）
+        taskStartedAtMs = System.currentTimeMillis()
+        taskDebugIo = ""
         synchronized(_messages) {
-            _messages.add(ChatMessage("user", wireText))
-            _messages.add(ChatMessage("assistant", ""))
+            _messages.add(ChatMessage("user", wireText, taskSeq = seq))
+            _messages.add(ChatMessage("assistant", "", taskSeq = seq))
         }
         notifyListeners()
 
@@ -1529,16 +1636,31 @@ object AiConsoleClient {
                 _messages.filter { it.sources.isNotEmpty() }
                     .associate { "${it.role}|${it.text.trim()}" to it.sources }
             }
-            val (failedLocals, localReasoning, localProcess) = synchronized(_messages) {
-                Triple(
-                    _messages.filter { it.failed },
-                    _messages.filter { it.reasoning.isNotBlank() }
-                        .associate { "${it.role}|${it.text.trim()}" to it.reasoning },
-                    // /api/history 不返回工具过程（联网搜索来源、命令输出都只在 SSE 里），
-                    // 不并回去的话 end 后 400ms 的权威刷新会让「过程」折叠块凭空消失。
-                    _messages.filter { it.process.isNotBlank() }
-                        .associate { "${it.role}|${it.text.trim()}" to it.process }
-                )
+            val failedLocals = synchronized(_messages) { _messages.filter { it.failed } }
+            val localReasoning = synchronized(_messages) {
+                _messages.filter { it.reasoning.isNotBlank() }
+                    .associate { "${it.role}|${it.text.trim()}" to it.reasoning }
+            }
+            // /api/history 不返回工具过程（联网搜索来源、命令输出都只在 SSE 里），
+            // 不并回去的话 end 后 400ms 的权威刷新会让「过程」折叠块凭空消失。
+            val localProcess = synchronized(_messages) {
+                _messages.filter { it.process.isNotBlank() }
+                    .associate { "${it.role}|${it.text.trim()}" to it.process }
+            }
+            // v6.70: taskSeq / usage 只在本地乐观消息上有，服务端正文字段不含它们，
+            // 刷新后必须并回去，否则「折叠旧任务」分组和每任务 token 计数都会丢失。
+            val localTaskSeq = synchronized(_messages) {
+                _messages.filter { it.taskSeq > 0 }
+                    .associate { "${it.role}|${it.text.trim()}" to it.taskSeq }
+            }
+            val localUsage = synchronized(_messages) {
+                _messages.filter { it.usage.isNotBlank() }
+                    .associate { "${it.role}|${it.text.trim()}" to it.usage }
+            }
+            // v6.71: 真实步数只在本机 SSE 采集，权威刷新后要并回，否则摘要步数归零。
+            val localStepCount = synchronized(_messages) {
+                _messages.filter { it.stepCount > 0 }
+                    .associate { "${it.role}|${it.text.trim()}" to it.stepCount }
             }
             synchronized(_messages) {
                 _messages.clear()
@@ -1551,6 +1673,18 @@ object AiConsoleClient {
                 }
                 localProcess.forEach { (key, proc) ->
                     _messages.firstOrNull { "${it.role}|${it.text.trim()}" == key }?.process = proc
+                }
+                localTaskSeq.forEach { (key, seq) ->
+                    val target = _messages.firstOrNull { "${it.role}|${it.text.trim()}" == key }
+                    if (target != null) target.taskSeq = seq
+                }
+                localUsage.forEach { (key, usage) ->
+                    val target = _messages.firstOrNull { "${it.role}|${it.text.trim()}" == key }
+                    if (target != null) target.usage = usage
+                }
+                localStepCount.forEach { (key, count) ->
+                    val target = _messages.firstOrNull { "${it.role}|${it.text.trim()}" == key }
+                    if (target != null) target.stepCount = count
                 }
                 localSources.forEach { (key, srcs) ->
                     _messages.firstOrNull { "${it.role}|${it.text.trim()}" == key }?.sources = srcs
@@ -1903,7 +2037,7 @@ object AiConsoleClient {
                             } catch (e: Exception) {
                                 JSONObject()
                             }
-                            withContext(Dispatchers.Main) { dispatchEvent(event, json) }
+                            withContext(Dispatchers.Main) { dispatchEvent(event, json, jobId) }
                             if (event == "end") gotEnd = true
                             event = ""
                             data.setLength(0)
@@ -1928,10 +2062,81 @@ object AiConsoleClient {
         gotEnd
     }
 
-    /** 在主线程调用：把 SSE 事件映射到会话气泡与启动器状态 */
-    private fun dispatchEvent(name: String, d: JSONObject) {
+    /** 在主线程调用：把 SSE 事件映射到会话气泡与启动器状态
+     *  v6.73: 加 jobId 归属校验。新任务会 cancel 旧 streamJob，但已到达主线程队列的
+     *  旧 job 事件（尤其 end/error/决策文案）仍会执行，串进新对话——反馈包里
+     *  「本轮被中断」的轮次决策文案却是上一轮「微信已打开」就是这么来的。旧 job
+     *  事件一律丢弃，只认当前 activeJob。纯本地处理、零 token、不碰后端红线。 */
+    private fun dispatchEvent(name: String, d: JSONObject, streamJobId: String? = null) {
+        if (streamJobId != null && activeJob != null && streamJobId != activeJob) {
+            Log.d(TAG, "drop stale SSE event '$name' from job=$streamJobId active=$activeJob")
+            return
+        }
         when (name) {
             "start" -> step = "任务已启动"
+            // v6.70: device.html handleEvent 有 plan/step 的详细渲染，原生此前直接丢弃，
+            // 导致本地搜索对话区看不到任何设备动作。这里补齐——结构化写入 process，
+            // 格式对齐网页端（✓✗ / 步骤 i/total / 发出 / 收到），零 token、不碰后端。
+            "plan" -> {
+                val steps = d.optJSONArray("steps")
+                val n = steps?.length() ?: 0
+                appendProcess("🧩 编排 $n 步")
+                if (steps != null) {
+                    for (i in 0 until n) {
+                        val s = steps.optJSONObject(i) ?: continue
+                        val label = s.optString("label").ifBlank { s.optString("action") }
+                        val act = s.optString("action")
+                        val arg = s.optString("arg")
+                        val what = if (act == "wait") "等待 ${arg}ms" else act + if (arg.isNotBlank()) " $arg" else ""
+                        appendProcess("   ${i + 1}. $label · $what")
+                    }
+                }
+                d.optString("reply").takeIf { it.isNotBlank() }?.let { appendProcess("【说明】${it.take(500)}") }
+                step = "已编排 $n 步"
+            }
+            "step" -> {
+                val ok = d.optBoolean("ok")
+                val rawI = d.opt("i")?.toString() ?: "?"
+                val rawTotal = d.opt("total")?.toString() ?: "?"
+                val label = d.optString("label").ifBlank { d.optString("action") }
+                val mark = if (ok) "✓" else "✗"
+                val act = d.optString("action")
+                val arg = d.optString("arg")
+                // v6.71: 后端 rawTotal 是 MAX_STEPS=16 的防跑飞上限、rawI 是 think/decide/observe/do
+                // 全算的全局递增序号，都不是真实步数。日志里不再展示误导性的 "i/16"，
+                // 只标明这是第几个事件；真实动作数由下方白名单采集后单独显示。
+                appendProcess("$mark $label")
+                if (act.isNotBlank() || arg.isNotBlank()) appendProcess("【发出】$act${if (arg.isNotBlank()) " $arg" else ""}")
+                val recv = StringBuilder(if (ok) "【收到·成功】" else "【收到·失败】")
+                d.optString("engine").takeIf { it.isNotBlank() }?.let { recv.append(" engine=$it") }
+                if (d.has("exit")) recv.append(" exit=").append(d.opt("exit"))
+                d.optString("out").takeIf { it.isNotBlank() }?.let { recv.append('\n').append(it.take(600)) }
+                d.optString("error").takeIf { it.isNotBlank() }?.let { recv.append("\n错误：").append(it.take(400)) }
+                appendProcess(recv.toString())
+                // v6.71: 与 device.html __taskSteps 完全对齐——只认 agent_do_<白名单> 且 ok 的真实落地动作。
+                // 剥掉 agent_ 再剥 do_，得到 tap/tap_text/swipe/openapp 等，映射中文 label。
+                if (ok && act.isNotBlank()) {
+                    var real = act
+                    if (real.startsWith("agent_")) real = real.removePrefix("agent_")
+                    if (real.startsWith("do_")) real = real.removePrefix("do_")
+                    val cn = mapOf(
+                        "tap" to "点击坐标", "tap_text" to "点击文字", "swipe" to "滑动",
+                        "openapp" to "打开应用", "appsearch" to "应用内搜索", "key" to "按键",
+                        "text" to "输入文本", "sense" to "系统感知", "ocr" to "识屏", "ocr_xy" to "识屏坐标"
+                    )[real]
+                    if (cn != null) {
+                        currentTaskStepCount++
+                        val stepObj = org.json.JSONObject()
+                        stepObj.put("action", real)
+                        stepObj.put("arg", arg)
+                        stepObj.put("label", cn + if (arg.isNotBlank()) " ${arg.take(24)}" else "")
+                        stepObj.put("type", "")
+                        stepObj.put("wait_ms", 0)
+                        synchronized(currentTaskSteps) { currentTaskSteps.put(stepObj) }
+                    }
+                }
+                step = "步骤 $rawI/$rawTotal"
+            }
             "stream" -> {
                 // 后端 stream 事件携带的是「到目前为止的累积文本」（cumulative），
                 // 必须整体替换气泡，不能追加——追加会把已有文本反复叠加，
@@ -2005,6 +2210,17 @@ object AiConsoleClient {
                     "cached", "cached_tokens", "cache_read_input_tokens", "cachedTokens"
                 ))
             }
+            // v6.72: 编排收发完整 I/O（系统词+模块清单+原始回复），对齐 device.html 的
+            // case "debug_io" →「🔍 编排收发详情」。写到 assistant.process 供 UI 折叠展示，
+            // 不混进正文、不产生额外 token。
+            "debug_io" -> {
+                val sent = d.optString("sent")
+                val recv = d.optString("received")
+                if (sent.isNotBlank() || recv.isNotBlank()) {
+                    taskDebugIo = (sent + "\n\n────────────────\n\n" + recv).takeLast(12000)
+                    appendProcess("🔍【编排收发详情】" + d.optString("sent").take(80) + "…（展开查看完整）")
+                }
+            }
             "log" -> d.optString("text").takeIf { it.isNotBlank() }?.let { appendLog(it) }
             "error" -> {
                 val msg = d.optString("message").ifBlank { "任务出错" }
@@ -2047,7 +2263,8 @@ object AiConsoleClient {
         synchronized(_messages) {
             val last = _messages.lastOrNull { it.role == "assistant" } ?: return
             val prefix = if (last.process.isBlank()) "" else last.process + "\n"
-            last.process = (prefix + text).takeLast(4000)
+            // v6.70: 完整移植设备步骤流，放宽到 12000，避免长任务步骤被截断
+            last.process = (prefix + text).takeLast(12000)
         }
     }
 
@@ -2186,6 +2403,19 @@ object AiConsoleClient {
 
     private fun finishFromResult(res: JSONObject?) {
         running = false
+        // v6.70: 任务结束，把本任务 token 快照写进当前 assistant 气泡，供 UI 每任务显示。
+        // 必须在 commitRunUsage 之前取（commit 后会话累计会变，但 usageInput 本任务值仍在）。
+        val thisUsage = taskUsageText()
+        val thisStepCount = currentTaskStepCount
+        val stepsSnapshot = synchronized(currentTaskSteps) { currentTaskSteps.toString() }
+        if (thisUsage.isNotBlank() || thisStepCount > 0) {
+            synchronized(_messages) {
+                _messages.lastOrNull { it.role == "assistant" && it.taskSeq == currentTaskSeq }?.let { m ->
+                    if (thisUsage.isNotBlank()) m.usage = thisUsage
+                    m.stepCount = thisStepCount
+                }
+            }
+        }
         // v100: 后端先把标题写进 meta 再发 end，并在 end 载荷里带上权威标题。
         // 这里直接入缓存：render() 同步刷新顶栏，不必再发一次 /api/sessions 与
         // 后端写盘竞态（旧逻辑导致标题永远慢一轮）。
@@ -2197,12 +2427,15 @@ object AiConsoleClient {
         val exit = res?.optInt("exit", 0) ?: 0
         val stopped = res?.optBoolean("stopped") ?: false
         val err = res?.optString("error").orEmpty()
+        // v6.73: 成功判定对齐 device.html case "end"——权威信号是 exit，
+        // 不用 hadError。视觉闭环里单步 ok=false 会被后续步骤补救、最终 exit=0 仍算成功；
+        // 旧逻辑让中途任一 error 事件置 hadError=true，导致成功任务底部日志弹「出错」。
+        // 只有当 exit!=0 / stopped / end 载荷带 error 时才算失败。
+        val failedByResult = stopped || exit != 0 || err.isNotBlank()
         statusText = when {
-            hadError -> "出错"
             stopped -> "已停止"
-            exit == 0 && err.isBlank() -> "AI 空闲"
-            exit == 0 -> "运行结束"
-            else -> "运行结束（退出码 $exit）"
+            failedByResult -> "运行结束（退出码 $exit）"
+            else -> "AI 空闲"
         }
         if (err.isNotBlank()) {
             appendLog("[结束] " + err.take(500))
@@ -2219,7 +2452,7 @@ object AiConsoleClient {
         val speakNow = synchronized(this) {
             val j = pendingSpeakJob
             pendingSpeakJob = null
-            j != null && exit == 0 && !hadError && !stopped
+            j != null && !failedByResult
         }
         if (speakNow) {
             synchronized(_messages) {
@@ -2229,6 +2462,10 @@ object AiConsoleClient {
             }
         }
         notifyListeners()
+        // v6.71: 本地搜索发的任务（无 WebView bridge）在这里原生归档——
+        // 成功进 TaskReplayStore、失败进 FailedTaskStore，与 device.html 的 archiveAutoTask 等价。
+        // 纯本地零 token，不碰后端红线。
+        archiveLocalTaskIfNeeded(exit, stopped, err, thisStepCount, stepsSnapshot)
         // v6.44: 任务结束后重建对话浮层 IME 会话（反馈包 FILE_1797650487474 实证：
         // 设备控制期间 shell input 操作把窗口焦点/IME 挂到外部 app，结束后点 #prompt
         // 键盘弹不出，需切 app 才恢复）。纯 native/WebView，不碰发给模型的任何字节。
@@ -2239,6 +2476,52 @@ object AiConsoleClient {
             refreshHistory()
             maybeShowRecallSuggestion()
             maybeShowDriftConfirm()
+        }
+    }
+
+    /** v6.71: 本地搜索任务原生归档。device.html 通过 bridge 归档，原生链路此前完全没有，
+     *  导致本地搜索发的任务「任务记录」里看不到。这里在 finishFromResult 末尾补上。
+     *  SSE 重连会二次调用 finishFromResult，用 lastArchivedSeq 守卫避免重复入库。 */
+    private var lastArchivedSeq = -1
+    private fun archiveLocalTaskIfNeeded(exit: Int, stopped: Boolean, err: String, stepCount: Int, stepsJson: String) {
+        val ctx = appContext ?: return
+        val seq = currentTaskSeq
+        if (seq <= 0 || seq == lastArchivedSeq) return
+        // 只有本地搜索发起的（用 sendDeviceCommand 走的 device 模式）才需要归档；
+        // 但这里无法直接区分来源，统一归档即可——WebView 那条走 bridge 自带归档，
+        // 且 TaskReplayStore.add 按标题去重，不会重复堆条目。
+        val taskMsgs = synchronized(_messages) { _messages.filter { it.taskSeq == seq } }
+        if (taskMsgs.isEmpty()) return
+        lastArchivedSeq = seq
+        val userText = taskMsgs.firstOrNull { it.role == "user" }?.text.orEmpty()
+        // v6.73: 排除中途 ⚠️ 失败气泡（failed=true / ⚠️ 前缀），否则成功任务的归档
+        // 正文会被错误气泡顶掉，用户在任务记录里看到「成功任务却显示失败文案」。
+        val assistantText = taskMsgs.lastOrNull {
+            it.role == "assistant" && it.text.isNotBlank() && !it.failed && !it.text.startsWith("⚠️")
+        }?.text.orEmpty()
+        val turns = org.json.JSONArray()
+        runCatching {
+            if (userText.isNotBlank()) turns.put(org.json.JSONObject().put("role", "user").put("text", userText.take(4000)))
+            if (assistantText.isNotBlank()) turns.put(org.json.JSONObject().put("role", "assistant").put("text", assistantText.take(4000)))
+        }
+        if (turns.length() == 0) return
+        val title = userText.replace(Regex("\\s+"), " ").trim().let { if (it.length > 24) it.take(24) + "…" else it }
+            .ifBlank { "任务 " + java.text.SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date()) }
+        // v6.73: 与 finishFromResult 同一口径——exit 为权威，去掉 hadError 一票否决，
+        // 避免视觉闭环中途可补救的 error 把成功任务写进 FailedTaskStore（底部日志弹失败）。
+        val ok = !stopped && exit == 0 && err.isBlank()
+        val finalSteps = if (stepsJson.isNotBlank() && stepsJson != "[]") stepsJson else "[]"
+        try {
+            if (ok) {
+                ru.queuejw.lumetro.web.TaskReplayStore.getInstance(ctx).add(title, turns.toString(), finalSteps)
+                Log.i(TAG, "archiveLocalTask ok seq=$seq title=$title steps=$stepCount")
+            } else {
+                val reason = err.ifBlank { statusText }
+                ru.queuejw.lumetro.web.FailedTaskStore.getInstance(ctx).add(title, turns.toString(), finalSteps, reason)
+                Log.i(TAG, "archiveLocalTask failed seq=$seq reason=$reason")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "archiveLocalTask error: ${t.message}")
         }
     }
 
@@ -2660,6 +2943,16 @@ object AiConsoleClient {
         } catch (e: Exception) {
             null
         }
+    }
+
+    /**
+     * v6.69: 仅刷新基址与鉴权头，不动会话/模式/消息。
+     * 供本地搜索页在发送前把后端实时轮换的 cxkey 同步进来——
+     * 原生 sendTask 走 HTTP，必须带与 WebView 相同的 X-CX-Key 才不会 401。
+     * 与 setServer 的区别：不重置 session、不清空消息、不切模式，可安全在每次发送前调用。
+     */
+    fun syncLocalCredential(url: String) {
+        applyConfig(url)
     }
 
     /** 从凭证 URL 解析出基址与鉴权头 */

@@ -7,6 +7,7 @@ import ru.queuejw.lumetro.components.freeform.util.TouchLogger
 import android.widget.ScrollView
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
+import android.telephony.TelephonyManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -710,12 +711,93 @@ if (editing) {
     }
 }
 
+    // ========== v6.65: 来电/通话挤掉工作台后自动恢复 ==========
+    // 工作台被系统来电全屏界面顶掉后，TYPE_ACCESSIBILITY_OVERLAY 窗口常被移除；
+    // 原恢复路径只挂 ACTION_USER_PRESENT（解锁），若通话结束未解锁则永不恢复。
+    // 这里补两条兜底：①亮屏 ACTION_SCREEN_ON ②电话挂断 CALL_STATE_IDLE。
+    @Volatile
+    private var isInCall = false
+    @Volatile
+    private var wasShowingBeforeCall = false
+    private var phoneStateReceiver: BroadcastReceiver? = null
+
+    /** v6.66: 锁屏时不应恢复工作台——亮屏但未解锁由 USER_PRESENT 负责恢复。 */
+    private fun isDeviceLocked(): Boolean = try {
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE)
+                as? android.app.KeyguardManager
+        km?.isKeyguardLocked == true
+    } catch (e: Exception) {
+        false
+    }
+
+    /** 记录来电前的可见状态，用于挂断后决定是否恢复 */
+    private fun onCallStarted() {
+        if (isInCall) return
+        isInCall = true
+        wasShowingBeforeCall = isShowing
+        perfLog("call started, wasShowing=$wasShowingBeforeCall")
+    }
+
+    /**
+     * 通话结束兜底恢复：延迟等来电界面退出后再挂载，避免刚挂断就被系统再次顶掉。
+     * 幂等：restoreWorkbenchOnScreenOn 内部按 view.parent 判断，重复调用安全。
+     */
+    private fun onCallEnded() {
+        if (!isInCall) return
+        isInCall = false
+        perfLog("call ended, wasShowing=$wasShowingBeforeCall")
+        if (!wasShowingBeforeCall) return
+        handler.postDelayed({
+            try {
+                if (!isShowing && !isDeviceLocked()) {
+                    perfLog("call-end restore trigger")
+                    restoreWorkbenchOnScreenOn()
+                } else {
+                    perfLog("call-end restore skipped: showing=$isShowing locked=${isDeviceLocked()}")
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "call-end restore failed", e)
+            }
+        }, 1200)
+    }
+
+    private val phoneStateListener by lazy {
+        object : android.telephony.PhoneStateListener() {
+            override fun onCallStateChanged(state: Int, incomingNumber: String?) {
+                when (state) {
+                    TelephonyManager.CALL_STATE_RINGING,
+                    TelephonyManager.CALL_STATE_OFFHOOK -> onCallStarted()
+                    TelephonyManager.CALL_STATE_IDLE -> onCallEnded()
+                }
+            }
+        }
+    }
+
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     isScreenOff = true
                     hideWorkbenchOnScreenOff()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    isScreenOff = false
+                    // v6.66: 亮屏恢复必须排除锁屏态——锁屏点亮会触发 SCREEN_ON，
+                    // 但此时工作台应继续隐藏，等真正解锁(USER_PRESENT)再恢复。
+                    // 通话中由 onCallEnded 负责，避免来电界面期间反复挂载。
+                    val locked = isDeviceLocked()
+                    perfLog("screen-on locked=$locked inCall=$isInCall showing=$isShowing")
+                    if (!locked && !isInCall && !isShowing) {
+                        handler.postDelayed({
+                            try {
+                                if (!isShowing && !isInCall && !isDeviceLocked()) {
+                                    restoreWorkbenchOnScreenOn()
+                                }
+                            } catch (e: Exception) {
+                                Log.e(TAG, "screen-on restore failed", e)
+                            }
+                        }, 400)
+                    }
                 }
                 Intent.ACTION_USER_PRESENT -> {
                     isScreenOff = false
@@ -771,6 +853,7 @@ if (isDimOverlayShowing) {
 
         val filter = android.content.IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
             addAction(Intent.ACTION_CONFIGURATION_CHANGED)
         }
@@ -779,6 +862,15 @@ if (isDimOverlayShowing) {
             context.registerReceiver(configChangeReceiver, filter)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to register receiver", e)
+        }
+
+        // v6.65: 注册电话状态监听——来电/通话会顶掉工作台，挂断后据此恢复
+        try {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            tm?.listen(phoneStateListener, android.telephony.PhoneStateListener.LISTEN_CALL_STATE)
+            perfLog("phoneStateListener registered")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to register phoneStateListener", e)
         }
 
         loadBlacklist()
@@ -2673,10 +2765,9 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
             setOnClickListener {
                 when (currentMode) {
                     Mode.NORMAL -> {
-                        // v6.7.2: 原「搜索」按钮改为主页键——点击回主页默认快捷界面。
-                        // performHome() 触发系统 HOME（v6.7.1 起主页=全屏 AI 窗）并
-                        // resetWorkbench() 复位工作台到默认快捷界面（分页归零+恢复常驻应用）。
-                        performHome()
+                        // v6.63: 主页键两用——启动器前台=复位到本地搜索页（槽0）；
+                        // 启动器后台（盖在别的 App 上）=回主页。
+                        if (isLauncherForeground()) resetToLocalSearch() else performHome()
                     }
                     Mode.ADD -> {
                         currentMode = Mode.NORMAL
@@ -3467,6 +3558,44 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
         resetWorkbench()
     }
 
+    /**
+     * v6.63: 启动器已在前台时点主页键——复位全屏 AI 窗到「本机搜索」页（槽0）。
+     * WebConsoleActivity 是 singleTask 主页：已在栈中则 onNewIntent→handleIntent 处理
+     * EXTRA_GOTO_SLOT 切槽0+清空搜索；不在则冷启动走 onCreate 同样处理。
+     */
+    private fun resetToLocalSearch() {
+        try {
+            val intent = Intent(context, ru.queuejw.lumetro.web.WebConsoleActivity::class.java)
+                .putExtra(ru.queuejw.lumetro.web.WebConsoleActivity.EXTRA_GOTO_SLOT, 0)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            context.startActivity(intent)
+            resetWorkbench()
+        } catch (e: Exception) {
+            Log.e(TAG, "resetToLocalSearch failed, fallback performHome", e)
+            performHome()
+        }
+    }
+
+    /**
+     * v6.64: 前台是否为本启动器。改用 Activity 生命周期判定（Lumetro.isAppForeground），
+     * 替代 v6.63 的无障碍窗口事件包名判断——后者从微信按 HOME 回主页后 lastPackage
+     * 不一定更新为本包，导致第二次点主页键仍走 performHome、无法复位本地搜索。
+     * 生命周期是系统对「App 是否可见」的权威回调，覆盖该场景。
+     */
+    private fun isLauncherForeground(): Boolean {
+        val byLifecycle = try {
+            ru.queuejw.lumetro.components.core.Lumetro.isAppForeground()
+        } catch (e: Exception) { false }
+        // 诊断：同时记录旧信号，便于实机对照两者差异。
+        val lastPkg = try {
+            ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService
+                .getInstance()?.currentForegroundPackage() ?: ""
+        } catch (e: Exception) { "" }
+        ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+            "HomeKey", "fg byLifecycle=$byLifecycle lastPkg=$lastPkg pkg=${context.packageName}")
+        return byLifecycle
+    }
+
     private fun performRecent() {
         try {
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
@@ -3492,6 +3621,12 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
         context.unregisterReceiver(configChangeReceiver)
     } catch (e: Exception) {
         Log.e(TAG, "unregisterReceiver failed", e)
+    }
+    try {
+        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+        tm?.listen(phoneStateListener, android.telephony.PhoneStateListener.LISTEN_NONE)
+    } catch (e: Exception) {
+        Log.e(TAG, "unregister phoneStateListener failed", e)
     }
     preCreateJob?.cancel()
     preCreateJob = null

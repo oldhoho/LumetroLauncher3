@@ -103,7 +103,7 @@ object GestureRecorder {
         val ctx = svc.applicationContext
 
         val label = TextView(ctx).apply {
-            text = "●"; textSize = 18f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; isClickable = false
+            text = "●"; textSize = 16f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; isClickable = false
         }
         ballLabel = label
         val container = LinearLayout(ctx).apply {
@@ -113,13 +113,14 @@ object GestureRecorder {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#E6236BDA")); setStroke(2, Color.WHITE)
             }
-            addView(label, LinearLayout.LayoutParams(dp(48), dp(48)))
+            // 缩小视觉球 48dp→38dp：占位更小、遮挡更少，仍保留可点区域
+            addView(label, LinearLayout.LayoutParams(dp(38), dp(38)))
             alpha = 0.92f
         }
         ball = container
 
         val lp = WindowManager.LayoutParams(
-            dp(52), dp(52),
+            dp(44), dp(44),
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
             else WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -134,19 +135,24 @@ object GestureRecorder {
         }
         ballLp = lp
 
-        var dnx = 0f; var dny = 0f; var startX = 0; var startY = 0
+        // 跟手关键：用屏幕绝对坐标(rawX/rawY)记位移基准，与悬浮球自身位置解耦。
+        // 旧实现用 ev.x/ev.y(相对 view 坐标)：view 一移动，触点相对坐标就回跳，
+        // dx 随 updateViewLayout 形成反馈震荡 → 视觉上抖动、不跟手。
+        var startRawX = 0f; var startRawY = 0f; var startX = 0; var startY = 0
         var dragging = false; var downT = 0L; var longFired = false
         container.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    dnx = ev.x; dny = ev.y; startX = lp.x; startY = lp.y
+                    startRawX = ev.rawX; startRawY = ev.rawY; startX = lp.x; startY = lp.y
                     downT = System.currentTimeMillis(); dragging = false; longFired = false; true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = ev.x - dnx; val dy = ev.y - dny
+                    // 位移 = 当前屏幕触点 - 按下时屏幕触点，不再受 view 自身移动影响
+                    val dx = ev.rawX - startRawX; val dy = ev.rawY - startRawY
                     if (!dragging && (kotlin.math.abs(dx) > dp(8) || kotlin.math.abs(dy) > dp(8))) dragging = true
                     if (dragging) {
-                        lp.x = startX + dx.toInt(); lp.y = startY + dy.toInt()
+                        lp.x = startX + kotlin.math.round(dx).toInt()
+                        lp.y = startY + kotlin.math.round(dy).toInt()
                         try { wm?.updateViewLayout(v, lp) } catch (t: Throwable) {}
                     }
                     true
@@ -190,7 +196,6 @@ object GestureRecorder {
         recording = false
         try { reader?.stop() } catch (t: Throwable) {}
         reader = null
-        refreshBallUi()
         val cnt = steps.length()
         if (cnt > 0) {
             archiveToShortcut()
@@ -199,12 +204,24 @@ object GestureRecorder {
             toast("未记录到任何动作，已取消")
         }
         try { finishCallback?.onFinish(cnt, title) } catch (t: Throwable) {}
+        // 录制结束后自动隐藏悬浮球；再次录制会经 startFromUi/toggleFromUi 的 ensureBall 重建
+        hideBall()
+    }
+
+    /** 录制结束后隐藏悬浮球，并清空引用（重复调用安全）。 */
+    private fun hideBall() {
+        main.post {
+            // 若隐藏动作排队期间用户又重新开始录制，则不移除（避免误删新球）
+            if (recording || ball == null) return@post
+            try { ball?.let { wm?.removeView(it) } } catch (t: Throwable) {}
+            ball = null; ballLabel = null; ballLp = null
+        }
     }
 
     /** 供 reader 过滤悬浮球/输入框区域的触摸。返回 (x1,y1,x2,y2) 屏幕矩形列表。 */
     private fun ballArea(): List<IntArray> {
         val out = ArrayList<IntArray>()
-        ballLp?.let { out.add(intArrayOf(it.x - dp(6), it.y - dp(6), it.x + dp(58), it.y + dp(58))) }
+        ballLp?.let { out.add(intArrayOf(it.x - dp(6), it.y - dp(6), it.x + dp(50), it.y + dp(50))) }
         return out
     }
 
