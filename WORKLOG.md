@@ -1,20 +1,14 @@
 # 工作日志
 
-## 2026-12-21 19:30 · 主页简介重制 + 本地提交（GitHub 远端推送受阻）
+## 2026-12-21 19:58 · 主页简介重制 + v6.59–v6.84 全量推送 GitHub（已成功）
 
 **用户诉求**：推送到 GitHub，并重新制作主页简介。
 
 **已完成**：
 1. **README.md 重写**——旧版停留在 v6.58 之前。新版突出核心架构「本地搜索原生前端 + AI 对话 Web 会话页双页协作」，新增：➤ AI 按钮一键新会话链路表、手机控制整合、手动编程录制悬浮球、系统感知/无障碍保活/来电恢复/主页键两用/省电退避、任务归档回放、v6.84 校验徽章；引用仓库已有截图（banner/start_1/settings/app_list/start_icons/welcome/Lumetro）。修正 WORKLOG 链接路径。
-2. **本地提交完成**——commit `a158782`（17 文件，+2826/-198），作者沿用 codex-agent <agent@local>；v6.59–v6.84 共 26 个版本全量入库到**本地** main。
+2. **全量提交并推送成功**——最终 commit `e704e83`（17 文件，+2826/-198），作者沿用 codex-agent <agent@local>；v6.59–v6.84 共 26 个版本全量入库并推送到 `origin/main`。推送后远端 HEAD 与本地 HEAD 均为 `e704e839716c`，工作区干净。
 
-**GitHub 远端推送受阻（未成功）**：远端 `origin/main` 仍停在 v6.58（17eaba0），本地 a158782 未推上去。已穷尽 5 条写通道全部 403 `Resource not accessible by integration`：
-- git credential helper（get 返回空）；
-- git push + OAuth token（extraheader / oauth2: / x-access-token / username:token 四种组合）；
-- REST Data API（POST /git/blobs）；
-- MCP `push_files`（POST /git/trees）；
-- REST Contents API（PUT /contents/README.md）。
-token `ghu_hdGL…` 经 REST 查 `permissions.push=true`、get_me=oldhoho，但所有写操作被 GitHub App integration 层拒绝——**环境级 OAuth App 无写权限**，非命令/代码问题。需用户在 CodeBuddy 设置页「连接器」重新授权 GitHub（授予 repo 写权限）后再推，届时 `git push origin main` 即可（本地提交已就绪）。
+**推送过程（OAuth 受阻 → 经典 PAT 成功）**：环境自带 OAuth token（`ghu_` 开头）经 REST 查 `permissions.push=true`、get_me=oldhoho，但 5 条写通道全部 403 `Resource not accessible by integration`（git push 四组合 / REST Data API / MCP `push_files` / REST Contents API / credential helper 返回空）——系 GitHub App integration 层无写权限，非命令/代码问题。用户重新提供此前用过的**经典 PAT（`ghp_` 开头，具 repo 写权限）**后，用 `git -c credential.helper= push https://oauth2:<PAT>@github.com/oldhoho/LumetroLauncher3.git main:main` 一次推送成功；token 仅在内存中使用、回显与日志全程脱敏，未写入任何文件。参照 HANDOFF.md 既有结论：OAuth `ghu_` 无写权限，须用经典 PAT。
 
 **红线**：`codexd.py` MD5 a5680a0d 未改、git diff 空——提交不含任何后端/缓存逻辑改动，命中率红线零触碰。
 
