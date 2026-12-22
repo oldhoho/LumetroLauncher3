@@ -196,9 +196,9 @@ export KEY_PASSWORD=android
 
 - 远端：`https://github.com/oldhoho/LumetroLauncher3.git`（注意 oldhoho；README 里旧 queuejw 是移植来源）。
 - token（skill 脚本，禁止明文）：`source /root/.codebuddy/skills/github-connector/scripts/get_token.sh github`，然后 `git push https://oauth2:${GITHUB_TOKEN}@github.com/oldhoho/LumetroLauncher3.git`。
-- **推送状态（2026-12-21 19:58）**：✅ 已推到 `ce7d9ce`（v6.59–v6.84 + README 重制 + PAT 推送补记）。
-- ⚠️ **v6.85–v7.01 的改动当前仍在工作区未提交**（`git status` 可见 AndroidManifest / WebConsoleActivity / MainActivity / WorkbenchOverlay / AppListPanel / SidebarAccessibilityService / accessibility_service_config.xml / build.gradle.kts / WORKLOG.md 等 M 状态）。新会话如需入库，先 `git add -A && git commit -m "v6.85-v7.01: 真系统浮层+空白主页+键盘避让根治+系统键收浮层"` 再推。
-- 备注：agent-gateway 的 OAuth token（`ghu_`）对 git receive-pack 与 LFS 上传均 403，须用有 repo 写权限的经典 PAT（`ghp_`）；克隆用默认 OAuth token（读权限够）。
+- **推送状态（2026-12-22 11:44）**：✅ 已推到 `1dfbc51`（v6.85–v7.01 全部改动：真系统浮层 + 空白主页 + 键盘避让根因 + HANDOFF/WORKLOG 更新），远端 main 已核对一致。新会话 `git clone` 即为当前 v7.01 进度。
+- 历史推送：`ce7d9ce` = v6.59–v6.84 + README 重制；`4dc6c14` = v6.10–v6.19。
+- 备注：agent-gateway 的 OAuth token（`ghu_`）对 git receive-pack 与 LFS 上传均 403，须用有 repo 写权限的经典 PAT（`ghp_`，用户此前提供，本地历史记录中可提取）；克隆用默认 OAuth token（读权限够）。推送前务必核对 `codexd.py` MD5 `a5680a0d` 未变。
 
 ---
 

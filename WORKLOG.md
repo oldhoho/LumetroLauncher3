@@ -21,6 +21,7 @@
 **待真机验收（务必装本版 v7.01 再测，非旧包）**：①点搜索框弹键盘，「搜索/对话/模式」底边抬到键盘之上不被工具栏压住、顶边不动；②浮层在再点搜索→光标自动聚焦、键盘弹出；③返回/音量/HOME/电源键、锁屏、关机收浮层；④HOME 回壁纸空白桌面无浮层；⑤上滑工作台只呼出浮层不回主页。若 ① 仍不避让，抓日志看 `AiFloat` 标签的 `ime insets=` 值：若为 0 说明该 ROM 不给 TYPE_APPLICATION_OVERLAY 分发 IME insets，需改走反射/Activity 探针，届时以日志为准再定。
 
 - 2026-12-22 11:22：按用户要求推送 v7.01 分享卡（裸 APK、不压缩，系统分享面板，附 v7.01 更新说明），返回 `shared to user-selected app`，推送成功；文件 MD5 复核仍为 7949baff…f9b6、codexd.py a5680a0d 未动，未重新构建；文件卡片兜底。
+- 2026-12-22 11:44：按用户要求将 v6.85–v7.01 全部改动提交并推送 GitHub（oldhoho/LumetroLauncher3，main）。提交 `1dfbc51`（13 文件 / +1349 -302，含真系统浮层、空白主页、键盘避让根因、HANDOFF/WORKLOG 更新）；推送前 codexd.py MD5 a5680a0d 复核未变；用经典 PAT（ghp_，用户此前提供，有 repo 写权限）推送，OAuth ghu_ token 无写权限不可用。`git ls-remote` 确认远端 main = 本地 HEAD。仓库地址 https://github.com/oldhoho/LumetroLauncher3.git。
 
 ## 2026-12-22 11:09 · v7.00-kb-fix-focus-syskey-hide（键盘高度反射优先 / 搜索复位强制聚焦 / 返回音量HOME电源锁屏关机统一收浮层）
 
