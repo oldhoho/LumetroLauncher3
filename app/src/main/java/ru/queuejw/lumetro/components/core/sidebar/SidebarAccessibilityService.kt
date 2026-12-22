@@ -204,7 +204,8 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
                 info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
                 info.flags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                         AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE or
-                        AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+                        AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
+                        AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
                 info.notificationTimeout = 100
                 serviceInfo = info
             }
@@ -416,6 +417,39 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
         Log.d(TAG, "Service interrupted")
     }
 
+    /**
+     * v7.00: 浮层存在时，系统级操作统一收起浮层（返回/音量/HOME/电源键）。
+     * 无障碍服务常驻且能收到全局按键，是浮层退后台后唯一可靠的按键入口。
+     * - 返回键：浮层在 → 收浮层并消费(true)，避免穿透到下层应用；不在 → 放行(false)。
+     * - 音量/HOME/电源键：浮层在 → 收浮层但放行(false)，保留系统原生行为（调音量/回桌面/锁屏）。
+     */
+    override fun onKeyEvent(event: android.view.KeyEvent?): Boolean {
+        if (event == null) return false
+        try {
+            val shown = ru.queuejw.lumetro.web.WebConsoleActivity.isFloatShown()
+            if (!shown) return false
+            when (event.action) {
+                android.view.KeyEvent.ACTION_DOWN -> {
+                    when (event.keyCode) {
+                        android.view.KeyEvent.KEYCODE_BACK,
+                        android.view.KeyEvent.KEYCODE_VOLUME_UP,
+                        android.view.KeyEvent.KEYCODE_VOLUME_DOWN,
+                        android.view.KeyEvent.KEYCODE_HOME,
+                        android.view.KeyEvent.KEYCODE_POWER -> {
+                            ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat()
+                            Log.d(TAG, "onKeyEvent key=${event.keyCode} -> collapseFloat")
+                            // 返回键消费，其余放行保留系统行为
+                            return event.keyCode == android.view.KeyEvent.KEYCODE_BACK
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "onKeyEvent error", e)
+        }
+        return false
+    }
+
     fun startScreenContentSelection() {
         val floating = inspireFloating ?: InspireFloating(this).also { inspireFloating = it }
         floating.show()
@@ -554,6 +588,17 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
                                 Log.e(TAG, "UPDATE_GESTURE_STRIP error", e)
                             }
                         }
+                        // v7.00: 锁屏/关机/用户切换 → 收起 AI 悬浮窗（浮层是系统级窗口，
+                        // 锁屏不会自动 removeView，解锁后残留；必须主动收）。
+                        Intent.ACTION_SCREEN_OFF, Intent.ACTION_SHUTDOWN,
+                        Intent.ACTION_USER_BACKGROUND -> {
+                            try {
+                                ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat()
+                                Log.d(TAG, "system event ${intent.action} -> collapseFloat")
+                            } catch (e: Exception) {
+                                Log.e(TAG, "collapseFloat on ${intent.action} error", e)
+                            }
+                        }
                     }
                 }
             }
@@ -566,6 +611,9 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
                 addAction("ru.queuejw.lumetro.SHOW_WORKBENCH")
                 addAction("ru.queuejw.lumetro.UPDATE_GESTURE_STRIP")
                 addAction("ru.queuejw.lumetro.AI_STATUS")
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SHUTDOWN)
+                addAction(Intent.ACTION_USER_BACKGROUND)
             }, ContextCompat.RECEIVER_EXPORTED)
         } catch (e: Exception) {
             Log.e(TAG, "setupReceiver error", e)

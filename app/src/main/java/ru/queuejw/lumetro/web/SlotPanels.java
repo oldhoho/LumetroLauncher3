@@ -101,15 +101,19 @@ public final class SlotPanels {
                 c.getResources().getDisplayMetrics()));
     }
 
-    private static final int C_BG = 0xFF151517;
-    private static final int C_CARD = 0xFF1E1E20;
-    private static final int C_ACCENT = 0xFF4A7DFF;
-    private static final int C_TEXT = 0xFFE8E8EC;
-    private static final int C_SUB = 0xFF9A9AA2;
-    // v6.66: 原生对话区配色
-    private static final int C_USER_BUBBLE = 0xFF2C3E66;
-    private static final int C_AI_BUBBLE = 0xFF242428;
-    private static final int C_DRAWER_BG = 0xFF1A1A1D;
+    // v6.85: 暗色精简配色——四级灰度阶梯 + 降级强调蓝，去 emoji 视觉噪音。
+    //  工单：简洁明了 / 整体暗色 / 榨干空间 / 与微信输入法深色键盘衔接。
+    private static final int C_BG = 0xFF0C0C0E;          // 主背景：近纯黑，更沉浸
+    private static final int C_CARD = 0xFF17171A;        // 区块/卡片：比背景高一档
+    private static final int C_ELEVATED = 0xFF1E2023;    // 输入栏/ elevated：与微信键盘背景同色，弹键无割裂
+    private static final int C_ACCENT = 0xFF5573E8;      // 强调蓝：降饱和，仅关键点点缀
+    private static final int C_TEXT = 0xFFECECF0;
+    private static final int C_SUB = 0xFF92929B;
+    private static final int C_OK = 0xFF4BB58C;          // 成功绿
+    // v6.66: 原生对话区配色（v6.85 同步压暗）
+    private static final int C_USER_BUBBLE = 0xFF232A44;
+    private static final int C_AI_BUBBLE = 0xFF1E1E22;
+    private static final int C_DRAWER_BG = 0xFF121215;
 
     private static TextView label(Context c, String text, int size, int color) {
         TextView t = new TextView(c);
@@ -161,7 +165,13 @@ public final class SlotPanels {
         private LinearLayout historyListBox;           // 历史任务列表（折叠/展开）
         private android.widget.TextView historyArrow; // 折叠箭头 ▾/▸
         private boolean historyExpanded = false;
-        private boolean expandedExp = false;            // 任务经验子区展开态
+        // v6.85: 抽屉「该折叠的折叠」——各分组独立折叠态，默认全部收起。
+        //  用 boolean[] 让可折叠卡片在自身生命周期内持有状态（点标题只切显隐、不整体重建）。
+        private final boolean[] expandedExp = {false};  // 任务经验
+        private final boolean[] expArchive = {false};   // 任务归档
+        private final boolean[] expDiag = {false};      // 反馈与诊断
+        private final boolean[] expClean = {false};     // 清理数据
+        private boolean expMore = false;                // 更多入口（手动编程/控制台/设置）
         private android.widget.ScrollView historyScroll;
 
         public SearchPanel(Context c, Host host) {
@@ -259,9 +269,10 @@ public final class SlotPanels {
             LinearLayout tabRow = new LinearLayout(c);
             tabRow.setOrientation(LinearLayout.HORIZONTAL);
             tabRow.setBackgroundColor(C_CARD);
-            TextView burger = label(c, "☰", 18, Color.WHITE);
+            // v6.85: 汉堡按钮改线性三横线（去 emoji ☰），略收紧点击区。
+            TextView burger = label(c, "≡", 22, C_TEXT);
             burger.setGravity(Gravity.CENTER);
-            burger.setPadding(dp(c, 12), dp(c, 9), dp(c, 12), dp(c, 9));
+            burger.setPadding(dp(c, 14), dp(c, 6), dp(c, 14), dp(c, 6));
             burger.setOnClickListener(v -> openDrawer());
             tabRow.addView(burger, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -297,8 +308,8 @@ public final class SlotPanels {
             // v6.72: 日志区标题栏——右上角清空图标移除、文字视觉弱化；标题栏承载模式/速度/提示词
             LinearLayout chatHeader = new LinearLayout(c);
             chatHeader.setOrientation(LinearLayout.HORIZONTAL);
-            chatHeader.setBackgroundColor(0xFF202024);
-            chatStatus = label(c, "📱 手机控制", 12, C_SUB);
+            chatHeader.setBackgroundColor(C_ELEVATED); // v6.85: 与输入栏/键盘同色系
+            chatStatus = label(c, "●  手机控制 · 就绪", 12, C_SUB); // v6.85: 去 📱，改状态点
             chatStatus.setSingleLine(true);
             chatStatus.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
             chatStatus.setPadding(dp(c, 10), dp(c, 4), dp(c, 4), dp(c, 4));
@@ -313,7 +324,7 @@ public final class SlotPanels {
             chatWrap.addView(chatScroll);
             // 底部分割线
             View chatDivider = new View(c);
-            chatDivider.setBackgroundColor(0xFF2A2A2E);
+            chatDivider.setBackgroundColor(0xFF2A2A30);
             chatWrap.addView(chatDivider, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 1));
             // weight=1 占大头；无对话时显示引导语而非隐藏，保持手机控制主页形态。
@@ -328,8 +339,9 @@ public final class SlotPanels {
             shortcutGrid.setGravity(Gravity.TOP);
             shortcutScroll.addView(shortcutGrid, new ScrollView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            // v6.85: 快捷区从固定 132dp 压到 86dp（约两行紧凑条目），把空间让给上方日志区。
             root.addView(shortcutScroll, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(c, 132)));
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(c, 86)));
 
             // 底部搜索框（保持在底部原位）
             input.setHint("输入应用名 / 九键拼音…");
@@ -375,17 +387,23 @@ public final class SlotPanels {
             // v6.74: 输入栏右侧新增「发送到AI对话」按钮——把文字发到 AI对话槽（chat 纯对话）
             // 并切到其界面。外层保留 FrameLayout（dispatchTouchEvent 的 findInputBox 靠它识别，
             // 按钮落点仍在框内，不会被误判为框外点击而触清空）。
+            // v6.85: 输入栏底色改 C_ELEVATED——与微信输入法深色键盘背景同色，键盘弹起无割裂色带；
+            //        发送按钮由高饱和蓝文字块收敛为同色系圆角图标键。
             FrameLayout inputBox = new FrameLayout(c);
-            inputBox.setBackgroundColor(C_CARD);
+            inputBox.setBackgroundColor(C_ELEVATED);
             LinearLayout inputRow = new LinearLayout(c);
             inputRow.setOrientation(LinearLayout.HORIZONTAL);
             inputRow.setGravity(Gravity.CENTER_VERTICAL);
             inputRow.addView(input, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            TextView aiSendBtn = label(c, "➤ AI", 13, Color.WHITE);
+            TextView aiSendBtn = label(c, "➤", 18, Color.WHITE); // v6.85: 去「AI」文字，图标化
             aiSendBtn.setGravity(Gravity.CENTER);
-            aiSendBtn.setBackgroundColor(0xFF4A7DFF);
-            aiSendBtn.setPadding(dp(c, 12), dp(c, 10), dp(c, 12), dp(c, 10));
+            android.graphics.drawable.GradientDrawable sendBg =
+                    new android.graphics.drawable.GradientDrawable();
+            sendBg.setColor(C_ACCENT);
+            sendBg.setCornerRadius(dp(c, 10));
+            aiSendBtn.setBackgroundDrawable(sendBg);
+            aiSendBtn.setPadding(dp(c, 13), dp(c, 9), dp(c, 13), dp(c, 9));
             aiSendBtn.setOnClickListener(v -> submitToAiChat());
             inputRow.addView(aiSendBtn, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -474,7 +492,8 @@ public final class SlotPanels {
                         ru.queuejw.lumetro.ai.AiConsoleClient.INSTANCE;
                 boolean running = a.isRunning();
                 StringBuilder sb = new StringBuilder();
-                sb.append(running ? "▶ " : "📱 ").append(a.currentModeLabel());
+                // v6.85: 去 emoji——运行中实心点(强调色语义)、空闲空心点，文案更干净。
+                sb.append(running ? "● " : "○ ").append(a.currentModeLabel());
                 String prompt = a.carriedPromptName();
                 if (prompt != null && !prompt.trim().isEmpty()) {
                     sb.append(" · 提示词:").append(prompt.trim());
@@ -488,7 +507,7 @@ public final class SlotPanels {
                 }
                 chatStatus.setText(sb.toString());
             } catch (Throwable t) {
-                chatStatus.setText("📱 手机控制");
+                chatStatus.setText("○  手机控制");
             }
         }
 
@@ -633,7 +652,7 @@ public final class SlotPanels {
             h.setTextColor(expanded ? C_ACCENT : C_SUB);
             h.setPadding(dp(c, 8), dp(c, 8), dp(c, 8), dp(c, 6));
             android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-            bg.setColor(0xFF202024);
+            bg.setColor(C_ELEVATED); // v6.85: 任务头背景统一层级色
             bg.setCornerRadius(dp(c, 6));
             h.setBackgroundDrawable(bg);
             final boolean wasExpanded = expanded;
@@ -662,16 +681,16 @@ public final class SlotPanels {
             String role = m.getRole();
             String text = m.getText() == null ? "" : m.getText();
             if ("user".equals(role)) {
-                target.addView(chatBubble("你：" + text, true, C_USER_BUBBLE, Gravity.RIGHT));
+                target.addView(chatBubble(text, true, C_USER_BUBBLE, Gravity.RIGHT));
             } else if ("assistant".equals(role)) {
                 if (!text.trim().isEmpty()) {
-                    target.addView(chatBubble("AI：" + text, false, C_AI_BUBBLE, Gravity.LEFT));
+                    target.addView(chatBubble(text, false, C_AI_BUBBLE, Gravity.LEFT));
                 }
                 // v6.72: 对齐 device.html handleEvent——深度思考折叠块（原生此前采集了
                 // reasoning 却从不渲染）。默认折叠，点标题展开，与网页端 addDetails 一致。
                 String reason = m.getReasoning();
                 if (reason != null && !reason.trim().isEmpty()) {
-                    target.addView(foldableBlock("🧠 已深度思考", reason.trim(), 0xFF9A9AA2));
+                    target.addView(foldableBlock("已深度思考", reason.trim(), 0xFF9A9AA2));
                 }
                 // v6.72: 联网来源折叠块（可追溯标题，点开看 URL），对齐网页端 addSearchSources。
                 java.util.List<kotlin.Pair<String, String>> src = m.getSources();
@@ -681,7 +700,7 @@ public final class SlotPanels {
                         if (sb.length() > 0) sb.append('\n');
                         sb.append("• ").append(p.getFirst()).append("  →  ").append(p.getSecond());
                     }
-                    target.addView(foldableBlock("🔗 联网来源（" + src.size() + "）", sb.toString(), 0xFF9FC6F5));
+                    target.addView(foldableBlock("联网来源（" + src.size() + "）", sb.toString(), 0xFF9FC6F5));
                 }
                 String proc = m.getProcess();
                 if (proc != null && !proc.trim().isEmpty()) {
@@ -695,7 +714,7 @@ public final class SlotPanels {
                 try {
                     String dbg = ru.queuejw.lumetro.ai.AiConsoleClient.INSTANCE.taskDebugIoText();
                     if (dbg != null && !dbg.trim().isEmpty()) {
-                        target.addView(foldableBlock("🔍 编排收发详情", dbg.trim(), 0xFFC792EA));
+                        target.addView(foldableBlock("编排收发详情", dbg.trim(), 0xFFC792EA));
                     }
                 } catch (Throwable ignored) {}
             }
@@ -706,7 +725,7 @@ public final class SlotPanels {
             LinearLayout wrap = new LinearLayout(c);
             wrap.setOrientation(LinearLayout.VERTICAL);
             android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-            bg.setColor(0xFF1A1A1D);
+            bg.setColor(C_ELEVATED); // v6.85: 折叠块背景统一层级色
             bg.setCornerRadius(dp(c, 6));
             wrap.setBackgroundDrawable(bg);
             LinearLayout.LayoutParams wp = new LinearLayout.LayoutParams(
@@ -772,10 +791,11 @@ public final class SlotPanels {
         /** 无对话时：日志区显示引导语，保持手机控制主页形态。 */
         private void showChatEmptyHint() {
             chatList.removeAllViews();
-            TextView hint = label(c, "📱 手机控制\n\n在下方输入指令并发送\n这里会实时显示对话与每一步设备操作",
+            // v6.85: 空闲提示精简——去 emoji、去三行说明，改简洁两行（渲染图对齐）。
+            TextView hint = label(c, "输入指令，开始操控手机\nAI 会自主识屏、点击并逐步执行",
                     13, C_SUB);
             hint.setGravity(Gravity.CENTER);
-            hint.setPadding(dp(c, 16), dp(c, 48), dp(c, 16), dp(c, 48));
+            hint.setPadding(dp(c, 16), dp(c, 44), dp(c, 16), dp(c, 44));
             chatList.addView(hint);
             chatWrap.setVisibility(View.VISIBLE);
         }
@@ -806,10 +826,10 @@ public final class SlotPanels {
             String arrow = "› ";
             int color = 0xFF9FC6F5;
             if (line.startsWith("$")) { arrow = "$ "; color = 0xFFE5C07B; }
-            else if (line.startsWith("[工具]")) { arrow = "🔧 "; color = 0xFFC792EA; }
+            else if (line.startsWith("[工具]")) { arrow = "⚙ "; color = 0xFFC792EA; } // v6.85: 去 🔧
             else if (line.startsWith("[错误]") || line.contains("FAIL")) { arrow = "✗ "; color = 0xFFF07178; }
-            else if (line.contains("OK") || line.contains("✔") || line.contains("完成")) { color = 0xFF7FD98A; }
-            else if (line.contains("observe") || line.contains("识屏")) { arrow = "👁 "; }
+            else if (line.contains("OK") || line.contains("✔") || line.contains("完成")) { color = C_OK; }
+            else if (line.contains("observe") || line.contains("识屏")) { arrow = "◉ "; } // v6.85: 去 👁
             t.setText(arrow + line);
             t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
             t.setTextColor(color);
@@ -831,14 +851,14 @@ public final class SlotPanels {
             panel.setOrientation(LinearLayout.VERTICAL);
             panel.setBackgroundColor(C_DRAWER_BG);
             panel.setPadding(dp(c, 12), dp(c, 12), dp(c, 12), dp(c, 12));
-            TextView title = label(c, "☰ 快捷入口", 15, Color.WHITE);
+            TextView title = label(c, "快捷入口", 15, C_TEXT); // v6.85: 去 ☰
             title.setPadding(dp(c, 4), dp(c, 4), dp(c, 4), dp(c, 10));
             panel.addView(title);
 
             // v6.67: 历史面板直接内嵌在汉堡栏——点击标题折叠/展开，不再跳到手机控制槽。
             historySection = new LinearLayout(c);
             historySection.setOrientation(LinearLayout.VERTICAL);
-            historyArrow = label(c, "▸  🗂 任务记录", 14, C_TEXT);
+            historyArrow = label(c, "▸  任务记录", 14, C_TEXT); // v6.85: 去 🗂
             historyArrow.setPadding(dp(c, 10), dp(c, 12), dp(c, 10), dp(c, 12));
             historyArrow.setOnClickListener(v -> toggleHistory());
             historySection.addView(historyArrow);
@@ -854,10 +874,23 @@ public final class SlotPanels {
             panel.addView(historySection, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-            panel.addView(drawerItem("✎  手动编程", () -> { closeDrawer(); host.startManualProgramming(); }));
-            panel.addView(drawerItem("▤  控制台", () -> { closeDrawer(); host.openConsole(); }));
-            panel.addView(drawerItem("⚙  启动器设置", () -> { closeDrawer(); host.openLauncherSettings(); })); // v6.72
-            panel.addView(drawerItem("✕  关闭菜单", this::closeDrawer));
+            // v6.85: 「该折叠的折叠」——手动编程/控制台/启动器设置收进「更多」折叠组，默认收起。
+            final TextView moreArrow = label(c, (expMore ? "▾" : "▸") + "  更多", 14, C_TEXT);
+            moreArrow.setPadding(dp(c, 10), dp(c, 12), dp(c, 10), dp(c, 12));
+            final LinearLayout moreBox = new LinearLayout(c);
+            moreBox.setOrientation(LinearLayout.VERTICAL);
+            moreBox.setVisibility(expMore ? View.VISIBLE : View.GONE);
+            moreBox.addView(drawerItem("手动编程", () -> { closeDrawer(); host.startManualProgramming(); }));
+            moreBox.addView(drawerItem("控制台", () -> { closeDrawer(); host.openConsole(); }));
+            moreBox.addView(drawerItem("启动器设置", () -> { closeDrawer(); host.openLauncherSettings(); })); // v6.72
+            moreArrow.setOnClickListener(v -> {
+                expMore = !expMore;
+                moreBox.setVisibility(expMore ? View.VISIBLE : View.GONE);
+                moreArrow.setText((expMore ? "▾" : "▸") + "  更多");
+            });
+            panel.addView(moreArrow);
+            panel.addView(moreBox);
+            panel.addView(drawerItem("关闭菜单", this::closeDrawer)); // v6.85: 去 ✕
             drawerPanel = panel;
             android.widget.FrameLayout.LayoutParams dp_ = new android.widget.FrameLayout.LayoutParams(
                     dp(c, 260), ViewGroup.LayoutParams.MATCH_PARENT);
@@ -871,17 +904,18 @@ public final class SlotPanels {
         private void toggleHistory() {
             historyExpanded = !historyExpanded;
             historyScroll.setVisibility(historyExpanded ? View.VISIBLE : View.GONE);
-            historyArrow.setText(historyExpanded ? "▾  🗂 任务记录" : "▸  🗂 任务记录");
+            historyArrow.setText(historyExpanded ? "▾  任务记录" : "▸  任务记录"); // v6.85: 去 🗂
             if (historyExpanded) refreshHistoryList();
         }
 
-        /** v6.69: 用原生 Store/经验/开关重建任务记录面板（4 组，纯本地零 token）。 */
+        /** v6.69: 用原生 Store/经验/开关重建任务记录面板（4 组，纯本地零 token）。
+         *  v6.85: 每组改为可折叠卡片，默认全收起——「该折叠的折叠」，只展示分组名。 */
         private void refreshHistoryList() {
             if (historyListBox == null) return;
             historyListBox.removeAllViews();
 
             // ===== 卡片1: 任务归档（成功 + 失败）=====
-            historyListBox.addView(sectionTitle("✓ 任务归档"));
+            LinearLayout archiveBody = collapsibleCard("任务归档", expArchive);
             try {
                 java.util.List<ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay> done =
                         ru.queuejw.lumetro.web.TaskReplayStore.getInstance(c).list();
@@ -889,86 +923,111 @@ public final class SlotPanels {
                         ru.queuejw.lumetro.web.FailedTaskStore.getInstance(c).list();
                 TextView h = label(c, "已归档 (" + done.size() + ")", 12, C_SUB);
                 h.setPadding(dp(c, 10), dp(c, 8), dp(c, 10), dp(c, 4));
-                historyListBox.addView(h);
+                archiveBody.addView(h);
                 if (done.isEmpty()) {
-                    historyListBox.addView(hintLine("  完成一次控制任务后自动归档"));
+                    archiveBody.addView(hintLine("完成一次控制任务后自动归档"));
                 }
                 for (ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr : done) {
                     int steps = 0;
                     try { steps = new org.json.JSONArray(tr.getStepsJson()).length(); } catch (Throwable ig) {}
-                    historyListBox.addView(historyRow(tr.getId(), tr.getTitle(),
+                    archiveBody.addView(historyRow(tr.getId(), tr.getTitle(),
                             steps + " 步 · 收藏后从快捷栏回放", false));
                 }
                 TextView fh = label(c, "失败记录 (" + failed.size() + ")", 12, C_SUB);
                 fh.setPadding(dp(c, 10), dp(c, 10), dp(c, 10), dp(c, 4));
-                historyListBox.addView(fh);
+                archiveBody.addView(fh);
                 if (failed.isEmpty()) {
-                    historyListBox.addView(hintLine("  暂无失败记录"));
+                    archiveBody.addView(hintLine("暂无失败记录"));
                 }
                 for (ru.queuejw.lumetro.web.FailedTaskStore.FailedTask ft : failed) {
-                    historyListBox.addView(historyRow(ft.getId(), ft.getTitle(),
+                    archiveBody.addView(historyRow(ft.getId(), ft.getTitle(),
                             "失败：" + ft.getReason(), true));
                 }
             } catch (Throwable t) {
-                historyListBox.addView(hintLine("归档读取失败：" + t.getMessage()));
+                archiveBody.addView(hintLine("归档读取失败：" + t.getMessage()));
             }
 
-            // ===== 卡片2: 任务经验（折叠列表 + 清空）=====
-            historyListBox.addView(sectionTitle("🧠 任务经验"));
-            final TextView expToggle = drawerMiniBtn(expandedExp ? "▾ 收起经验" : "▸ 展开经验", this::toggleExp);
-            expToggle.setPadding(dp(c, 10), dp(c, 8), dp(c, 10), dp(c, 4));
-            historyListBox.addView(expToggle);
-            if (expandedExp) { addExpViews(); }
-            historyListBox.addView(drawerMiniBtn("🗑 清空经验", () ->
+            // ===== 卡片2: 任务经验 =====
+            LinearLayout expBody = collapsibleCard("任务经验", expandedExp);
+            // v6.85: 始终填充内容（body 默认 GONE），确保点击展开即有数据；避免首次展开空面板。
+            addExpViews(expBody);
+            expBody.addView(drawerMiniBtn("清空经验", () ->
                     confirmAction("清空任务经验？", "下次任务将从零重新积累，不可撤销。", () -> {
                         try { host.clearSearchExpData(); } catch (Throwable ignored) {}
                         refreshHistoryList();
                     })));
 
             // ===== 卡片3: 反馈与诊断 =====
-            historyListBox.addView(sectionTitle("⚙ 反馈与诊断"));
-            historyListBox.addView(drawerMiniBtn("⬇ 导出调试反馈", () -> {
+            LinearLayout diagBody = collapsibleCard("反馈与诊断", expDiag);
+            diagBody.addView(drawerMiniBtn("导出调试反馈", () -> {
                 try { host.exportTaskLog(); } catch (Throwable ignored) {}
             }));
-            historyListBox.addView(drawerMiniBtn("调试记录：" + (safeDebug() ? "开" : "关") + "（点按切换）",
+            diagBody.addView(drawerMiniBtn("调试记录：" + (safeDebug() ? "开" : "关") + "（点按切换）",
                     () -> {
                         try { host.toggleDebugRecord(); } catch (Throwable ignored) {}
                         refreshHistoryList();
                     }));
-            historyListBox.addView(drawerMiniBtn("诊断完整反馈：" + (safeDiag() ? "开" : "关") + "（点按切换）",
+            diagBody.addView(drawerMiniBtn("诊断完整反馈：" + (safeDiag() ? "开" : "关") + "（点按切换）",
                     () -> {
                         try { host.toggleDiagFull(); } catch (Throwable ignored) {}
                         refreshHistoryList();
                     }));
 
             // ===== 卡片4: 清理数据 =====
-            historyListBox.addView(sectionTitle("🗑 清理数据"));
-            historyListBox.addView(drawerMiniBtn("清空失败记录", () ->
+            LinearLayout cleanBody = collapsibleCard("清理数据", expClean);
+            cleanBody.addView(drawerMiniBtn("清空失败记录", () ->
                     confirmAction("清空全部失败记录？", "成功归档不受影响，不可撤销。", () -> {
                         try { host.clearFailedTasks(); } catch (Throwable ignored) {}
                         refreshHistoryList();
                     })));
-            historyListBox.addView(drawerMiniBtn("清空调试数据", () ->
+            cleanBody.addView(drawerMiniBtn("清空调试数据", () ->
                     confirmAction("清空调试数据？", "删除会话备份与 AI 往返记录，失败记录保留，不可撤销。", () -> {
                         try { host.clearDebugData(); } catch (Throwable ignored) {}
                         refreshHistoryList();
                     })));
         }
 
-        /** 任务经验展开/收起 */
-        private void toggleExp() {
-            expandedExp = !expandedExp;
-            refreshHistoryList();
+        /** v6.85: 可折叠卡片——标题行点击展开/收起，返回内容容器供填充。
+         *  state[0] 在卡片重建时作为初始展开态；toggleExp 不再需要（整卡即折叠单元）。 */
+        private LinearLayout collapsibleCard(String title, final boolean[] state) {
+            LinearLayout card = new LinearLayout(c);
+            card.setOrientation(LinearLayout.VERTICAL);
+            android.graphics.drawable.GradientDrawable bg =
+                    new android.graphics.drawable.GradientDrawable();
+            bg.setColor(C_ELEVATED);
+            bg.setCornerRadius(dp(c, 8));
+            card.setBackgroundDrawable(bg);
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cp.setMargins(0, 0, 0, dp(c, 6));
+            card.setLayoutParams(cp);
+
+            final TextView head = label(c, (state[0] ? "▾  " : "▸  ") + title, 12, C_ACCENT);
+            head.setPadding(dp(c, 10), dp(c, 11), dp(c, 10), dp(c, 11));
+            card.addView(head);
+
+            final LinearLayout body = new LinearLayout(c);
+            body.setOrientation(LinearLayout.VERTICAL);
+            body.setVisibility(state[0] ? View.VISIBLE : View.GONE);
+            card.addView(body);
+
+            head.setOnClickListener(v -> {
+                state[0] = !state[0];
+                head.setText((state[0] ? "▾  " : "▸  ") + title);
+                body.setVisibility(state[0] ? View.VISIBLE : View.GONE);
+            });
+            historyListBox.addView(card);
+            return body;
         }
 
-        /** 解析 getSearchExpJson 并渲染经验条目（search/chat/other 分组） */
-        private void addExpViews() {
+        /** 解析 getSearchExpJson 并渲染经验条目（v6.85: 渲染到指定容器，去 🧠 emoji） */
+        private void addExpViews(LinearLayout target) {
             try {
                 String raw = host.getSearchExpJson();
                 org.json.JSONObject apps = new org.json.JSONObject(
                         raw == null ? "{}" : raw).optJSONObject("apps");
                 if (apps == null || apps.length() == 0) {
-                    historyListBox.addView(hintLine("  暂无任务经验，跑几次任务后自动沉淀"));
+                    target.addView(hintLine("暂无任务经验，跑几次任务后自动沉淀"));
                     return;
                 }
                 java.util.Iterator<String> keys = apps.keys();
@@ -977,18 +1036,18 @@ public final class SlotPanels {
                     org.json.JSONObject e = apps.getJSONObject(k);
                     String alias = e.optString("alias", k);
                     int succ = e.optInt("success", 0), fail = e.optInt("fail", 0);
-                    historyListBox.addView(hintLine("  🧠 " + alias + "  成功 " + succ + " / 失败 " + fail));
+                    target.addView(hintLine(alias + "  成功 " + succ + " / 失败 " + fail));
                     org.json.JSONObject lessons = e.optJSONObject("lessons");
                     if (lessons != null) {
                         java.util.Iterator<String> lk = lessons.keys();
                         while (lk.hasNext()) {
                             String l = lk.next();
-                            historyListBox.addView(hintLine("    · " + l + " ×" + lessons.optInt(l)));
+                            target.addView(hintLine("· " + l + " ×" + lessons.optInt(l)));
                         }
                     }
                 }
             } catch (Throwable t) {
-                historyListBox.addView(hintLine("  经验读取失败：" + t.getMessage()));
+                target.addView(hintLine("经验读取失败：" + t.getMessage()));
             }
         }
 
@@ -1006,12 +1065,6 @@ public final class SlotPanels {
             }
         }
 
-        private TextView sectionTitle(String text) {
-            TextView t = label(c, text, 13, C_ACCENT);
-            t.setPadding(dp(c, 10), dp(c, 12), dp(c, 10), dp(c, 4));
-            return t;
-        }
-
         private TextView hintLine(String text) {
             TextView e = label(c, text, 11, C_SUB);
             e.setPadding(dp(c, 10), dp(c, 2), dp(c, 10), dp(c, 6));
@@ -1022,7 +1075,7 @@ public final class SlotPanels {
         private boolean safeDebug() { try { return host.getDebugRecordState(); } catch (Throwable t) { return true; } }
         private boolean safeDiag() { try { return host.getDiagFullState(); } catch (Throwable t) { return false; } }
 
-        /** v6.67: 单条历史记录行：标题 + meta + ⭐收藏 / 👁查看 / 🗑删除。 */
+        /** v6.67: 单条历史记录行：标题 + meta + 收藏/详情/删除（v6.85 去 emoji）。 */
         private View historyRow(final String id, String title, String meta, final boolean isFail) {
             LinearLayout row = new LinearLayout(c);
             row.setOrientation(LinearLayout.VERTICAL);
@@ -1047,11 +1100,11 @@ public final class SlotPanels {
             LinearLayout ops = new LinearLayout(c);
             ops.setOrientation(LinearLayout.HORIZONTAL);
             if (isFail) {
-                ops.addView(drawerMiniBtn("👁 详情", () -> host.showFailedTaskDetail(id)));
+                ops.addView(drawerMiniBtn("详情", () -> host.showFailedTaskDetail(id))); // v6.85: 去 👁
             } else {
-                ops.addView(drawerMiniBtn("⭐ 收藏", () -> host.favoriteHistoryTask(id)));
+                ops.addView(drawerMiniBtn("收藏", () -> host.favoriteHistoryTask(id))); // v6.85: 去 ⭐
             }
-            ops.addView(drawerMiniBtn("🗑 删除", () -> {
+            ops.addView(drawerMiniBtn("删除", () -> { // v6.85: 去 🗑
                 try {
                     if (isFail) ru.queuejw.lumetro.web.FailedTaskStore.getInstance(c).remove(id);
                     else ru.queuejw.lumetro.web.TaskReplayStore.getInstance(c).remove(id);
@@ -1313,7 +1366,7 @@ public final class SlotPanels {
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setBackgroundColor(C_CARD);
                 row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(dp(c, 12), dp(c, 11), dp(c, 8), dp(c, 11));
+                row.setPadding(dp(c, 12), dp(c, 8), dp(c, 8), dp(c, 8)); // v6.85: 行高压紧
                 LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 rlp.setMargins(dp(c, 6), dp(c, 3), dp(c, 6), 0);
@@ -1334,10 +1387,11 @@ public final class SlotPanels {
                     final boolean isTask = "任务".equals(it.kind);
                     java.util.List<String> acts = new java.util.ArrayList<>();
                     java.util.List<Runnable> runs = new java.util.ArrayList<>();
-                    if (isTask && it.review != null) { acts.add("⚡ 微调流程（删步骤/减等待/加速）"); runs.add(it.review); }
-                    if (it.rename != null) { acts.add("✏ 重命名"); runs.add(it.rename); }
-                    if (it.edit != null) { acts.add("🛠 编辑"); runs.add(it.edit); }
-                    if (it.del != null) { acts.add("🗑 删除"); runs.add(it.del); }
+                    // v6.85: 去 emoji，纯文字菜单
+                    if (isTask && it.review != null) { acts.add("微调流程（删步骤/减等待/加速）"); runs.add(it.review); }
+                    if (it.rename != null) { acts.add("重命名"); runs.add(it.rename); }
+                    if (it.edit != null) { acts.add("编辑"); runs.add(it.edit); }
+                    if (it.del != null) { acts.add("删除"); runs.add(it.del); }
                     final Runnable[] runArr = runs.toArray(new Runnable[0]);
                     new android.app.AlertDialog.Builder(c)
                             .setTitle(it.name)

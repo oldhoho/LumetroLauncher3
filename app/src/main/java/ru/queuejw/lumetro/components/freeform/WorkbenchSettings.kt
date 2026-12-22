@@ -64,6 +64,20 @@ class WorkbenchSettings(context: Context) {
             prefs.edit().putFloat("app_list_dim_alpha", value.coerceIn(0.0f, 0.9f)).apply()
         }
 
+    // v6.88: AI 窗自身透明度（窗口 alpha，越小越透，可透视桌面壁纸）
+    var appListPanelAlpha: Float
+        get() = prefs.getFloat("app_list_panel_alpha", 1.0f)
+        set(value) {
+            prefs.edit().putFloat("app_list_panel_alpha", value.coerceIn(0.3f, 1.0f)).apply()
+        }
+
+    // v6.88: 点 AI 窗外部自动收起（回空白桌面）
+    var consoleTapOutsideHide: Boolean
+        get() = prefs.getBoolean("console_tap_outside_hide", true)
+        set(value) {
+            prefs.edit().putBoolean("console_tap_outside_hide", value).apply()
+        }
+
     // ========== 手势条设置（持久化） ==========
     var gestureStripWidth: Int
         get() = prefs.getInt("gesture_strip_width", 6)

@@ -75,6 +75,30 @@ public class WebConsoleActivity extends Activity {
     // 各槽容器（承载 WebView + 底部按钮条），用于切可见性。
     private android.widget.FrameLayout[] slotContainers = new android.widget.FrameLayout[SLOT_COUNT];
 
+    // ===== v6.86: 主界面窗口悬浮化 =====
+    // 把 WebConsoleActivity 的窗口从全屏改为「按 AI 窗参数定位的悬浮面板」，
+    // 不碰 buildUi/setContentView，故 SSE/会话/桥接/键盘/焦点/result 全部逻辑零改动。
+    private static final String PREFS_WORKBENCH_F = "workbench_settings";
+    private static final String KEY_CONSOLE_FLOATING = "console_floating_enabled";
+    private static final String KEY_TAP_OUTSIDE_HIDE = "console_tap_outside_hide";
+    private View consoleRootView;   // buildUi 返回的根 frame，用于圆角裁剪与背景
+    private boolean consoleFloatingApplied = false;
+    private boolean consoleTapOutsideHide = true;   // v6.88: 点窗外自动收起
+
+    // ===== v6.93: 真·系统浮层（覆盖前台应用，面板外透明）=====
+    // 把 buildUi 的 UI 树从 Activity 窗口搬到 TYPE_APPLICATION_OVERLAY 系统浮层，
+    // Activity 退为逻辑宿主（不显示自己窗口）。这样浮层盖在微信等前台应用上方、
+    // 面板外透明直接看到前台应用；后端/会话/桥接/IME 逻辑仍在本 Activity 内不动。
+    private android.view.WindowManager aiWm;                 // 系统 WindowManager
+    private android.widget.FrameLayout aiFloatRoot;          // 全屏透明根容器（承接点外收起）
+    private android.widget.FrameLayout aiFloatPanel;         // 面板卡片容器（圆角/尺寸/位置作用于此）
+    private android.view.WindowManager.LayoutParams aiFloatLp;
+    private boolean aiFloatShown = false;                    // 浮层是否已 addView
+    private static final String TAG_AI_FLOAT = "AiFloat";
+    // v6.97: 同进程静态弱引用——工作台（无障碍服务）据此只重挂/收起浮层，
+    // 不再靠 startActivity 拉起 Activity 到前台（那会 moveTaskToBack 露出主页）。
+    private static WeakReference<WebConsoleActivity> sInstance = new WeakReference<>(null);
+
     // ===== v4.2 原生专用面板 =====
     private SlotPanels.SearchPanel searchPanel;      // 槽0 本机搜索
     private SlotPanels.TaskPanel taskPanel;          // 槽2 上半部任务复用
@@ -494,15 +518,34 @@ public class WebConsoleActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        sInstance = new WeakReference<>(this);   // v6.97: 供工作台只重挂浮层
         // v3.2.32: 进入淡入改由 theme 的 windowAnimationStyle 承担（onCreate 里调
         // overridePendingTransition 对“进入”无效）。WebView 本体在内容就绪后才淡入，
         // 把首帧空底 + 键盘 adjustResize 重排都掩盖在淡入期，消除"呼出闪一下"。
         logD("WebConsole", "onCreate enter");
         pendingPrefill = getIntent().getStringExtra(EXTRA_PREFILL);
         prefillAutoSend = !getIntent().getBooleanExtra(EXTRA_PREFILL_ONLY, false);
+        // 从设置页进入控制台：普通全屏 Activity，不挂浮层（浮层只服务对话场景）
+        final boolean openConsole = getIntent() != null
+                && getIntent().getBooleanExtra(EXTRA_OPEN_CONSOLE, false);
         try {
-            setContentView(buildUi());
-            logD("WebConsole", "setContentView done");
+            View ui = buildUi();
+            if (openConsole) {
+                setContentView(ui);   // 控制台：UI 留在 Activity 窗口
+                logD("WebConsole", "setContentView(ui) for console");
+            } else if (setupAiFloat(ui)) {
+                // v6.93: 浮层挂载成功——UI 在系统浮层，Activity 窗口做透明空壳
+                // （保留 IME token / 生命周期 / 桥接 / 后端）。
+                setContentView(new android.view.View(this));
+                logD("WebConsole", "setContentView(transparent) + setupAiFloat done");
+                applyFloatingWindow();   // 作用于系统浮层面板容器
+            } else {
+                // v6.95: 浮层不可用（无权限/异常）——UI 挂回 Activity 窗口，
+                // 保证对话与设置入口始终可见，绝不留「透明空壳 + 没挂上的浮层」。
+                setContentView(ui);
+                logD("WebConsole", "setupAiFloat failed -> setContentView(ui) fallback");
+                applyFallbackActivityWindow(0.85f, 0.9f, 0, 24, 1.0f);
+            }
             // v6.9.9: 启动时把调试记录开关同步到 home/debug_enabled.json，
             // 保证后端 Python 读到的值与 UI/SharedPreferences 一致（含首次安装）。
             try {
@@ -519,8 +562,6 @@ public class WebConsoleActivity extends Activity {
             throw t;
         }
         // 从设置页进入：停留在原生服务控制台，只启动/刷新后端状态，不自动进 WebView。
-        boolean openConsole = getIntent() != null
-                && getIntent().getBooleanExtra(EXTRA_OPEN_CONSOLE, false);
         if (openConsole) {
             logD("WebConsole", "openConsole requested, show service console");
             showConsole();
@@ -553,13 +594,23 @@ public class WebConsoleActivity extends Activity {
             searchPanel.setQuery(pendingPrefill);
             pendingPrefill = null;
         }
-        ui.postDelayed(this::focusActiveSlotInput, 120);
-        // v6.62: 可见性保险丝——无论后端是否就绪、#prompt 是否拿到焦点、onPageFinished
-        // 是否触发，都强制淡入 WebView，杜绝「打开就一直黑屏」（revealWeb 幂等）。
-        // 后端稍后就绪时 onPageFinished 会正常加载内容覆盖，不冲突。
+        // v6.62: 可见性保险丝——revealWeb 只设 WebView alpha、不依赖焦点，浮层模式下照常执行。
         if (!openConsole && web != null) {
             ui.postDelayed(this::revealWeb, 1200);
         }
+        // v6.93: 浮层模式下不主动弹键盘（Activity 即将退后台，Activity token 会失效）。
+        // 用户在浮层 WebView 里点输入框时，由浮层窗口自己的 token 弹键盘。
+        // 最后退到后台，让原来的前台应用回到前台，系统浮层盖在其上。
+        if (!openConsole && aiFloatShown) {
+            ui.postDelayed(this::enterFloatMode, 350);
+        }
+    }
+
+    /** v6.93: 进入浮层模式——Activity 退后台，前台应用回到前台，浮层悬浮其上。 */
+    private void enterFloatMode() {
+        if (!aiFloatShown) return;
+        logD(TAG_AI_FLOAT, "enterFloatMode moveTaskToBack");
+        try { moveTaskToBack(true); } catch (Throwable ignored) {}
     }
 
     private static void logD(String tag, String msg) {
@@ -629,6 +680,45 @@ public class WebConsoleActivity extends Activity {
                     (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
             if (imm != null) imm.showSoftInput(target, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
         } catch (Throwable ignored) {}
+    }
+
+    /**
+     * v6.99: 浮层模式下强制聚焦 + 弹键盘。
+     * 根因：浮层 Activity 已 moveTaskToBack 退后台，showIme 用 SHOW_IMPLICIT 在焦点不明确时
+     * 会被系统忽略 → 键盘不弹 → 检测不到 kb → 底边不抬。改用 SHOW_FORCED，并先让浮层窗口
+     * 自身 requestFocus 拿到 IME token，再让目标输入框聚焦。
+     */
+    private void focusAndForceImeFloat(EditText target) {
+        focusAndForceImeFloat(target, 0);
+    }
+
+    /**
+     * v7.00: 带重试的强制聚焦。浮层刚复位/窗口焦点未稳时单次 SHOW_FORCED 常被系统忽略，
+     * 分多次重试直到反射报告键盘真的弹出（reflect>0）或达上限，确保键盘弹出→触发底边上抬。
+     */
+    private void focusAndForceImeFloat(EditText target, final int attempt) {
+        try {
+            if (target == null || !aiFloatShown || isFinishing() || isDestroyed()) return;
+            target.requestFocus();
+            target.setFocusable(true);
+            target.setFocusableInTouchMode(true);
+            if (aiFloatRoot != null) aiFloatRoot.requestFocus();
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.showSoftInput(target, android.view.inputmethod.InputMethodManager.SHOW_FORCED);
+            }
+            logD(TAG_AI_FLOAT, "focusAndForceImeFloat attempt=" + attempt);
+            final EditText tgt = target;
+            // 键盘还没弹出就再试，最多 5 次（~1.2s）；已弹出则停。
+            if (attempt < 5) {
+                ui.postDelayed(() -> {
+                    if (getImeReflectHeight() <= 0) focusAndForceImeFloat(tgt, attempt + 1);
+                }, 240);
+            }
+        } catch (Throwable t) {
+            logD(TAG_AI_FLOAT, "focusAndForceImeFloat err=" + t);
+        }
     }
 
     /**
@@ -742,6 +832,381 @@ public class WebConsoleActivity extends Activity {
     }
 
     /**
+     * v6.86: 主界面窗口悬浮化。
+     *
+     * 读取「启动器设置 → AI 窗」的那组参数（面板宽/高比例、垂直偏移、圆角、背景暗度），
+     * 把本 Activity 的窗口从全屏改为 Gravity 定位的悬浮面板：
+     *   - 保持 HOME 语义、launchMode、键盘 adjustResize、全部业务逻辑不变；
+     *   - 只改窗口 LayoutParams（宽/高/位置/暗度）与根视图圆角裁剪；
+     *   - 关闭开关时恢复全屏；设置改后回到本窗 onResume 即时重算。
+     */
+    /**
+     * v6.93: 把 buildUi 返回的 UI 树挂载到 TYPE_APPLICATION_OVERLAY 系统浮层。
+     * Activity 自身窗口做成完全透明空壳（保留 IME token/生命周期/桥接/后端），
+     * 浮层盖在前台应用上方、面板外透明直接看到前台应用——这才是「和工作台一样」的属性。
+     */
+    private boolean setupAiFloat(View ui) {
+        try {
+            aiWm = (android.view.WindowManager) getSystemService(WINDOW_SERVICE);
+            if (aiWm == null) { logD(TAG_AI_FLOAT, "no WindowManager, fallback to Activity UI"); return false; }
+            // v6.95: TYPE_APPLICATION_OVERLAY 必须有「显示在其他应用上层」权限。
+            // 无权限 addView 必失败——提前判掉，让 onCreate 把 UI 挂回 Activity 窗口，
+            // 绝不留一个「透明空壳 Activity + 没挂上的浮层」（那才是真正的全黑/进不去设置）。
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M
+                    && !android.provider.Settings.canDrawOverlays(this)) {
+                logD(TAG_AI_FLOAT, "no overlay permission, fallback to Activity UI");
+                return false;
+            }
+
+            // 全屏透明根容器：承接面板外点击（收起），面板外不画任何东西 → 透出前台应用
+            aiFloatRoot = new android.widget.FrameLayout(this);
+            aiFloatRoot.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+            aiFloatRoot.setOnTouchListener((v, ev) -> {
+                // v6.98: 除「面板本身」与「键盘」外，任何触摸都收起浮层。
+                // 用几何坐标精确判定：DOWN 落在面板矩形之外才算窗外。
+                // 面板内空白区即使子 View 没消费，也不会误收起。
+                if (consoleTapOutsideHide && ev.getAction() == android.view.MotionEvent.ACTION_DOWN) {
+                    boolean insidePanel = false;
+                    if (aiFloatPanel != null) {
+                        float x = ev.getX();
+                        float y = ev.getY();
+                        insidePanel = x >= aiFloatPanel.getLeft() && x <= aiFloatPanel.getRight()
+                                && y >= aiFloatPanel.getTop() && y <= aiFloatPanel.getBottom();
+                    }
+                    if (!insidePanel) {
+                        logD(TAG_AI_FLOAT, "outside tap -> collapse");
+                        collapseAiFloat();
+                    }
+                }
+                // 返回 false：事件继续下发到下层前台应用，收起后当次触摸也不浪费
+                return false;
+            });
+
+            // 面板卡片容器：圆角/尺寸/位置作用于此，承载真正的 UI（ui=buildUi 的 frame）
+            aiFloatPanel = new android.widget.FrameLayout(this);
+            aiFloatPanel.addView(ui, new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            aiFloatRoot.addView(aiFloatPanel);
+
+            // TYPE_APPLICATION_OVERLAY：系统浮层，盖在前台应用上方、不影响其运行。
+            // 不加 FLAG_NOT_FOCUSABLE → WebView 可聚焦、可弹键盘（IME token 来自浮层窗口）。
+            int type = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O
+                    ? android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                    : android.view.WindowManager.LayoutParams.TYPE_PHONE;
+            aiFloatLp = new android.view.WindowManager.LayoutParams(
+                    android.view.WindowManager.LayoutParams.MATCH_PARENT,
+                    android.view.WindowManager.LayoutParams.MATCH_PARENT,
+                    type,
+                    android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            // v6.95: 去掉 FLAG_LAYOUT_NO_LIMITS——它让浮层窗口无视系统窗口
+                            // 边界，getWindowVisibleDisplayFrame 拿不到键盘高度，键盘避让失效。
+                            | android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                            | android.view.WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+                    android.graphics.PixelFormat.TRANSLUCENT);
+            aiFloatLp.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
+            aiFloatLp.x = 0; aiFloatLp.y = 0;
+            // v6.98: 改 ADJUST_NOTHING——浮层高度保持恒定，键盘避让完全由 installImeAwarePanel
+            // 手动上移面板承担。ADJUST_RESIZE 会让浮层 root 随 IME 被压缩，导致基准 height 漂移、
+            // 且在部分 ROM 上与手动 bottomMargin 双重叠加；恒高 + 手动避让最可控。
+            aiFloatLp.softInputMode = android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
+            aiWm.addView(aiFloatRoot, aiFloatLp);
+            aiFloatShown = true;
+            logD(TAG_AI_FLOAT, "added TYPE_APPLICATION_OVERLAY root");
+
+            // Activity 自身窗口彻底透明 + 退到后台，让原来的前台应用回到前台，浮层盖其上
+            android.view.Window win = getWindow();
+            if (win != null) {
+                win.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+                win.setDimAmount(0f);
+            }
+            return true;
+        } catch (Throwable t) {
+            logD(TAG_AI_FLOAT, "setupAiFloat err=" + t);
+            aiFloatShown = false;
+            // 关键：addView 失败时 ui 已被 addView 进 aiFloatPanel，必须摘出来，
+            // 否则 onCreate 把 ui set 到 Activity 会抛「已有一个 parent」。
+            try { if (aiFloatPanel != null && ui.getParent() == aiFloatPanel) aiFloatPanel.removeView(ui); } catch (Throwable ignored) {}
+            return false;
+        }
+    }
+
+    /** v6.93: 把 AI 窗参数作用到系统浮层的面板容器（而非 Activity 窗口）。 */
+    private void applyFloatingWindow() {
+        try {
+            android.content.SharedPreferences sp = getSharedPreferences(PREFS_WORKBENCH_F, MODE_PRIVATE);
+            // v6.95: 忽略旧的 console_floating_enabled——开关已从设置页移除。浮层恒挂载，
+            // 否则历史残留的 false 会走到 removeView 分支把全部 UI（含设置入口）撤掉。
+            // v6.98: 点窗外收起改为恒定行为——除浮层面板本身与键盘外，任何触摸/按键都收起浮层。
+            // 不再读取旧 console_tap_outside_hide 开关（已移除），避免历史 false 让窗外点击失效。
+            consoleTapOutsideHide = true;
+
+            float wRatio = sp.getFloat("app_list_width_ratio", 0.85f);
+            float hRatio = sp.getFloat("app_list_height_ratio", 0.9f);
+            int vOffset = sp.getInt("app_list_vertical_offset", 0);
+            int radius = sp.getInt("app_list_corner_radius", 24);
+            float panelAlpha = sp.getFloat("app_list_panel_alpha", 1.0f);
+
+            if (!aiFloatShown || aiFloatPanel == null) {
+                // 浮层未就绪（权限不足/异常）：退回 Activity 窗口悬浮，保证可用
+                applyFallbackActivityWindow(wRatio, hRatio, vOffset, radius, panelAlpha);
+                return;
+            }
+
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            int screenW = dm.widthPixels;
+            int screenH = dm.heightPixels;
+            int wPx = Math.max(1, (int) (screenW * Math.min(Math.max(wRatio, 0.5f), 1.0f)));
+            int hPx = Math.max(1, (int) (screenH * Math.min(Math.max(hRatio, 0.1f), 1.0f)));
+
+            // 面板卡片：贴底居中，垂直偏移把面板从底部往上顶
+            android.widget.FrameLayout.LayoutParams pp =
+                    new android.widget.FrameLayout.LayoutParams(wPx, hPx);
+            pp.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL;
+            pp.bottomMargin = dp(vOffset);
+            aiFloatPanel.setLayoutParams(pp);
+            aiFloatPanel.setAlpha(Math.min(Math.max(panelAlpha, 0.3f), 1.0f));
+
+            applyRootCorners(radius);
+            consoleFloatingApplied = true;
+            installImeAwarePanel(wPx, hPx, vOffset);
+            logD(TAG_AI_FLOAT, "apply w=" + wPx + " h=" + hPx + " bottom=" + dp(vOffset)
+                    + " r=" + radius + " alpha=" + panelAlpha);
+        } catch (Throwable t) {
+            logD(TAG_AI_FLOAT, "applyFloatingWindow err=" + t);
+        }
+    }
+
+    /** v6.93 兜底：系统浮层不可用时，退回 v6.92 的 Activity 窗口悬浮方案。 */
+    private void applyFallbackActivityWindow(float wRatio, float hRatio, int vOffset,
+                                             int radius, float panelAlpha) {
+        try {
+            android.view.Window win = getWindow();
+            if (win == null) return;
+            android.view.WindowManager.LayoutParams lp = win.getAttributes();
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            int wPx = Math.max(1, (int) (dm.widthPixels * Math.min(Math.max(wRatio, 0.5f), 1.0f)));
+            int hPx = Math.max(1, (int) (dm.heightPixels * Math.min(Math.max(hRatio, 0.1f), 1.0f)));
+            lp.width = wPx; lp.height = hPx;
+            lp.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL;
+            lp.x = 0; lp.y = -dp(vOffset);
+            lp.dimAmount = 0f;
+            lp.flags &= ~android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND;
+            lp.alpha = Math.min(Math.max(panelAlpha, 0.3f), 1.0f);
+            if (consoleTapOutsideHide) {
+                lp.flags |= android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | android.view.WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
+            }
+            lp.flags |= android.view.WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER;
+            win.setAttributes(lp);
+            win.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+            applyRootCorners(radius);
+            consoleFloatingApplied = true;
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * v6.93: 键盘避让。系统浮层不走 Activity 的 adjustResize，
+     * 这里监听根容器可视高度变化（=软键盘高度），把面板整体上移，避免输入框被遮。
+     */
+    private int aiPanelBaseBottom = -1;
+    private int aiPanelBaseHeight = -1;   // v6.99: 面板无键盘时的基准高度（顶边固定用）
+    private int aiKeyboardHeight = 0;
+    private int aiVisibleBaseH = -1;       // v6.99: 浮层可见区域历史最大值（=键盘收起态）
+    private int aiImeInsetsHeight = 0;     // v7.01: 原生 WindowInsets.Type.ime() 读到的键盘高度（主来源，含工具栏）
+    private int aiVisibleDiff = 0;         // v7.01: visibleFrame 差值（轮询缓存，兜底来源）
+    private android.view.View aiImeInsetsInstalled; // v7.01: 已装 insets listener 的 root，防重复安装
+    private android.view.ViewTreeObserver.OnGlobalLayoutListener aiImeLayoutListener; // 兼容 onDestroy 清理
+    private Runnable aiImePollRunnable;   // 浮层显示期间的键盘高度轮询
+
+    /**
+     * v6.99: 读取 IME 窗口高度作为交叉校验。
+     * 仅作辅助——部分 ROM 上 hidden API 受限/含导航栏偏差，故主算法用 visibleFrame 差值。
+     * @return >=0 键盘高度（0=收起）；-1=不可用。
+     */
+    private int getImeReflectHeight() {
+        try {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm == null) return -1;
+            java.lang.reflect.Method m = android.view.inputmethod.InputMethodManager.class
+                    .getDeclaredMethod("getInputMethodWindowVisibleHeight");
+            m.setAccessible(true);
+            int h = (Integer) m.invoke(imm);
+            return h > 0 ? h : 0;
+        } catch (Throwable t) { return -1; }
+    }
+
+    /**
+     * v7.01 根治：在浮层 root 上装原生 WindowInsets 监听，直接读系统分发给本窗口的
+     * ime().bottom —— 这是含工具栏/候选栏的真实键盘高度，是官方 API，既不依赖反射
+     * （getInputMethodWindowVisibleHeight 在高 targetSdk 被隐藏 API 拦截返回 -1），
+     * 也不依赖 visibleFrame 差值（浮层 ADJUST_NOTHING 时差值不含键盘）。
+     * 回调即时触发 → 不等轮询，避免键盘弹出与面板上抬不同步。
+     */
+    private void installImeInsetsListener() {
+        if (aiFloatRoot == null || aiImeInsetsInstalled == aiFloatRoot) return;
+        if (android.os.Build.VERSION.SDK_INT < 30) return;   // Type.ime() 需 API 30+
+        try {
+            aiFloatRoot.setOnApplyWindowInsetsListener((v, insets) -> {
+                try {
+                    android.graphics.Insets ime =
+                            insets.getInsets(android.view.WindowInsets.Type.ime());
+                    aiImeInsetsHeight = ime.bottom;
+                    updateKeyboardLift();
+                    logD(TAG_AI_FLOAT, "ime insets=" + aiImeInsetsHeight);
+                } catch (Throwable t) { logD(TAG_AI_FLOAT, "ime insets err=" + t); }
+                return insets;   // 不消费，继续分发给子 View
+            });
+            aiImeInsetsInstalled = aiFloatRoot;
+            // 主动请求一次 insets，确保已弹出的键盘也能被立刻读到
+            aiFloatRoot.requestApplyInsets();
+        } catch (Throwable t) { logD(TAG_AI_FLOAT, "install ime insets err=" + t); }
+    }
+
+    /**
+     * v7.01: 键盘高度统一合并——insets(主) / 反射 / visibleFrame 差值三来源取最大，
+     * 加 45% 屏高上限滤异常、10% 下限滤抖，然后唯一出口 applyKeyboardLift。
+     * insets 回调与轮询都走这里，保证同一套判定。
+     */
+    private void updateKeyboardLift() {
+        if (aiFloatPanel == null) return;
+        int reflect = getImeReflectHeight();
+        int kb = Math.max(aiImeInsetsHeight, Math.max(aiVisibleDiff, reflect > 0 ? reflect : 0));
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int maxKb = screenH * 45 / 100;   // 上限：滤异常值/导航栏偏差
+        if (kb > maxKb) kb = maxKb;
+        int threshold = screenH * 10 / 100;   // 下限：滤状态栏/动画抖动
+        if (kb < threshold) kb = 0;
+        if (kb != aiKeyboardHeight) {
+            aiKeyboardHeight = kb;
+            applyKeyboardLift(kb);
+        }
+        logD(TAG_AI_FLOAT, "ime kb=" + kb + " insets=" + aiImeInsetsHeight
+                + " diff=" + aiVisibleDiff + " reflect=" + reflect);
+    }
+
+    private void installImeAwarePanel(int wPx, int hPx, int vOffset) {
+        if (aiFloatRoot == null || aiFloatPanel == null) return;
+        aiPanelBaseBottom = dp(vOffset);
+        aiPanelBaseHeight = hPx;   // v6.99: 记住无键盘基准高度，顶边固定、底边上抬
+        installImeInsetsListener();   // v7.01: 主来源——原生 insets，即时回调
+        if (aiImePollRunnable != null) return;   // 去重：onCreate/onNewIntent/focus 不重复轮询
+        aiImePollRunnable = new Runnable() {
+            @Override public void run() {
+                if (!aiFloatShown || aiFloatPanel == null || isFinishing() || isDestroyed()) {
+                    aiImePollRunnable = null;   // 浮层收起/Activity 结束：停止轮询
+                    return;
+                }
+                try {
+                    // 兜底来源：visibleFrame 差值（键盘收起态基准 → 弹出态变小）
+                    android.graphics.Rect r = new android.graphics.Rect();
+                    aiFloatRoot.getWindowVisibleDisplayFrame(r);
+                    int visibleH = r.height();
+                    if (visibleH > 0) {
+                        if (visibleH > aiVisibleBaseH) aiVisibleBaseH = visibleH;
+                        aiVisibleDiff = aiVisibleBaseH - visibleH;
+                    }
+                    updateKeyboardLift();
+                } catch (Throwable t) { logD(TAG_AI_FLOAT, "ime poll err=" + t); }
+                ui.postDelayed(this, 200);
+            }
+        };
+        ui.post(aiImePollRunnable);
+    }
+
+    /**
+     * v6.99: 键盘避让改为「顶边固定、底边上抬」——压缩面板高度而非整体上移。
+     * 面板 gravity=BOTTOM：仅加大 bottomMargin 会让整个面板（含顶边）上移；
+     * 现改为同时缩短 height（顶边不动、底边上抬到键盘之上），输入框随底边抬升露出。
+     */
+    private void applyKeyboardLift(int kb) {
+        if (aiFloatPanel == null || aiPanelBaseHeight < 0) return;
+        android.widget.FrameLayout.LayoutParams pp =
+                (android.widget.FrameLayout.LayoutParams) aiFloatPanel.getLayoutParams();
+        if (pp == null) return;
+        int lift = Math.max(0, kb - aiPanelBaseBottom);
+        pp.height = Math.max(1, aiPanelBaseHeight - lift);
+        pp.bottomMargin = aiPanelBaseBottom + lift;
+        aiFloatPanel.setLayoutParams(pp);
+    }
+
+    /** v6.94: 只收起系统浮层本身，绝不触碰 Activity task（下方界面保持原样）。 */
+    private void collapseAiFloat() {
+        if (!aiFloatShown) {
+            // 回退 Activity 窗口模式（无系统浮层）：只能靠 task 退后台来收起窗口。
+            try { moveTaskToBack(true); } catch (Throwable ignored) {}
+            return;
+        }
+        // 浮层是独立系统窗口，底下可能是微信/桌面，也可能是刚从浮层里点开的
+        // 「启动器设置」等普通 Activity。此处若调 moveTaskToBack，会把整个 task
+        // （含这些界面）一起退后台 —— 即「外部操作连设置界面一起隐藏」。
+        // 正确语义：只 removeView 浮层，露出下方原界面，task 状态一律不动。
+        try {
+            aiWm.removeView(aiFloatRoot);
+        } catch (Throwable t) {
+            logD(TAG_AI_FLOAT, "removeView err=" + t);
+        }
+        aiFloatShown = false;
+        // v6.98: 收起时停键盘轮询、面板复位到基准位置，避免下次呼出残留键盘偏移
+        if (aiImePollRunnable != null) {
+            ui.removeCallbacks(aiImePollRunnable);
+            aiImePollRunnable = null;
+        }
+        aiKeyboardHeight = 0;
+        aiVisibleBaseH = -1;   // v6.99: 下次呼出重新采集可见基准
+        aiImeInsetsHeight = 0;  // v7.01: 清 insets 缓存，下次呼出重新读真实键盘高度
+        aiVisibleDiff = 0;      // v7.01: 清差值缓存
+        if (aiFloatPanel != null && aiPanelBaseBottom >= 0) {
+            try {
+                android.widget.FrameLayout.LayoutParams pp =
+                        (android.widget.FrameLayout.LayoutParams) aiFloatPanel.getLayoutParams();
+                if (pp != null) {
+                    pp.bottomMargin = aiPanelBaseBottom;
+                    if (aiPanelBaseHeight > 0) pp.height = aiPanelBaseHeight;
+                    aiFloatPanel.setLayoutParams(pp);
+                }
+            } catch (Throwable ignored) {}
+        }
+        logD(TAG_AI_FLOAT, "collapsed (float only, task untouched)");
+    }
+
+    /** v6.93: 从后台重新呼出时确保浮层已挂载。 */
+    private void ensureAiFloatShown() {
+        if (aiFloatShown || aiFloatRoot == null || aiWm == null) return;
+        try {
+            aiWm.addView(aiFloatRoot, aiFloatLp);
+            aiFloatShown = true;
+            logD(TAG_AI_FLOAT, "re-shown on resume");
+        } catch (Throwable t) {
+            logD(TAG_AI_FLOAT, "re-show err=" + t);
+        }
+    }
+
+    /** 给悬浮面板根视图画圆角背景 + 裁剪子视图溢出（WebView 不会戳出圆角）。 */
+    private void applyRootCorners(int radiusDp) {
+        if (consoleRootView == null) return;
+        try {
+            int r = dp(radiusDp);
+            android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+            gd.setColor(0xFF151517);
+            gd.setCornerRadius(r);
+            consoleRootView.setBackgroundDrawable(gd);
+            if (android.os.Build.VERSION.SDK_INT >= 21) {
+                consoleRootView.setClipToOutline(r > 0);
+                if (r > 0) {
+                    consoleRootView.setOutlineProvider(new android.view.ViewOutlineProvider() {
+                        @Override public void getOutline(android.view.View v, android.graphics.Outline out) {
+                            out.setRoundRect(0, 0, v.getWidth(), v.getHeight(), r);
+                        }
+                    });
+                } else {
+                    consoleRootView.setOutlineProvider(null);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
      * v4.0.0: 四槽容器 —— WebView(weight=1) + 底部四槽切换按钮条
      * （本机搜索 / AI对话 / 手机控制 / 全能模式）。每个槽独立绑定一个 Web 会话+模式，
      * 点按钮经 JS 切槽，互不干扰。控制台仍叠加在上层，默认隐藏。
@@ -770,6 +1235,7 @@ public class WebConsoleActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         android.widget.FrameLayout frame = new android.widget.FrameLayout(this);
+        consoleRootView = frame;   // v6.86: 悬浮化圆角裁剪用
         frame.addView(content, new android.widget.FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         consoleView = buildConsole();
@@ -801,8 +1267,9 @@ public class WebConsoleActivity extends Activity {
             if (searchPanel != null) {
                 ui.postDelayed(() -> {
                     EditText e = searchPanel.input();
-                    e.requestFocus();
-                    showKeyboardFor(e);
+                    // v6.99: 浮层模式必须强制弹键盘（SHOW_IMPLICIT 在退后台浮层上失效）
+                    if (aiFloatShown) focusAndForceImeFloat(e);
+                    else { e.requestFocus(); showKeyboardFor(e); }
                 }, 80);
             }
         } else if (web != null) {
@@ -3730,6 +4197,9 @@ public class WebConsoleActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        // v6.93 浮层模式：Activity 退后台是常态（浮层仍在前台显示），
+        // 此时清空会破坏正在进行的对话。清理交给浮层真正收起时处理。
+        if (aiFloatShown) return;
         // v3.2.36: 离开 AI 窗（点应用切走 / 锁屏 / 返回）时清掉输入框里残留的
         // 拼音匹配字母，避免下次呼出时输入框里已有旧内容。纯对话内容不受影响。
         clearPromptMatchToken();
@@ -3749,6 +4219,23 @@ public class WebConsoleActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (sInstance.get() == this) sInstance.clear();   // v6.97
+        // v6.93: 撤掉系统浮层，避免 Activity 销毁后浮层泄漏
+        // v6.98: 停掉键盘轮询，避免 Activity 销毁后 Runnable 持有引用继续跑
+        if (aiImePollRunnable != null) {
+            ui.removeCallbacks(aiImePollRunnable);
+            aiImePollRunnable = null;
+        }
+        if (aiFloatShown && aiWm != null && aiFloatRoot != null) {
+            try {
+                if (aiImeLayoutListener != null) {
+                    aiFloatRoot.getViewTreeObserver().removeOnGlobalLayoutListener(aiImeLayoutListener);
+                    aiImeLayoutListener = null;
+                }
+                aiWm.removeView(aiFloatRoot);
+            } catch (Throwable ignored) {}
+            aiFloatShown = false;
+        }
         // v6.21: 解除日志 sink，避免持有本 Activity 引用；tail 仍在 BackendService
         // 内保留，下次进控制台 setLogSink 会回放，日志不丢。
         try { BackendService.setLogSink(null); } catch (Throwable ignored) {}
@@ -3757,6 +4244,59 @@ public class WebConsoleActivity extends Activity {
         try {
             ru.queuejw.lumetro.components.freeform.WorkbenchManager.restoreWorkbenchAfterActivity();
         } catch (Throwable ignored) {}
+    }
+
+    /**
+     * v6.97: 工作台呼出浮层的入口——只重挂浮层+复位槽0，绝不启动 Activity 到前台、
+     * 绝不 moveTaskToBack。这样前台应用（微信/桌面等）保持不动，浮层盖在其上。
+     * 若 Activity 实例还没创建（冷启动场景）则返回 false，由调用方走一次 startActivity。
+     * @return true=已就地呼出；false=需要调用方 startActivity 冷启动
+     */
+    public static boolean summonFloat(int slot) {
+        WebConsoleActivity a = sInstance.get();
+        if (a == null || a.isFinishing() || a.isDestroyed()) return false;
+        try {
+            a.ensureAiFloatShown();
+            a.applyFloatingWindow();
+            final int target = (slot >= 0 && slot < SLOT_COUNT) ? slot : 0;
+            a.ui.post(() -> {
+                try {
+                    if (a.activeSlot != target) a.switchSlot(target);
+                    if (target == 0 && a.searchPanel != null) {
+                        a.searchPanel.clearInput();
+                        // v7.00: 浮层已存在时再次点搜索→复位后必须无条件重新聚焦光标并弹键盘，
+                        // 否则键盘不弹→检测不到 kb→底边不上抬（用户实测）。去掉 v6.99 的
+                        // showingConsole 门槛；带重试的强制聚焦确保窗口焦点稳定后仍成功。
+                        final EditText e = a.searchPanel.input();
+                        a.ui.postDelayed(() -> {
+                            if (a.aiFloatShown) a.focusAndForceImeFloat(e, 0);
+                            else a.focusActiveSlotInput();
+                        }, 140);
+                    }
+                    a.revealWeb();
+                    logD(TAG_AI_FLOAT, "summonFloat(slot=" + target + ") done, no task touch");
+                } catch (Throwable t) {
+                    logD(TAG_AI_FLOAT, "summonFloat inner err=" + t);
+                }
+            });
+            return true;
+        } catch (Throwable t) {
+            logD(TAG_AI_FLOAT, "summonFloat err=" + t);
+            return false;
+        }
+    }
+
+    /** v6.97: Home 键收起浮层——只 removeView，不触碰任何 task / 前台应用。 */
+    public static void collapseFloat() {
+        WebConsoleActivity a = sInstance.get();
+        if (a == null) return;
+        try { a.collapseAiFloat(); } catch (Throwable t) { logD(TAG_AI_FLOAT, "collapseFloat err=" + t); }
+    }
+
+    /** v7.00: 供无障碍服务判断浮层是否在显示——只在浮层存在时才针对性处理返回/音量键。 */
+    public static boolean isFloatShown() {
+        WebConsoleActivity a = sInstance.get();
+        return a != null && a.aiFloatShown;
     }
 
     @Override
@@ -3772,6 +4312,12 @@ public class WebConsoleActivity extends Activity {
         }
         if (web != null && web.canGoBack()) web.goBack();
         else {
+            // v6.94: 浮层模式按返回只收浮层，不 moveTaskToBack——否则会把下方
+            // 「启动器设置」等同 task 界面一起退后台（与点浮层外部语义一致）。
+            if (aiFloatShown) {
+                collapseAiFloat();
+                return;
+            }
             // v6.7.1: 本 Activity 现为默认 HOME（主页）。主页按返回键不得 finish 自己，
             // 否则桌面销毁、下次按 HOME 重新走 onCreate 重载后端+WebView（慢且闪）。
             // 退到后台即可：保留后端服务/会话/四槽状态，再按 HOME 秒回。
@@ -3797,6 +4343,9 @@ public class WebConsoleActivity extends Activity {
         setIntent(intent);
         pendingPrefill = intent.getStringExtra(EXTRA_PREFILL);
         prefillAutoSend = !intent.getBooleanExtra(EXTRA_PREFILL_ONLY, false);
+        // v6.93: 重新呼出时若浮层已被点外收起，先重挂浮层，再重算参数
+        ensureAiFloatShown();
+        applyFloatingWindow();
         handleIntent(intent);
         // v4.3: 默认槽0（本机搜索）——prefill（工作台拼音/应用 token）导入原生搜索框，
         // 触发本地应用匹配映射；不再切到 AI对话槽，尊重"始终默认本地搜索"。
@@ -3816,11 +4365,43 @@ public class WebConsoleActivity extends Activity {
         }
     }
 
+    /**
+     * v6.88: 点 AI 窗外部（桌面区域）自动收起，回空白主页。
+     * 依赖 applyFloatingWindow 设置的 FLAG_WATCH_OUTSIDE_TOUCH|FLAG_NOT_TOUCH_MODAL。
+     * 键盘是独立 IME 窗口，点键盘不会给本窗发 ACTION_OUTSIDE，故不影响输入。
+     * 用 moveTaskToBack 而非 finish：保留后端服务/会话/四槽状态，再呼出秒回。
+     */
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        // v6.93 浮层模式：点面板外由浮层 rootContainer 的 touch 监听处理收起，
+        // Activity 窗口已透明且不接收触摸，这里不再重复 ACTION_OUTSIDE 逻辑。
+        if (aiFloatShown) return super.dispatchTouchEvent(ev);
+        if (ev.getActionMasked() == android.view.MotionEvent.ACTION_OUTSIDE
+                && consoleFloatingApplied && consoleTapOutsideHide && !showingConsole) {
+            logD("WebConsole", "ACTION_OUTSIDE -> collapse to home");
+            try { moveTaskToBack(true); } catch (Throwable t) { finish(); }
+            return true;
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         // v3.2.31/v4.3: 每次回到 AI 窗都重新聚焦当前活动槽输入并弹键盘。
+        if (aiFloatShown) {
+            // v6.93 浮层模式：UI 在系统浮层上、Activity 只做逻辑宿主。
+            // 重新呼出由 onNewIntent 统一处理焦点；此处只保证浮层在、参数最新。
+            if (hasFocus) {
+                ensureAiFloatShown();
+                applyFloatingWindow();
+            }
+            // 失焦（Activity 退后台）时不清空会话/输入框——浮层仍在前台显示对话，
+            // 清了会破坏正在进行的对话与拼音串。返回 false 分支一律跳过。
+            return;
+        }
         if (hasFocus && !showingConsole) {
+            applyFloatingWindow();
             if (activeSlot == 0) {
                 focusActiveSlotInput();
             } else if (web != null && web.getUrl() != null
@@ -3828,9 +4409,7 @@ public class WebConsoleActivity extends Activity {
                 ui.postDelayed(() -> focusPromptAndShowKeyboard(0), 120);
             }
         } else if (!hasFocus) {
-            // v3.2.36: 失焦（点工作台/其他应用）也兜底清空，与 onPause 双保险。
             clearPromptMatchToken();
-            // v4.7: 本机搜索失焦即不在前台→清空输入框。
             clearSearchWhenBackground();
         }
     }

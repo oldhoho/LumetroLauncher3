@@ -42,9 +42,10 @@ class MainActivity : AppCompatActivity() {
     private var unlockReceiver: BroadcastReceiver? = null
 
     companion object {
-        /** v6.7.0: 主页=AI窗。HOME 键/开机回到启动器时自动把全屏 AI 控制台拉到前台。
-         *  置 false 可回退为空白桌面（代码级开关，无需改 Manifest）。 */
-        @JvmStatic @Volatile var homeToAi = true
+        /** v6.87: 恢复空白主页——HOME 归属已回到本 MainActivity（Manifest）。
+         *  homeToAi=false 让按 HOME/开机真正停在空白桌面，不再自动拉起 WebConsole 主界面；
+         *  主界面改由工作台左侧搜索键 / 工作台上滑随时呼出。 */
+        @JvmStatic @Volatile var homeToAi = false
     }
     /** 权限齐全后才允许拉 AI 窗，避免和权限设置页跳转打架。 */
     private var homeAiReady = false
@@ -67,7 +68,13 @@ override fun onNewIntent(intent: Intent?) {
     // v6.7.0: HOME 键回到启动器 → 落到 AI 窗（替代空白主页）。
     // 只在明确的 HOME intent 时触发；返回键露出桌面走 onResume、不拉，避免"返回键闪回/无法退出"。
     val isHome = intent?.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)
-    if (isHome) maybeOpenAiHome("home-key")
+    if (isHome) {
+        // v6.99: 按 HOME 只回干净空白主页——收起系统浮层，绝不呼出悬浮窗。
+        // 只 removeView、不动 task；本 MainActivity 是 CATEGORY_HOME，系统会把本空白桌面带到前台。
+        // v6.97 曾在此调 maybeOpenAiHome，虽被 homeToAi=false 挡住，但语义易误导且存在竞态，
+        // 现彻底移除——HOME 与「呼出浮层」两个职责完全分离。
+        try { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat() } catch (e: Exception) {}
+    }
 }
 
 private fun checkAndReloadApps() {

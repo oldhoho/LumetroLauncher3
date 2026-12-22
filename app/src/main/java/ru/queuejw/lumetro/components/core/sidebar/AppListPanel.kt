@@ -2054,6 +2054,9 @@ class AppListPanel(
     }
 
     private fun launchBinding(binding: KeyboardKeyBindings.Binding) {
+        // v6.99: 运行快捷/任务流/启动应用属「窗口外操作」——先隐藏 AI 悬浮窗，
+        // 露出下方内容。只收浮层、不动 task；浮层未创建时静默跳过。
+        try { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat() } catch (e: Exception) {}
         when (binding.type) {
             KeyboardKeyBindings.BindingType.APP -> {
                 try {

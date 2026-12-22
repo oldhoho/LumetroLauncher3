@@ -77,6 +77,9 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
             }
 
             section("AI 窗") {
+                // v6.95: 移除「主界面悬浮模式」开关。v6.93 起 UI 已搬进系统浮层，关闭开关
+                // 会 removeView 掉全部 UI（含设置入口），导致「关闭后进不去设置」。浮层恒挂载。
+                hint("主界面（搜索/对话/模式）为标准悬浮窗；下列参数控制尺寸/圆角/透明度/窗外收起，改完返回主界面即生效")
                 settingsSlider("面板宽度", 50, 100, (settings.appListWidthRatio * 100).toInt(), "%") {
                     settings.appListWidthRatio = it / 100f
                     workbenchManager?.hideAppsList()
@@ -97,6 +100,13 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
                     settings.appListDimAlpha = it / 100f * 0.9f
                     workbenchManager?.hideAppsList()
                 }
+                // v6.88: 窗口自身透明度——越小越透，可透视桌面壁纸（区别于背景暗度）
+                settingsSlider("窗口透明度", 30, 100, (settings.appListPanelAlpha * 100).toInt(), "%") {
+                    settings.appListPanelAlpha = it / 100f
+                    workbenchManager?.hideAppsList()
+                }
+                // v6.98: 「点窗外自动收起」开关已移除——收起改为恒定行为：
+                // 除浮层面板本身与键盘外，任何触摸/按键都收起浮层，不再提供开关。
                 settingsSlider("图标间距", 0, 30, settings.iconSpacing, "dp") {
                     settings.iconSpacing = it
                     if (settings.enabled) WorkbenchManager.showWorkbench()

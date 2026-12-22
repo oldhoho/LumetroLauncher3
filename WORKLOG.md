@@ -1,5 +1,341 @@
 # 工作日志
 
+## 2026-12-22 11:20 · v7.01-ime-insets-root-fix（键盘高度根治：原生 WindowInsets.Type.ime() 直接读）
+
+**背景**：用户对 v7.00 反馈「上面说的问题一个没解决」，附截图（状态栏 10:58，早于 v7.00 构建 11:09 → 测的是旧包）。用户确认两件事：①直接出 v7.01 根治键盘；②要的 HOME 形态就是 v6.7.1「彻底移除空白主页」之前的纯壁纸空白桌面（当前代码已是：Manifest HOME 归 MainActivity + homeToAi=false + 上滑/搜索键呼出浮层，保持不变）。
+
+**空白主页历史（代码实证）**：v6.7.0（2026-12-15）诊断写明——主页 MainActivity 是 singleInstance+CATEGORY_HOME+LAUNCHER，setupBaseUI 只有透明/GONE 的 FrameLayout，主页本身空白，真实 UI 靠悬浮工作台 TYPE_ACCESSIBILITY_OVERLAY 覆盖；上滑/点搜索键→showAppsList()→startActivity(WebConsoleActivity) 进 AI。v6.7.1 把 CATEGORY_HOME 迁到 WebConsoleActivity，空白主页彻底退出 HOME 路径。现版本已回归前者形态。
+
+**逐条对照结论**：①HOME 回空白主页（代码已对，旧包无 v7.00 收浮层修复故残留）；②上滑/搜索键呼出浮层、上滑不回主页（v6.96/6.97 已对）；③搜索复位聚焦（v7.00 去门槛+重试，旧包是 v6.99 有门槛 bug）；④键盘高度（真 bug，前三版反射/差值在浮层上都不可靠）；⑤系统键收浮层（v7.00 才加，旧包无）。
+
+**④键盘高度根因（本次根治）**：v6.98 反射 getInputMethodWindowVisibleHeight()——高 targetSdk 的 vivo 上被隐藏 API 拦截返回 -1；v6.99/v7.00 用 getWindowVisibleDisplayFrame 差值——浮层 ADJUST_NOTHING 时差值不含键盘工具栏，且基准若采集时键盘已弹出会偏小。三者共同缺陷：都没直接读系统分发给浮层窗口的 IME insets。
+
+**修复（WebConsoleActivity.java，纯原生层零 token）**：
+- 新增 `installImeInsetsListener()`：浮层 root 上装原生 `setOnApplyWindowInsetsListener`，读 `WindowInsets.Type.ime().bottom`（API 30+）=含工具栏的真实键盘高度，官方 API、不依赖反射/差值；回调即时触发不等轮询；装完 `requestApplyInsets()` 让已弹出的键盘立刻被读到。
+- 新增 `updateKeyboardLift()`：insets(主)/反射/visibleFrame 差值三来源取最大，45% 屏高上限滤异常、10% 下限滤抖，唯一出口 applyKeyboardLift；insets 回调与 200ms 轮询共用同一判定。
+- collapseAiFloat 收起时清 aiImeInsetsHeight/aiVisibleDiff，下次呼出重新采集。
+- 保留 v7.00 全部修复（搜索复位无门槛强制聚焦+5 次重试、系统键/锁屏关机收浮层）与 v6.99 底边上抬公式（顶边固定、压缩 height）。
+
+**交付**：裸 APK `/workspace/Lumetro-v7.01-ime-insets-root-fix.apk`（198,239,696 字节，MD5 7949baff39a46a2e82f83e5644a6f9b6），versionCode 239，签名 6cf443dc 可覆盖安装，`codexd.py` MD5 a5680a0d 未动（包内=源码），installImeInsetsListener/ime insets 日志编入 classes4.dex；v7.00 旧包已清理。
+
+**待真机验收（务必装本版 v7.01 再测，非旧包）**：①点搜索框弹键盘，「搜索/对话/模式」底边抬到键盘之上不被工具栏压住、顶边不动；②浮层在再点搜索→光标自动聚焦、键盘弹出；③返回/音量/HOME/电源键、锁屏、关机收浮层；④HOME 回壁纸空白桌面无浮层；⑤上滑工作台只呼出浮层不回主页。若 ① 仍不避让，抓日志看 `AiFloat` 标签的 `ime insets=` 值：若为 0 说明该 ROM 不给 TYPE_APPLICATION_OVERLAY 分发 IME insets，需改走反射/Activity 探针，届时以日志为准再定。
+
+- 2026-12-22 11:22：按用户要求推送 v7.01 分享卡（裸 APK、不压缩，系统分享面板，附 v7.01 更新说明），返回 `shared to user-selected app`，推送成功；文件 MD5 复核仍为 7949baff…f9b6、codexd.py a5680a0d 未动，未重新构建；文件卡片兜底。
+
+## 2026-12-22 11:09 · v7.00-kb-fix-focus-syskey-hide（键盘高度反射优先 / 搜索复位强制聚焦 / 返回音量HOME电源锁屏关机统一收浮层）
+
+**用户诉求**：①HOME 恢复「很久之前版本的空白主页」（=MainActivity 显示系统壁纸、homeToAi=false 的空白桌面，不拉 WebConsole），浮层只由「上滑工作台 / 点搜索」呼出；②浮层存在时点搜索复位后要重新聚焦光标，否则不能避让键盘；③截图实证悬浮窗底部「搜索/对话/模式」被键盘压住一截=键盘高度算错；④工作台上滑是展开悬浮窗不是回主页（已对）；⑤按返回、音量、关机、锁屏、HOME 键都要隐藏浮层。
+
+**根因（代码实证）**：
+1. 键盘高度：v6.99 用 `visibleFrame` 差值算 kb，反射真值仅在 diff<=0 时才采信。差值会漏掉输入法工具栏/候选栏那截高度（截图里键盘上方那排图标），kb 偏小→底边上抬不足。
+2. 搜索复位聚焦：`summonFloat` 槽0 复位带 `!showingConsole` 门槛且只 post 单次 SHOW_FORCED，窗口焦点未稳时被系统忽略→键盘不弹→检测不到 kb→底边不抬。
+3. 系统键收浮层：只有 HOME(onNewIntent)、返回(onBackPressed) 收浮层；浮层是系统级 TYPE_APPLICATION_OVERLAY，Activity 退后台后收不到音量/锁屏/关机键，且无障碍服务未开 key 过滤、未监听 SCREEN_OFF/SHUTDOWN→这些操作浮层残留，看起来「没回空白主页」。
+
+**修复（WebConsoleActivity.java / SidebarAccessibilityService.kt / accessibility_service_config.xml）**：
+- 键盘高度改「反射优先 + 差值交叉校验取较大者」：`kb = max(diff, reflect)`，反射 getInputMethodWindowVisibleHeight() 含工具栏真值；加 45% 屏高上限 clamp 防异常、10% 下限滤抖。
+- `focusAndForceImeFloat` 增加带重试重载（最多 5 次、间隔 240ms，反射检测到键盘弹出即停）；`summonFloat` 复位槽0 去掉 showingConsole 门槛，无条件强制聚焦搜索框+弹键盘→触发底边上抬。
+- 无障碍服务开 `flagRequestFilterKeyEvents`（xml+代码双处）；新增 `onKeyEvent`：浮层在时返回键收浮层并消费、音量/HOME/电源键收浮层但放行（保留系统行为）；新增 `ACTION_SCREEN_OFF`/`ACTION_SHUTDOWN`/`ACTION_USER_BACKGROUND` 广播收浮层。加 `isFloatShown()` 静态查询避免空吞按键。HOME 仍走 MainActivity.onNewIntent collapseFloat，回干净空白主页。上滑/搜索键呼出逻辑不动（v6.96/6.97 已对）。
+
+**交付**：裸 APK `/workspace/Lumetro-v7.00-kb-fix-focus-syskey-hide.apk`（198,238,964 字节，MD5 3cc2054c4d9756d10ea05bdcc4941971），versionCode 238，签名 6cf443dc 可覆盖安装，`codexd.py` MD5 a5680a0d 未动（包内=源码），isFloatShown/onKeyEvent 编入 classes13.dex、focusAndForceImeFloat 编入 classes4.dex；v6.99 旧包已清理。
+
+**待真机验收**：①点搜索框弹键盘时底边抬到键盘之上、「搜索/对话/模式」行不被工具栏压住、顶边不动；②浮层存在时再点搜索→搜索框自动聚焦、光标闪烁、键盘弹出；③返回/音量/HOME/电源键、锁屏、关机均收浮层；④HOME 回壁纸空白桌面无浮层；⑤上滑工作台仍只呼出浮层不回主页。
+
+## 2026-12-22 10:28 · v6.99-ime-lift-home-outside（键盘高度重算+底边上抬 / Home回空白主页 / 窗口外操作收浮层 / 搜索键复位对焦）
+
+**用户实测反馈（v6.98 后）**：四点——①「键盘避让不到位应该是键盘高度计算有误，而且目前是悬浮窗整体上移而不是底边上抬」；②「home键应该回空白主页而不是呼出悬浮窗」；③「窗口外的其他操作包括点击快捷以及运行任何任务流等，保证除需要在悬浮窗内完成的其它操作都隐藏」；④「搜索键在悬浮窗存在时再次点击复位后没有对焦并抬高悬浮窗底边」。
+
+**根因（代码实证）**：
+1. 键盘高度：v6.98 用反射 `getInputMethodWindowVisibleHeight()`，部分 ROM 上含导航栏偏差/hidden API 受限；避让方式 `bottomMargin=base+kb` 在 gravity=BOTTOM 下把整个面板（含顶边）上移 = 「整体上移」，而非用户要的「顶边固定、底边上抬」。
+2. Home：MainActivity.onNewIntent 虽 homeToAi=false 挡住呼出，但残留 `maybeOpenAiHome("home-key")` 调用语义误导且有竞态。
+3. 窗口外操作：工作台键帽点击（应用/快捷 cxsc/任务 cxtask）、侧栏 launchBinding 未收浮层，浮层盖在启动的应用/任务流上方。
+4. 复位对焦：`summonFloat` 槽0 走 `focusActiveSlotInput`→`showIme` 用 SHOW_IMPLICIT，浮层 Activity 已 moveTaskToBack 退后台、焦点不明时键盘被系统忽略 → 不弹键盘 → 检测不到 kb → 底边不抬。
+
+**修复（WebConsoleActivity.java / MainActivity.kt / WorkbenchOverlay.kt / AppListPanel.kt）**：
+- 键盘高度改「可见区域差值」：浮层已 ADJUST_NOTHING 恒高，基准=历史最大 visibleH（键盘收起态），kb=基准-当前可见高度；反射仅在 visibleFrame 未反映键盘时交叉校验，阈值 10% 屏高滤抖。避让改 `applyKeyboardLift()`：顶边固定、压缩 height 使底边上抬到键盘之上（而非整体上移）。收浮层时复位 height/基准。
+- 新增 `focusAndForceImeFloat()`：浮层 root 先 requestFocus 拿 IME token，输入框 SHOW_FORCED 弹键盘；summonFloat 复位槽0 与 focusActiveSlotInput 浮层分支均改走它。
+- Home：删除 `maybeOpenAiHome("home-key")`，HOME 只 collapseFloat 回空白主页。
+- 窗口外操作：工作台键帽 click 加 `hideFloatForOutsideAction()`、侧栏 `launchBinding()` 开头调 collapseFloat；面板外触摸收起（v6.98 几何判定）保留。键盘是独立 IME 窗口不误收。
+
+**交付**：裸 APK `/workspace/Lumetro-v6.99-ime-lift-home-outside.apk`（198,237,968 字节，MD5 a45bc0f80efe47e285bf3ec681b86236），versionCode 237，签名 6cf443dc 可覆盖安装，`codexd.py` MD5 a5680a0d 未动（包内=源码），applyKeyboardLift/focusAndForceImeFloat 编入 classes4.dex、hideFloatForOutsideAction 编入 classes7.dex；v6.98 旧包已清理。
+
+- 2026-12-22 10:39：按用户要求重推 v6.99 分享卡（裸 APK、不压缩，系统分享面板），文件 MD5 仍为 a45bc0f8…b236，未重新构建。
+
+## 2026-12-22 10:07 · v6.98-ime-avoid-and-outside-hide（修键盘不避让 + 窗外恒定收起）
+
+**用户反馈**：「悬浮窗口没有避让键盘，并且我希望除窗口本身以及键盘之外的操作都能隐藏悬浮窗。」
+
+**根因（代码实证）**：
+1. 键盘不避让：v6.95 的 `installImeAwarePanel` 用 `kb = aiFloatRoot.getHeight() - visibleH` 算键盘高度，但浮层窗口设了 `SOFT_INPUT_ADJUST_RESIZE`——键盘弹出时浮层 root 随 IME 一起被压缩，`rootH` 与 `visibleH` 同步减小 → `kb` 恒 0，面板永不上移。更深层：浮层是 `TYPE_APPLICATION_OVERLAY`，国产 ROM（vivo）上 `getWindowVisibleDisplayFrame`/`ADJUST_RESIZE` 对浮层窗口常不生效，这条路本身走不通（v6.89/v6.95 反复翻车同源）。
+2. 窗外收起可被关掉：收起行为受设置页「点窗外自动收起」开关 `consoleTapOutsideHide` 控制，关掉后窗外点击不收起，与用户「除窗口/键盘外都收起」的恒定诉求冲突。
+
+**修复（WebConsoleActivity.java + WorkbenchSettingsActivity.kt）**：
+- 浮层 `softInputMode` 由 `SOFT_INPUT_ADJUST_RESIZE` 改 `SOFT_INPUT_ADJUST_NOTHING`，浮层高度恒定，避让完全手动可控，杜绝与系统 resize 双重叠加。
+- 键盘高度改由反射 `InputMethodManager.getInputMethodWindowVisibleHeight()` 直接读取真实 IME 高度（与窗口类型/ROM 无关）；250ms 轻量轮询，仅在浮层显示期间运行，收起/onDestroy 停轮询并复位面板 bottomMargin。反射失败(-1)维持现状不误归零。
+- 窗外收起改恒定：`consoleTapOutsideHide` 强制 true，不再读取旧开关；删除设置页「点窗外自动收起」开关（避免误导）。
+- 浮层 root 触摸用几何坐标判定：DOWN 落在面板矩形之外才收起，面板内空白区不误收；键盘是独立 IME 窗口、不给浮层发 DOWN，天然不误收——正好满足「除窗口本身及键盘外都收起」。
+- Home 键(v6.97 collapseFloat)、返回键(onBackPressed)仍收浮层，覆盖「其他操作」。
+
+**交付**：裸 APK `/workspace/Lumetro-v6.98-ime-avoid-and-outside-hide.apk`（198,237,020 字节，MD5 30ba972338090e79748ce8f226948991），versionCode 236，签名 6cf443dc 可覆盖安装，`codexd.py` MD5 a5680a0d 未动（包内=源码），新逻辑编入 classes4.dex；v6.97 旧包已清理。
+
+## 2026-12-22 09:55 · v6.97-float-decouple-task（浮层脱离 task：呼出保持前台应用，Home 键收浮层）
+
+**用户实测反馈（v6.96 后）**：「Home键回主页并且唤起了悬浮窗，搜索键和上滑唤起悬浮窗并且回了主页」——两个动作彼此串线。用户在澄清里选了「始终保持当前界面」（浮层盖在任意应用上、当前应用不动），要架构级解耦。
+
+**根因（代码实证）**：
+- 悬浮窗的显示/隐藏与 Activity 的 task 生命周期绑死了：搜索键/上滑走 `resetToLocalSearch()` → `startActivity(WebConsoleActivity, NEW_TASK)` → 把透明壳 Activity 拉到前台 → `onCreate` 末 `enterFloatMode()` → `moveTaskToBack(true)` → 露出桌面 = 「回主页」；而浮层是 `TYPE_APPLICATION_OVERLAY` 系统窗口，Activity 退后台它不消失。
+- Home 键只把 MainActivity（singleInstance/HOME）拉前台，系统浮层残留 → 「回主页还带着悬浮窗」。
+- v6.96 只改了工作台侧 `onHomeGesture` 的绑定，没动 `startActivity`/`moveTaskToBack` 这一层，故现象依旧。
+
+**改动（不碰 WebView / 桥接 / 后端核心）**：
+- `WebConsoleActivity`：加静态弱引用 `sInstance`（onCreate 登记、onDestroy 清除）；新增两个静态入口——
+  - `summonFloat(slot)`：实例在则就地 `ensureAiFloatShown()`+`applyFloatingWindow()`+切槽复位，**不 startActivity、不 moveTaskToBack**，返回 true；实例不在（冷启动）返回 false 让调用方 startActivity。
+  - `collapseFloat()`：只 `collapseAiFloat()` removeView，不动 task。
+- `WorkbenchOverlay.resetToLocalSearch()`：优先 `summonFloat(0)` 就地呼出（前台应用保持不动、浮层盖其上）；仅冷启动回退 startActivity。异常不再 fallback `performHome()`。
+- `MainActivity.onNewIntent` 的 HOME 分支：先 `collapseFloat()` 收浮层再回主页（只在 onNewIntent 收，避免 onResume 误收冷启动刚挂的浮层）。
+- 版本 234/6.96 → 235/6.97-float-decouple-task。
+
+**红线**：`codexd.py` MD5 a5680a0d 不变（包内与源码一致），零 token / 零后端改动。签名 6cf443dc 可覆盖安装。
+
+**验收点**：①微信前台时点搜索键/上滑 → 浮层盖微信上、微信保持前台（不回主页）；②再按一次搜索键/上滑仍是就地重挂；③按 HOME → 浮层消失、回干净空白主页；④冷启动（进程被杀后首次呼出）仍走一次 startActivity，可能闪一次主页后浮层挂上（可接受降级）。
+
+**构建/交付**：BUILD SUCCESSFUL（26s，仅既有 deprecation 警告）；versionCode 235 / 6.97-float-decouple-task；签名 6cf443dc；包内 codexd.py MD5 a5680a0d；`summonFloat` 逻辑编入 classes4.dex。裸 APK `/workspace/Lumetro-v6.97-float-decouple-task.apk`（198,236,780 字节，MD5 0a1b8d522d97a606dc9cc7d2dfbbf055），v6.96 旧包已清理。
+
+## 2026-12-22 09:31 · v6.96-gesture-summon-float（上滑/搜索键只呼出悬浮窗，不再回主页）
+
+**用户反馈**：按搜索键和上滑现在默认回到主页，这是错的，只需要唤出悬浮窗即可。
+
+**根因（代码实证，非推测）**：
+- 工作台 `GestureContainer` 上滑组合手势（phase2，`TouchLogger` 命名 `search gesture`）的回调 `onHomeGesture` 却被绑到 `performHome()` → `GLOBAL_ACTION_HOME` → 回空白主页。
+- 而 `MainActivity.kt:47` 注释明确写「主界面改由工作台左侧搜索键 / 工作台上滑随时呼出」、`phase2` 日志命名 `search gesture`——设计意图都是呼出浮层，实现却接到了回主页，注释与实现自相矛盾。
+- 搜索键虽走 `resetToLocalSearch()` 呼出浮层，但异常分支仍 fallback 到 `performHome()`，同样会回主页。
+
+**改动（WorkbenchOverlay.kt）**：
+- `onHomeGesture = { performHome() }` → `{ resetToLocalSearch() }`：上滑与搜索键两个入口统一呼出 WebConsole 悬浮窗（本地搜索槽0）。
+- `resetToLocalSearch()` 异常分支去掉 `performHome()`，改为仅 `resetWorkbench()`——呼出失败也停留当前前台，绝不回主页。回主页职责只留给系统 HOME 键（MainActivity 仍是 CATEGORY_HOME，homeToAi=false）。
+- 更新两处注释与一条日志文案（`TE -> onHomeGesture (v6.96: summon float, not home)`），使语义与行为一致。
+- 版本 233/6.95 → 234/6.96-gesture-summon-float。
+
+**红线**：`codexd.py` MD5 a5680a0d 不变（包内与源码一致），零 token / 零后端改动。签名 6cf443dc 可覆盖安装。
+
+**验收点**：①在任意应用前台上滑工作台 → 呼出悬浮窗（本地搜索页），不回主页；②点左侧搜索键 → 同样呼出悬浮窗；③呼出失败停留当前界面不回主页；④按系统 HOME 键仍回空白桌面。
+
+**构建/交付**：BUILD SUCCESSFUL（21s，仅既有 deprecation 警告）；versionCode 234 / 6.96-gesture-summon-float；签名 6cf443dc；包内 codexd.py MD5 a5680a0d；新日志串编入 classes7.dex。裸 APK `/workspace/Lumetro-v6.96-gesture-summon-float.apk`（198,236,240 字节，MD5 9cb0ccc0d10a5ebc4464fe89c090450f），v6.95 旧包已清理。
+
+## 2026-12-22 09:12 · v6.95-overlay-permission-ime-fix（删有害开关 + 浮层失败回退 + 修键盘避让）
+
+**用户强烈反馈**：①给了个「AI 窗开关」，关闭后连设置都进不去；②AI 窗仍不是真正的悬浮窗；③键盘避让无效。三个问题逐个代码实证并修复。
+
+**根因**：
+1. 「主界面悬浮模式」开关是 v6.86 产物（语义=关掉后 Activity 恢复全屏）。v6.93 把 UI 搬进系统浮层、Activity 退为空壳后，开关关闭走 `!enabled` 分支 `collapseAiFloat()` 把浮层 removeView，而 UI 全在浮层里 → 屏幕什么都不剩、设置入口一起消失。
+2. `setupAiFloat` 用 `TYPE_APPLICATION_OVERLAY`（需「显示在其他应用上层」权限），却没检测 `Settings.canDrawOverlays`。无权限 addView 必失败 → 静默回退，但 Activity 已是透明空壳、UI 又没挂回 → 全黑/进不去设置，也表现为「不是悬浮窗」。
+3. 浮层 `aiFloatLp` 带 `FLAG_LAYOUT_NO_LIMITS`（窗口无视系统边界）+ 未设 `softInputMode`，`getWindowVisibleDisplayFrame` 拿不到键盘高度，kb 恒 0 → 面板不上移。且 listener 每次 applyFloatingWindow 重复注册、基准高度用 `dm.heightPixels`（含状态栏/导航栏）不准。
+
+**改动**：
+- `WorkbenchSettingsActivity.kt`：删除「主界面悬浮模式」settingsSwitch；`applyFloatingWindow()` 忽略旧 `console_floating_enabled`（防历史 false 残留撤掉全部 UI），浮层恒挂载。
+- `setupAiFloat(View)` 改为返回 boolean：先检 `canDrawOverlays`+`aiWm`，失败直接 return false；catch 里把 ui 从 `aiFloatPanel` 摘出（防重复 parent）。onCreate 依返回值：成功→透明空壳+浮层，失败→`setContentView(ui)` 挂回 Activity + `applyFallbackActivityWindow`，杜绝空壳黑屏。
+- 浮层 lp：去掉 `FLAG_LAYOUT_NO_LIMITS`，加 `softInputMode=SOFT_INPUT_ADJUST_RESIZE`。
+- `installImeAwarePanel`：listener 去重（`aiImeLayoutListener`）、基准改用 `aiFloatRoot.getHeight() - visibleFrame.height()`；onDestroy 移除 listener 防泄漏。
+- 版本 232/6.94 → 233/6.95-overlay-permission-ime-fix。
+
+**红线**：`codexd.py` MD5 a5680a0d 不变，零 token / 零后端改动。签名 6cf443dc 可覆盖安装。
+
+**验收点**：①设置页不再有「主界面悬浮模式」开关，任何情况下都能进设置；②有悬浮窗权限时 AI 窗是真系统浮层、盖在前台应用上；③无权限时降级为 Activity 面板但仍可见可用（不黑屏）；④点输入框弹键盘时面板上移、输入框不被遮；⑤关闭/收起浮层不连带隐藏设置页。
+
+**构建/交付**：BUILD SUCCESSFUL（10s，仅既有 deprecation 警告）；versionCode 233 / 6.95-overlay-permission-ime-fix；签名 6cf443dc；包内 codexd.py MD5 a5680a0d；新版本串编入 classes4.dex。裸 APK `/workspace/Lumetro-v6.95-overlay-permission-ime-fix.apk`（198,236,144 字节，MD5 a48bc619cd96b7e8e435b8b0f51d5c06），v6.94 旧包已清理。
+
+**补记 2026-12-22 09:22**：应用户要求重推 v6.95 分享卡（裸 APK，未压缩），系统分享面板返回 `shared to user-selected app`，推送成功。
+
+## 2026-12-22 09:00 · v6.94-float-only-dismiss（收浮层不连带隐藏设置界面）
+
+**用户诉求**：v6.93 真系统浮层方向正确，但收起行为有两个偏差——① 只希望「搜索/对话/模式」三界面悬浮（代码已符合：`buildSlotBar` 的 `visibleSlots={0,1,3}`，手机控制槽2为隐藏桥接载体）；② **外部操作只隐藏悬浮窗，不要连带隐藏「启动器设置界面」这类**。
+
+**根因（代码实证）**：v6.93 的 `collapseAiFloat()` 在 `removeView(aiFloatRoot)` 之后还调了 `moveTaskToBack(true)`。而「启动器设置」(`WorkbenchSettingsActivity`) 是从浮层里点开、与 WebConsoleActivity 同处一个 task 的普通 Activity；`moveTaskToBack` 会把整个 task 退后台，于是点浮层外部时，下方刚打开的设置界面被一起收掉。
+
+**改动（仅 WebConsoleActivity.java + build.gradle.kts）**：
+- `collapseAiFloat()` 正常分支去掉 `moveTaskToBack(true)`，只 `removeView` 系统浮层，露出下方原界面（微信/桌面/设置页），task 状态一律不动；`!aiFloatShown` 的回退 Activity 窗口分支保留 `moveTaskToBack`。
+- `onBackPressed()` 浮层模式分支同样改为 `collapseAiFloat()`（不再 `moveTaskToBack`），与点浮层外部语义一致。
+- 版本 231/6.93 → 232/6.94-float-only-dismiss。
+
+**红线**：`codexd.py` MD5 a5680a0d 包内外一致，零 token / 零后端改动。签名 6cf443dc（默认 debug）与前版一致，可覆盖安装。
+
+**验收点**：①点浮层外部只收浮层、下方启动器设置界面保持可见可操作；②浮层里点「启动器设置」打开设置页后，点外部/按返回只收浮层不收设置页；③搜索/对话/模式三槽悬浮正常，手机控制不出现；④再次呼出浮层能重挂（onNewIntent→ensureAiFloatShown）；⑤从桌面/微信呼出时底层应用仍正常在前台。
+
+**构建/交付**：编译成功（仅既有 deprecation 警告）；versionCode 232 / 6.94-float-only-dismiss；签名 6cf443dc（默认 debug，可覆盖安装）；包内 codexd.py MD5 a5680a0d；新日志 `float only, task untouched` 编入 classes4.dex。裸 APK `/workspace/Lumetro-v6.94-float-only-dismiss.apk`（198,236,364 字节，MD5 af355a19502b2840e6e6ee9eac4cf9e8），v6.93 旧包已清理。
+
+**分享卡**：2026-12-22 09:03 首次推送（present_files 兜底）；09:07 用户再要求推送，mobile_share_files 成功（附 v6.94 更新说明）。
+
+## 2026-12-22 08:40 · v6.93-system-overlay（架构级：AI 对话真·系统浮层，覆盖前台应用）
+
+**用户诉求澄清**：之前 v6.88~v6.92 全部理解偏差。用户要的不是"透壁纸"也不是"加暗层"，而是——**一个真正和工作台同属性的系统悬浮层**：盖在前台应用（微信等）上方、底层应用照常运行、面板外透明区域直接显示前台应用内容、面板内可对话输入。
+
+**根因（代码实证）**：工作台浮层 = `WorkbenchOverlay.kt:1298` 的 `WindowManager.addView()` + `TYPE_ACCESSIBILITY_OVERLAY`（`:1285`，且 `FLAG_NOT_FOCUSABLE` 不输入）；而 AI 窗 `WebConsoleActivity` 是普通 Activity（`singleTask`），切走即退后台，无"覆盖前台应用"能力。Activity 窗口参数（dim/透明/壁纸）无论如何调都做不到——必须把承载 UI 的 View 挂进系统 WindowManager。
+
+**改动（架构级，仅 WebConsoleActivity.java + build.gradle.kts）**：
+- 新增字段：`aiWm / aiFloatRoot(全屏透明根) / aiFloatPanel(面板卡片) / aiFloatLp / aiFloatShown`。
+- `setupAiFloat(ui)`：把 `buildUi()` 的 UI 树 addView 到 `TYPE_APPLICATION_OVERLAY` 系统浮层；**不加 FLAG_NOT_FOCUSABLE**（Web View 可聚焦弹键盘，IME token 来自浮层窗口）；root 背景 TRANSPARENT（面板外透出前台应用）、点面板外 `collapseAiFloat()`。
+- Activity 自身窗口设为透明空壳，`enterFloatMode()` 在 onCreate 后 350ms `moveTaskToBack(true)`，让原前台应用回到前台、浮层盖其上。
+- `applyFloatingWindow()` 从改 Activity 窗口参数改为作用于 `aiFloatPanel` 的 LayoutParams（宽/高比、贴底偏移、圆角、透明度）；浮层不可用时 `applyFallbackActivityWindow()` 回退 v6.92 方案。
+- `installImeAwarePanel()`：监听浮层 root 可视高度变化（软键盘高度），把面板整体上移避让键盘（系统浮层不走 Activity 的 adjustResize）。
+- 生命周期守卫：浮层模式下 `onPause`/`onWindowFocusChanged(false)` 不清会话/输入框（退后台是常态）；`onDestroy` 撤浮层；`onNewIntent` 先 `ensureAiFloatShown()` 再重算参数；`dispatchTouchEvent` 浮层模式跳过 ACTION_OUTSIDE（由 root touch 处理）。
+- 控制台场景（`EXTRA_OPEN_CONSOLE`，设置页进入）保持普通全屏 Activity，不挂浮层。
+
+**红线**：`codexd.py` MD5 a5680a0d 包内外一致，零 token / 零后端改动。签名 6cf443dc（默认 debug）与前版一致，可覆盖安装。版本 230/6.92 → 231/6.93。
+
+**验收点（需真机，尤其国产 ROM）**：①微信等应用前台时 AI 浮层盖其上、面板外可见微信内容；②面板内对话正常、点输入框能弹键盘（**最大不确定项**：TYPE_APPLICATION_OVERLAY 弹 IME 在 vivo 上是否可控）；③键盘弹出面板上移不被遮；④点面板外收起浮层、回到底层应用；⑤设置页控制台入口不受影响。若键盘弹不出，下一步尝试浮层窗口 `FLAG_NOT_FOCUSABLE` 反转 / 独立 IME token 方案；若覆盖被 ROM 拦截，回退 v6.92。
+
+**交付**：`/workspace/Lumetro-v6.93-system-overlay.apk`（裸 APK，198,236,336 字节，MD5 9d976c43…b3285）；v6.92 旧包已清理。构建 08:49 成功，签名 6cf443dc、红线 a5680a0d、系统浮层逻辑在 classes4.dex 均校验通过。
+
+## 2026-12-22 08:32 · v6.92-wallpaper-behind（面板外透壁纸：补 FLAG_SHOW_WALLPAPER）
+
+**用户反馈**：v6.91 截图证实——去掉 FLAG_DIM_BEHIND 后面板外依旧纯黑，不是 dim 层问题。
+
+**根因（代码实证）**：`MainActivity`(桌面) 能透壁纸靠的是 `window.setFlags(FLAG_SHOW_WALLPAPER)` + 透明背景（`MainActivity.kt:117-121`），其 `wallpaperView` 已 GONE 不参与。而 `WebConsoleActivity` 从未设置 `FLAG_SHOW_WALLPAPER`，主题 `AiWindowTheme` 也没有 `windowShowWallpaper`。它是 `singleTask` 独立 task，与桌面 `singleInstance` 不同 task——AI 窗前台时壁纸窗口未被请求绘制，面板外就是 WindowManager 默认黑底。
+
+**改动**：`WebConsoleActivity.applyFloatingWindow()` 悬浮开启分支加 `lp.flags |= FLAG_SHOW_WALLPAPER`（与透明背景 `setBackgroundDrawable(TRANSPARENT)` 配合），壁纸由 WindowManager 直接绘制在面板下方、不依赖底层 Activity。其余（Gravity 定位、adjustResize、点窗外收起、面板圆角实心底色）不变。版本 229/6.91 → 230/6.92。
+
+**验收点**：①面板外透出系统壁纸（不再是纯黑）；②面板内深色圆角不变；③键盘弹出正常上移；④切换应用/收起后无壁纸残留。若仍未透出，下一步需查壁纸服务是否被 ROM 禁用或改走「自绘壁纸 View」（把 MainActivity 的 wallpaperDrawable 逻辑搬进 AI 窗根容器底层）。
+
+**交付**：`/workspace/Lumetro-v6.92-wallpaper-behind.apk`（裸 APK，198,234,396 字节，MD5 74b317a8a051f491ebf3a68f6337b9ea）；v6.91 旧包已清理。签名 6cf443dc（可覆盖安装）；包内 codexd.py MD5 a5680a0d 红线未动；BUILD SUCCESSFUL（9s）。
+
+## 2026-12-22 08:25 · v6.91-transparent-outside（理解修正：面板外全透明，撤销 v6.90 独立浮层）
+
+**用户澄清**：「不是要单独的系统浮层，我是希望除显示区域外透明」。此前 v6.90 把「独立浮层做暗层」当成需求，理解错了——用户真正要的是 **AI 窗除面板显示区外的整片区域透明、透出壁纸/底层**，根本不要暗层。
+
+**根因（代码实证）**：v6.88 `applyFloatingWindow()` 里 `lp.dimAmount=0.8(默认) + FLAG_DIM_BEHIND`——这个 flag 把**窗口背后整屏**压暗，底色 `#151517` 再叠 0.8 暗层 → 窗外看似纯黑。窗口背景虽已 `setBackgroundDrawable(TRANSPARENT)`，但被 dim layer 盖住。故「窗外纯黑」元凶就是 `FLAG_DIM_BEHIND`，去掉即可透出壁纸。
+
+**改动（整体撤销 v6.90，回到 v6.88 面板窗口 + 透明化）**：
+1. `WorkbenchManager.kt`：删掉 v6.90 加的 import(WindowManager/DimOverlayView)、companion 4 个静态方法(isAiDimAvailable/showAiDim/updateAiDim/hideAiDim)、aiDimOverlay 字段、5 个实现方法。
+2. `WebConsoleActivity.java`：删掉 aiDimActive/aiDimLayoutListener 字段与 applyAiDim/hideAiDim/ensureAiDimLayoutListener 方法、4 处生命周期调用；`applyFloatingWindow()` 去掉 useSysDim 分支，`dimAmount=0f` + 清 FLAG_DIM_BEHIND + 窗口背景 TRANSPARENT；面板卡片圆角底色仍由 `applyRootCorners` 的 `#151517` drawable 承担（显示区实心不变）；Gravity BOTTOM 定位 / adjustResize 键盘避让 / 点窗外 ACTION_OUTSIDE 收起全部保留。
+3. 版本 228/6.90 → 229/6.91-transparent-outside。
+4. 「背景暗度」设置项**保留**：它的 `app_list_dim_alpha` 仍被 `WorkbenchOverlay.kt:1513/1649` 用于**应用列表抽屉**的暗幕，与该滑块相关；AI 窗面板不再用它，两者互不干扰。
+
+**验收点**：①AI 面板外区域透明、可见壁纸/底层应用（不再是纯黑）；②面板显示区仍实心深色、圆角正常；③键盘弹出面板正常上移；④点窗外收起回空白桌面；⑤「背景暗度」滑块对应用列表抽屉仍生效。
+
+**交付**：`/workspace/Lumetro-v6.91-transparent-outside.apk`（裸 APK，198,234,412 字节，MD5 f23ad6180e0b170cef3f041ba9e979a0）；v6.90 旧包已清理。签名 6cf443dc（可覆盖安装）；包内 codexd.py MD5 a5680a0d 红线未动；dex 内 v6.90 独立浮层符号 applyAiDim/showAiDimInternal 计数=0（确认撤销彻底）；BUILD SUCCESSFUL（11s）。
+
+## 2026-12-22 08:10 · v6.90-dim-overlay-fix（独立系统浮层做暗层，保住键盘避让）
+
+**用户诉求**：「好，按新方案把 v6.88 也修了」——即保留 v6.88 面板窗口（键盘避让正常），另起独立系统浮层做暗层，根治背景暗度拖滑块无反应 + 窗外纯黑。
+
+**方案（架构级，不动面板窗口）**：
+- 面板窗口 `WebConsoleActivity.applyFloatingWindow()` 保持 v6.88 的 Gravity 面板定位 + adjustResize + 圆角 + 面板透明度，**唯一改动**：暗度不再走 `FLAG_DIM_BEHIND`（国产 ROM 上运行时改 dimAmount 不重绘），改由独立浮层绘制。
+- 复用工作台无障碍服务的 `WindowManager` + `DimOverlayView`（挖洞组件），新增 `WorkbenchManager.showAiDim/updateAiDim/hideAiDim/isAiDimAvailable` 静态 API。
+- `WebConsoleActivity` 计算面板矩形 → 挖洞给「面板+键盘」区域（洞延伸到屏幕底，键盘不被盖暗），alpha = 滑块 dim×255，滑块改值经 `onWindowFocusChanged/onNewIntent/onGlobalLayout` 实时 update。
+- 暗层浮层 `TYPE_ACCESSIBILITY_OVERLAY` + `FLAG_NOT_TOUCHABLE` + `FLAG_NOT_FOCUSABLE`，不抢焦点/触摸；点窗外收起仍走面板窗 ACTION_OUTSIDE，收起/onPause/onDestroy/失焦时同步撤暗层，杜绝残留。
+- 降级兜底：无障碍单例不可用 → 回退 v6.88 的 `FLAG_DIM_BEHIND`，不崩。
+- 版本 228/6.90-dim-overlay-fix。
+
+**验收点**：①拖「背景暗度」实时变深/变浅（核心）；②键盘弹出面板正常上移、键盘不被暗层盖暗；③窗外透出壁纸/底层应用且变暗（不再是纯黑）；④点窗外收起后暗层立即消失、无残留浮层；⑤脱离 AI 窗到任意 App 无暗层残留。
+
+**交付**：`/workspace/Lumetro-v6.90-dim-overlay-fix.apk`（裸 APK，198,237,484 字节，MD5 b1d5c4775e8dd9d40836baf44ac15068）；v6.88 旧包已清理。签名 6cf443dc（默认 debug，与前版一致，可覆盖安装）；包内 codexd.py MD5 a5680a0d 红线未动；新逻辑 showAiDim/updateAiDim/hideAiDim/applyAiDim 编入 classes4/classes7.dex。BUILD SUCCESSFUL（23s，仅既有 deprecation 警告）。不到位处：暗层不是「覆盖任意应用上方」——它只在 AI 窗 Activity 前台期间存在（onPause/onWindowFocusChanged(false) 即撤），与工作台常驻浮层语义不同；若用户要真·应用上层常驻暗层，需另起无障碍常驻浮层并绑定 AI 窗可见性事件。
+
+## 2026-12-22 07:56 · 回退 v6.89 → v6.88（自绘暗层方案废弃）
+
+**用户反馈**：v6.89 两个问题——①键盘避让把窗口挤到上方（全屏窗口 + adjustResize + 面板 gravity BOTTOM，键盘弹起顶飞面板）；②悬浮窗之外依旧纯黑。要求退回上一版本。
+
+**代码实证（第②点的真相）**：`MainActivity.kt:117-121` 桌面设 `FLAG_SHOW_WALLPAPER` + `window.setBackgroundDrawableResource(transparent)`，本身透出系统壁纸、并非纯黑底。故 v6.89「窗外纯黑」来自那层自绘 `consoleDimView`（满屏黑色 View 盖住壁纸），不是桌面底色问题。叠加键盘避让回归，证明 v6.89「全屏透明窗 + 自绘暗层 + 视图定位面板」方向错误，整体废弃。
+
+**回退动作**：`WebConsoleActivity.java` 精确还原 v6.88 实现——删 consoleDimView/collapseToHome 字段与方法、applyFloatingWindow 恢复 `FLAG_DIM_BEHIND+lp.dimAmount`+Gravity 面板定位、buildUi 去掉外层 shell 恢复直接返回 frame、字段/注释复位；`build.gradle.kts` 版本 228/6.89 → 227/6.88。
+
+**回退验证**：BUILD SUCCESSFUL（1m7s，仅既有 deprecation 警告）；aapt versionCode=227/versionName=6.88-window-alpha-outside-hide；签名 6cf443dc（一致）；包内 codexd.py MD5 a5680a0d；dex 内 `collapseToHome`/`dimSelfDraw` 符号计数=0（确认 v6.89 代码彻底移除）；裸 APK `Lumetro-v6.88-window-alpha-outside-hide.apk` MD5 844cc6c3eb90763cf0101cec43da44ca（198234480 字节）；v6.89 包已清理。
+
+**遗留问题（背景暗度仍不可调）**：回退到 v6.88 后，`FLAG_DIM_BEHIND+dimAmount` 在 vivo 上运行时改值不重绘 dim layer 的问题仍在。真因待解方向：①dim 叠在透壁纸的桌面上视觉弱；②Gravity 面板窗的 dim layer 刷新在国产 ROM 受限。下一步若再修，需避免全屏窗口（保住 adjustResize 键盘避让），改用「面板窗口 + 独立系统浮层 dim（TYPE_ACCESSIBILITY_OVERLAY，随 AI 窗显隐）」或强制 relayout 刷 dim layer——不在本次回退范围。
+
+## 2026-12-21 23:35 · v6.89-dim-selfdraw（背景暗度改自绘，根治拖滑块无反应）
+
+**用户诉求**：v6.88 后反馈「似乎还是不能调节背景暗度」。
+
+**诊断（代码实证，非推测）**：
+1. 读写同源：`WorkbenchSettingsActivity.kt:106` 滑块「背景暗度」写 `workbench_settings / app_list_dim_alpha`（0–90 → 0–0.9）；`WebConsoleActivity.applyFloatingWindow()` 读同 key 并 clamp 0–0.9。key 一致、无错位。
+2. 重算时机齐全：`onCreate` / `onNewIntent`(v6.88 补) / `onWindowFocusChanged` 三处均调 `applyFloatingWindow()`。
+3. 根因：`FLAG_DIM_BEHIND + lp.dimAmount` 对「Gravity 定位的面板窗口」在国产 ROM（vivo 实测）上，运行中改 `dimAmount` 不会重绘系统 dim layer——初始生效、拖滑块无视觉变化。v6.88 只补了重算时机，没换刷新机制，故症状仍在。旧日志包早于 v6.86 无 applyFloatingWindow 打印，无法二次用数据佐证，故按 ROM 已知行为直接改机制。
+
+**改动（不碰 codexd.py / 五符号 / system 前缀，缓存零归零）**：
+1. **自绘暗层替代系统 dim layer**：`buildUi()` 外层 `shell` = `consoleDimView`(黑色 View, GONE) + `consoleRootView`(面板卡片 frame)。`applyFloatingWindow()` 窗口恒为全屏透明（清 FLAG_DIM_BEHIND/dimAmount/窗口 alpha），暗度由 `consoleDimView.setBackgroundColor(argb(dim*255,0,0,0))` 直接绘制——应用自己画，确定生效、实时可调。
+2. **面板按 ratio 定位**：`consoleRootView` 改 `FrameLayout.LayoutParams(wPx,hPx, gravity=BOTTOM|CENTER, bottomMargin=vOffset)`；圆角/「窗口透明度」(alpha) 都作用于面板卡片本身，文字随透明度变淡（与旧行为一致）。
+3. **点窗外收起改点暗层触发**：`consoleDimView.setOnClickListener → collapseToHome()`（moveTaskToBack 保留状态秒回），比 ACTION_OUTSIDE 在国产 ROM 上可靠；clickable 随 `consoleTapOutsideHide`。原 `dispatchTouchEvent` ACTION_OUTSIDE 分支保留兼容（全屏窗不再发该事件，无副作用）。
+4. 版本 v6.89（versionCode 228）。
+
+**风险/待实机验收**：①拖「背景暗度」实时变深/变浅（本次核心）；②面板位置/尺寸/圆角不回归；③键盘弹出时面板随 adjustResize 上移、不被遮；④点暗层收起回空白桌面、点面板内/键盘不误收；⑤关闭悬浮恢复全屏无残影。若键盘避让回归，回退方案=窗口改回 gravity 面板 + 仅保留自绘暗层 View（需另起全屏 dim 窗口，复杂度高）。
+
+**验证**：BUILD SUCCESSFUL（33s，仅既有 deprecation 警告）；aapt versionCode=228/versionName=6.89-dim-selfdraw；签名 SHA-256 6cf443dc（与前版一致）；包内 codexd.py MD5 a5680a0d 与源码一致；`collapseToHome`/`dimSelfDraw` 编入 classes4.dex；裸 APK MD5 b7a8c05842607955f7f61691a26a5be1（198234796 字节）；红线 ALL PASS、缓存零归零。
+
+**交付**：`/workspace/Lumetro-v6.89-dim-selfdraw.apk`（裸 APK，不压缩）；v6.88 旧包已清理。装前卸载旧版（或覆盖，签名一致）。
+
+**分享卡**：2026-12-21 23:41 首次分享因 198MB 大文件系统分享面板三次超时，改用文件卡片兜底；2026-12-22 07:52 用户再要求推送，mobile_share_files 成功（附 v6.89 更新说明）。
+
+**红线**：`codexd.py` MD5 a5680a0d 包内外一致，零 token / 零后端改动。签名 6cf443dc（默认 debug）与前版一致，可覆盖安装。
+
+## 2026-12-21 23:16 · v6.88-window-alpha-outside-hide（窗口透明度 + 窗外点击收起 + 修复暗度重算）
+
+**用户诉求**：反馈「AI窗背景暗度未生效？悬浮层尺寸设置是假的？」；要求 AI 窗外操作自动隐藏 AI 窗；AI 窗可调透明度和背景暗度。
+
+**诊断（代码核查）**：
+1. 设置页写 `workbench_settings`、悬浮面板读同一文件，key（宽/高/偏移/圆角/暗度）完全一致——不是读写错位。
+2. 「背景暗度」dim 链路（`lp.dimAmount`+`FLAG_DIM_BEHIND`）本身正确，但重算只在 `onCreate`/`onWindowFocusChanged`——工作台呼出走 `singleTask` 复用的 `onNewIntent`，此前未重算，导致改完设置若未重新聚焦则参数不生效。
+3. 「透明度」此前根本不存在——只有背景暗度（背后变暗），无窗口自身 alpha。
+
+**改动**：
+1. **窗口透明度（新）**——`WorkbenchSettings.appListPanelAlpha`（key `app_list_panel_alpha`，0.3~1.0，默认1.0）；`applyFloatingWindow` 设 `lp.alpha`；设置页加「窗口透明度」滑块。
+2. **窗外点击自动收起（新）**——悬浮模式给窗口加 `FLAG_NOT_TOUCH_MODAL|FLAG_WATCH_OUTSIDE_TOUCH`，重写 `dispatchTouchEvent` 检测 `ACTION_OUTSIDE` → `moveTaskToBack(true)` 回空白桌面（保留状态秒回）；开关 `console_tap_outside_hide` 默认开，设置页加「点窗外自动收起」开关。键盘为独立 IME 窗口，点键盘不触发 ACTION_OUTSIDE，不影响输入焦点。
+3. **修复暗度/尺寸重算**——`onNewIntent` 补调 `applyFloatingWindow()`，覆盖工作台呼出主路径。
+4. 版本 v6.88（versionCode 227）。
+
+**红线**：`codexd.py` MD5 a5680a0d 包内外一致，零 token / 零后端改动。签名 6cf443dc 与旧版一致，可直接覆盖安装。
+
+**分享卡**：2026-12-21 23:30 推送 v6.88 裸 APK（198234460 字节，MD5 87c38d3c50a57f809dedce9974ebb7a7），mobile_share_files 成功。
+
+**架构澄清（用户问「悬浮AI窗是否=工作台悬浮层」）**：代码实证——**两者机制不同**。工作台 `WorkbenchOverlay.kt` 由 AccessibilityService 持有、`windowManager.addView` + `TYPE_ACCESSIBILITY_OVERLAY/TYPE_APPLICATION_OVERLAY`，是系统悬浮层，可跨应用覆盖；AI 窗 `WebConsoleActivity` 是 singleTask Activity，`applyFloatingWindow()` 只改自身窗口 LayoutParams（宽/高/gravity/dim/alpha），无 addView/overlay type，切到别的应用即被压后台，不能跨应用悬浮。若要真悬浮需把 WebView 搬进无障碍服务的 WindowManager.addView 悬浮 View（最大坑：悬浮 View 内 WebView 输入法焦点/键盘避让）。用户未确认是否改造，仅澄清现状。
+
+## 2026-12-21 22:55 · v6.87-blank-home-summon（恢复空白主页 + 主界面改由工作台呼出）
+
+**用户诉求**：恢复空白主页；主界面（搜索/AI对话/模式）改为用工作台左侧按键（改回搜索键）和工作台上滑随时呼出；主页仍用底部上滑+下滑组合键。
+
+**诊断**：v6.86 把 HOME 归属放在 WebConsoleActivity，按 HOME 直达悬浮主界面，没有空白桌面；工作台左侧键是「主页键两用」（前台复位本地搜索/后台 performHome）。
+
+**改动**：
+1. **恢复空白主页**——`AndroidManifest.xml` 将 `category.HOME` 从 WebConsoleActivity 迁回 MainActivity（WebConsole 保留 MAIN+DEFAULT 供显式呼出）；`MainActivity.kt` 的 `homeToAi` 默认改 false，按 HOME/开机真正停在壁纸空白桌面，不再自动拉 WebConsole。
+2. **左侧键改回搜索键**——`WorkbenchOverlay.createSlot1View` 点击从「两用」改为直接 `resetToLocalSearch()`（呼出主界面本地搜索页槽0），文案「主页」→「搜索」，图标沿用放大镜 `searchIconDrawable()`。
+3. **呼出/回主页手势保持**——工作台上滑（GestureContainer phase1 → showAppsList → 启动 WebConsole）恢复空白主页后自然生效；主页仍由底部上滑+下滑组合（phase2 → performHome → GLOBAL_ACTION_HOME）承担，手势代码未动。v6.86 主界面悬浮化保留。
+4. 版本 v6.87（versionCode 226）。
+
+**红线**：`codexd.py` MD5 a5680a0d 包内外一致，零 token / 零后端改动。签名 6cf443dc 与旧版一致，可直接覆盖安装。
+
+## 2026-12-21 22:30 · v6.86-floating-main-ui（主界面窗口悬浮化：搜索/对话/模式三槽整体悬浮）
+
+**用户诉求**：将当前主界面（本地搜索、AI 对话、模式界面）整个切换为悬浮层并保留完整功能；悬浮层参数由启动器设置里的「AI 窗」项控制。
+
+**前置探讨（未改代码）**：深入讨论"监控键盘输入拼音"——结论是未上屏拼音串/候选词平台级拿不到，上屏文本可经无障碍/TextWatcher 合法获取；半上屏拼音（composing text）本来就在本 App EditText 的 `getText()` 里，`afterTextChanged` + `trailingToken` + `QuickMatcher` 已构成"上屏→拼音反查→T9 匹配"链路，悬浮层用自己的 EditText 时同样成立。
+
+**方案裁定（架构级）**：拒绝用 `TYPE_APPLICATION_OVERLAY` 独立悬浮窗重造 WebConsoleActivity——那会让 4000 行业务逻辑（SSE/会话/AI 桥接/键盘 adjustResize/焦点/result/无障碍保活）全部失效，踩中前几轮刚解决的键盘痛点，无法满足"保留完整功能"。改为**Activity 窗口悬浮化**：保持 HOME 语义、launchMode、setContentView、全部逻辑不变，只把窗口 LayoutParams 从全屏改为按 AI 窗参数定位的悬浮面板 + 根视图圆角裁剪。用户拒绝了分叉提问，按专业默认执行（悬浮常驻承载 + 保留底部三按钮条）。
+
+**改动**（`WebConsoleActivity.java`）：
+- 新增 `applyFloatingWindow()`：读 `workbench_settings` 的 AI 窗参数（app_list_width_ratio/height_ratio/vertical_offset/corner_radius/dim_alpha），换算屏幕像素后设 `lp.width/height/gravity=BOTTOM|CENTER_HORIZONTAL/l.y=-offset/dimAmount`，窗口底色透明、实际面板底色由根视图圆角 drawable 承担；开关关则恢复全屏。
+- 新增 `applyRootCorners()`：GradientDrawable 圆角 + `setClipToOutline`（API21+），防止 WebView 戳出圆角。
+- `onCreate` setContentView 后调用；`onWindowFocusChanged(hasFocus=true)` 重算——设置改完返回即生效。
+- 新增 prefs 开关 `console_floating_enabled`（默认 true）。
+
+**改动**（`WorkbenchSettingsActivity.kt`）：AI 窗分组顶部新增「主界面悬浮模式」开关 + 参数说明 hint。
+
+**红线**：`codexd.py` MD5 a5680a0d 未改，零 token / 零后端逻辑改动。
+
+**已知权衡**：固定像素高度的悬浮窗在键盘弹出时不随 adjustResize 收缩，可能遮挡输入栏——待实机反馈再调（可加 OnGlobalLayoutListener 动态抬升）。
+
+**用户诉求**：对全局原生 UI 优化，目标——简洁明了、整体黑暗风格、尽可能利用空间、与微信输入法黑暗模式不冲突；先出渲染图，确认后落地；并补充「汉堡侧边内的项目该折叠的折叠」。
+
+**先出渲染图**：`/workspace/Lumetro-UI-Dark-Mockup.html`——四屏对照（主界面空闲/任务运行/键盘弹出/汉堡抽屉）+ 配色色卡 + 改动对照表，用户确认采用后落地。
+
+**落地改动（全部在 `SlotPanels.java`）**：
+1. **暗色四级灰度阶梯 + 降级蓝**：背景 `#151517→#0C0C0E`、卡片 `#1E1E20→#17171A`、新增 elevated `#1E2023`、强调蓝 `#4A7DFF→#5573E8`（降饱和）；成功绿 `#4BB58C`；气泡/Drawer 底色同步压暗。
+2. **去 emoji**：状态头 `📱手机控制`→`● 手机控制·就绪`（运行中实心点/空闲空心点）；空提示去三行改为简洁两行；折叠块去 `🧠🔗🔍`；步骤行去 `🔧👁`（⚙/◉ 替代）；气泡去「你：/AI：」前缀；抽屉/历史行/长按菜单全部去 emoji。
+3. **榨干空间**：快捷区固定高度 `132dp→86dp`，行内 padding `11→8`，空间让给日志区。
+4. **键盘衔接（关键）**：输入栏底色改 `C_ELEVATED #1E2023`，与微信输入法深色键盘背景同色，键盘弹起无割裂色带；发送按钮由高饱和蓝文字块「➤ AI」收敛为同色系圆角图标键「➤」。
+5. **抽屉「该折叠的折叠」**：新增可折叠卡片组件 `collapsibleCard(title, boolean[] state)`；任务记录下「任务归档/任务经验/反馈与诊断/清理数据」四组改为独立可折叠卡片、默认全收起，点标题展开；「手动编程/控制台/启动器设置」收进「更多」折叠组默认收起；去 `☰🗂⭐👁🗑🧠` 等 emoji。
+
+**红线**：`codexd.py` MD5 a5680a0d 未改，零 token、零后端/缓存逻辑改动。
+
+---
+
 ## 2026-12-21 19:58 · 主页简介重制 + v6.59–v6.84 全量推送 GitHub（已成功）
 
 **用户诉求**：推送到 GitHub，并重新制作主页简介。

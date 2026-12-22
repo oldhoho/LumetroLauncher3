@@ -1928,7 +1928,9 @@ if (snapFB.isEmpty()) {
         keycapStates.clear()
 
         val container = GestureContainer(context,
-            onHomeGesture = { performHome() },
+            // v6.96: 上滑（phase2）改为呼出悬浮窗（本地搜索槽0），不再回主页。
+            // 回主页保留给系统 HOME 键；工作台两个入口（左侧搜索键 + 上滑）统一只呼出浮层。
+            onHomeGesture = { resetToLocalSearch() },
             onPrevPage = { previousPage() },
             onNextPage = { nextPage() },
             onRecentGesture = { performRecent() },
@@ -2192,7 +2194,7 @@ private inner class GestureContainer(
                         }
                         2 -> {
                             gestureCompleted = true
-                            TouchLogger.log("TE -> onHomeGesture")
+                            TouchLogger.log("TE -> onHomeGesture (v6.96: summon float, not home)")
                             onHomeGesture()
                             resetState()
                             return true
@@ -2505,6 +2507,10 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
         setOnClickListener {
             when (currentMode) {
                 Mode.NORMAL -> {
+                    // v6.99: 除「需要在悬浮窗内完成的操作」外，任何窗口外操作都收起 AI 浮层。
+                    // 点击应用键帽 / 快捷 / 任务流 = 离开浮层去执行别的事，先隐藏浮层。
+                    // 搜索键(createSlot1View)与上滑走 resetToLocalSearch 呼出，不在这里。
+                    hideFloatForOutsideAction()
                     // v5.0: 字母匹配命中的快捷/任务虚拟项分流（不按包名启动应用）
                     if (packageName.startsWith("cxsc:")) {
                         val digit = packageName.substringAfter("cxsc:")
@@ -2765,9 +2771,9 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
             setOnClickListener {
                 when (currentMode) {
                     Mode.NORMAL -> {
-                        // v6.63: 主页键两用——启动器前台=复位到本地搜索页（槽0）；
-                        // 启动器后台（盖在别的 App 上）=回主页。
-                        if (isLauncherForeground()) resetToLocalSearch() else performHome()
+                        // v6.96: 左侧搜索键 + 上滑（phase2）两个入口统一呼出悬浮窗（本地搜索槽0）。
+                        // 回主页只由系统 HOME 键承担，工作台不再触发 performHome。
+                        resetToLocalSearch()
                     }
                     Mode.ADD -> {
                         currentMode = Mode.NORMAL
@@ -2803,9 +2809,8 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
 
         when (currentMode) {
             Mode.NORMAL -> {
-                // v6.7.2: 主页键——不套裁切窗口，按图标大小等比显示（沿用原搜索按钮样式）
-                // v6.10: 图标改回"之前那个"——v6.7.2 改成主页键前的 windows11_logo（searchIconDrawable），
-                // 用户要求还原；"主页"文字与 performHome 点击功能保持不变。
+                // v6.87: 左侧键改回搜索键——放大镜图标 + "搜索"文字，点击呼出主界面本地搜索页。
+                // 图标沿用 searchIconDrawable()，不再套裁切窗口，按图标大小等比显示。
                 val size = style.workbenchIconSizeDp.dpToPx()
                 item.addView(ImageView(context).apply {
                     setImageDrawable(searchIconDrawable())
@@ -2814,7 +2819,7 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
                 })
 
                 val nameView = TextView(context).apply {
-                    text = "主页"
+                    text = "搜索"
                     textSize = style.workbenchNameTextSizeSp.toFloat()
                     setTextColor(WorkbenchStyle.colorOf(style.workbenchNameColor))
                     gravity = Gravity.CENTER
@@ -3541,6 +3546,18 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
         }
     }
 
+    /**
+     * v6.99: 窗口外操作统一收起 AI 悬浮窗。
+     * 语义：除「必须在悬浮窗内完成的操作」（在浮层面板里输入/切换/点击）外，
+     * 其它一切操作——点工作台键帽、启动应用、运行快捷/任务流、按 Home 等——
+     * 都先隐藏浮层，露出下方正在使用的内容。只收浮层，不动任何 task / 前台应用。
+     */
+    private fun hideFloatForOutsideAction() {
+        try {
+            ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat()
+        } catch (e: Exception) { /* 浮层未创建时静默跳过 */ }
+    }
+
     private fun performHome() {
         try {
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
@@ -3559,21 +3576,28 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
     }
 
     /**
-     * v6.63: 启动器已在前台时点主页键——复位全屏 AI 窗到「本机搜索」页（槽0）。
-     * WebConsoleActivity 是 singleTask 主页：已在栈中则 onNewIntent→handleIntent 处理
-     * EXTRA_GOTO_SLOT 切槽0+清空搜索；不在则冷启动走 onCreate 同样处理。
+     * 呼出 WebConsole 悬浮窗并复位到「本机搜索」页（槽0）。
+     * v6.96: 这是工作台两个入口（左侧搜索键 + 上滑）的统一动作——只呼出浮层，绝不回主页。
+     * WebConsoleActivity 已在栈中则 onNewIntent→ensureAiFloatShown 重挂浮层 + handleIntent
+     * 处理 EXTRA_GOTO_SLOT 切槽0清空搜索；不在则冷启动走 onCreate，同样挂浮层。
      */
     private fun resetToLocalSearch() {
-        try {
-            val intent = Intent(context, ru.queuejw.lumetro.web.WebConsoleActivity::class.java)
-                .putExtra(ru.queuejw.lumetro.web.WebConsoleActivity.EXTRA_GOTO_SLOT, 0)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            context.startActivity(intent)
-            resetWorkbench()
-        } catch (e: Exception) {
-            Log.e(TAG, "resetToLocalSearch failed, fallback performHome", e)
-            performHome()
+        // v6.97: 优先就地重挂浮层（不启动 Activity、不 moveTaskToBack）——前台应用保持不动，
+        // 浮层盖其上，符合"悬浮窗覆盖任意应用"。仅当 Activity 实例尚未创建（冷启动）才 startActivity。
+        val summoned = try {
+            ru.queuejw.lumetro.web.WebConsoleActivity.summonFloat(0)
+        } catch (e: Exception) { Log.w(TAG, "summonFloat unavailable, fallback cold start", e); false }
+        if (!summoned) {
+            try {
+                val intent = Intent(context, ru.queuejw.lumetro.web.WebConsoleActivity::class.java)
+                    .putExtra(ru.queuejw.lumetro.web.WebConsoleActivity.EXTRA_GOTO_SLOT, 0)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                context.startActivity(intent)
+            } catch (e: Exception) {
+                Log.e(TAG, "resetToLocalSearch cold start failed, stay put", e)
+            }
         }
+        resetWorkbench()
     }
 
     /**
