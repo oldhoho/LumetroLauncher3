@@ -18,6 +18,7 @@
 **验证**：BUILD SUCCESSFUL；`aapt versionCode=273 / versionName=7.35-notif-perm-activation-fix`；签名 SHA-256 前缀 `d1bb29c2`；整包 190,370,466 字节 / MD5 `bb366360b4d8a9c298ce3ee4b7df46f6`。
 **版本号**：272→273。
 **交付**：`/workspace/Lumetro-v7.35-notif-perm-activation-fix.apk`；旧 v7.34 已清理。
+**分享卡**：2026-12-23 19:46 已推送成功（`shared to user-selected app`）。
 
 ## 2026-12-23 19:25 · v7.34-notif-perm-fallback-toolbar-fix（通知授权跳转修复 + 建议区工具条行高统一）
 
