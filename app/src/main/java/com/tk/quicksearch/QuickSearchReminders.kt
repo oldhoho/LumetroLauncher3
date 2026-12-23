@@ -70,11 +70,47 @@ object QuickSearchReminders {
         7 to "July", 8 to "August", 9 to "September", 10 to "October", 11 to "November", 12 to "December",
     )
 
+    /** v7.38: 中文数字（含阿拉伯数字），仅在时间上下文中替换，不误伤「下周三」等。 */
+    private const val NUM = """[零〇一二两三四五六七八九十百千\d]+"""
+
+    private fun parseNumber(s: String): Int? {
+        val t = s.trim()
+        if (t.isEmpty()) return null
+        if (t.all { it.isDigit() }) return t.toIntOrNull()
+        var total = 0
+        var section = 0
+        var cur = 0
+        for (ch in t) {
+            val d = when (ch) {
+                '零', '〇' -> 0
+                '一' -> 1
+                '二', '两' -> 2
+                '三' -> 3
+                '四' -> 4
+                '五' -> 5
+                '六' -> 6
+                '七' -> 7
+                '八' -> 8
+                '九' -> 9
+                else -> -1
+            }
+            if (d >= 0) { cur = d; continue }
+            when (ch) {
+                '十' -> { section += (if (cur == 0) 1 else cur) * 10; cur = 0 }
+                '百' -> { section += (if (cur == 0) 1 else cur) * 100; cur = 0 }
+                '千' -> { total += section + (if (cur == 0) 1 else cur) * 1000; section = 0; cur = 0 }
+                else -> return null
+            }
+        }
+        val n = total + section + cur
+        return if (n > 0 && n <= 10000) n else null
+    }
+
     private val cnRules: List<Pair<Regex, (MatchResult) -> String>> = listOf(
         Regex("""每天|每日""") to { "daily" },
         Regex("""每(?:周|星期)([一二三四五六日天])""") to { "every " + (weekdayMap[it.groupValues[1]] ?: "Monday") },
-        Regex("""每(\d+)\s*(天|日|周|星期|个月|月|年)""") to { m ->
-            val n = m.groupValues[1].toIntOrNull()?.coerceAtLeast(1) ?: 1
+        Regex("""每($NUM)\s*(天|日|周|星期|个月|月|年)""") to { m ->
+            val n = parseNumber(m.groupValues[1])?.coerceAtLeast(1) ?: 1
             "every $n " + when (m.groupValues[2]) {
                 "天", "日" -> "days"
                 "周", "星期" -> "weeks"
@@ -90,36 +126,38 @@ object QuickSearchReminders {
         Regex("""明天""") to { "tomorrow" },
         Regex("""今天""") to { "today" },
         Regex("""昨天""") to { "yesterday" },
-        Regex("""(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]""") to { m ->
-            val mo = m.groupValues[1].toIntOrNull() ?: 1
-            val day = m.groupValues[2].toIntOrNull() ?: 1
+        Regex("""($NUM)\s*月\s*($NUM)\s*[日号]""") to { m ->
+            val mo = parseNumber(m.groupValues[1]) ?: 1
+            val day = parseNumber(m.groupValues[2]) ?: 1
             "${monthMap[mo] ?: "January"} $day"
         },
         Regex("""下?(?:周|星期)([一二三四五六日天])""") to { m ->
             val wd = weekdayMap[m.groupValues[1]] ?: "Monday"
             if (m.value.startsWith("下")) "next $wd" else wd
         },
-        // 上午/下午/晚上 3点(半|15分) / 3:30
-        Regex("""(凌晨|上午|中午|下午|晚上|傍晚)?\s*(\d{1,2})\s*[:：]\s*(\d{1,2})""") to { m ->
+        // 上午/下午/晚上 3点(半|15分) / 3:30，支持中文数字
+        Regex("""(凌晨|上午|中午|下午|晚上|傍晚)?\s*($NUM)\s*[:：]\s*($NUM)""") to { m ->
             val period = m.groupValues[1]
-            var h = m.groupValues[2].toIntOrNull() ?: 0
-            val min = m.groupValues[3].toIntOrNull() ?: 0
+            var h = parseNumber(m.groupValues[2]) ?: 0
+            val min = parseNumber(m.groupValues[3]) ?: 0
             if ((period == "下午" || period == "傍晚") && h < 12) h += 12
             "at ${h.coerceIn(0, 23)}:${min.coerceIn(0, 59).toString().padStart(2, '0')}"
         },
-        Regex("""(凌晨|上午|中午|下午|晚上|傍晚)?\s*(\d{1,2})\s*点(半|(\d{1,2})\s*分?)?""") to { m ->
+        Regex("""(凌晨|上午|中午|下午|晚上|傍晚)?\s*($NUM)\s*点(半|($NUM)\s*分?)?""") to { m ->
             val period = m.groupValues[1]
-            var h = m.groupValues[2].toIntOrNull() ?: 0
+            var h = parseNumber(m.groupValues[2]) ?: 0
             val min = when {
                 m.groupValues[3] == "半" -> 30
-                m.groupValues[4].isNotEmpty() -> m.groupValues[4].toIntOrNull() ?: 0
+                m.groupValues[4].isNotEmpty() -> parseNumber(m.groupValues[4]) ?: 0
                 else -> 0
             }
             if ((period == "下午" || period == "傍晚") && h < 12) h += 12
             "at ${h.coerceIn(0, 23)}:${min.coerceIn(0, 59).toString().padStart(2, '0')}"
         },
-        Regex("""(\d+)\s*(?:个)?(分钟|小时|天|周|星期|个月|月|年)(?:后|之后|以内|内)?""") to { m ->
-            val n = m.groupValues[1].toIntOrNull() ?: 1
+        Regex("""半小时(?:后|之后)?""") to { "in 30 minutes" },
+        Regex("""一刻钟?(?:后|之后)?""") to { "in 15 minutes" },
+        Regex("""($NUM)\s*(?:个)?(分钟|小时|天|周|星期|个月|月|年)(?:后|之后|以内|内)?""") to { m ->
+            val n = parseNumber(m.groupValues[1]) ?: 1
             "in $n " + when (m.groupValues[2]) {
                 "分钟" -> "minutes"
                 "小时" -> "hours"
@@ -157,7 +195,16 @@ object QuickSearchReminders {
         }
         en.append(raw.substring(pos))
         titleCn.append(raw.substring(pos))
-        return en.toString().trim() to titleCn.toString().replace(Regex("""\s+"""), " ").trim()
+        return en.toString().trim() to cleanTitle(titleCn.toString())
+    }
+
+    /** 去掉「提醒我 / 记得 / 帮我」等口语壳，避免把动词当提醒标题。 */
+    private fun cleanTitle(s: String): String {
+        var t = s.replace(Regex("""\s+"""), " ").trim()
+        t = t.replace(Regex("""^(?:请|帮我|麻烦)?\s*(?:记得|别忘了|不要忘了)?\s*"""), "")
+        t = t.replace(Regex("""(?:提醒我一下|提醒我|提醒一下|提醒|一下)$"""), "")
+        t = t.replace(Regex("""^(?:提醒我|提醒|记得|别忘了)\s*"""), "")
+        return t.trim(' ', '，', ',', '。', '：', ':')
     }
 
     @JvmStatic
@@ -165,8 +212,11 @@ object QuickSearchReminders {
         val text = raw.trim()
         if (text.isEmpty()) return null
         val (en, cnTitle) = translate(text) ?: return null
-        val schedule = runCatching { ReminderNaturalLanguageParser.parse(en, now, zoneId) }.getOrNull()
-            ?: return null
+        val enClean = en.replace(Regex("""[\u4e00-\u9fa5]+"""), " ")
+            .replace(Regex("""\s+"""), " ").trim()
+        val schedule = runCatching {
+            ReminderNaturalLanguageParser.parse(enClean.ifEmpty { en }, now, zoneId)
+        }.getOrNull() ?: return null
         val due = schedule.date.atStartOfDay(zoneId)
         val timeMinutes = schedule.time?.let { it.hour * 60 + it.minute }
         val title = cnTitle.ifBlank { schedule.title.ifBlank { "提醒" } }

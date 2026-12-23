@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 275
-        versionName = "7.37-toolbar-history-toast-fix"
+        versionCode = 276
+        versionName = "7.38-dialog-beautify-cn-reminder-notif"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

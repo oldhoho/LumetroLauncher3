@@ -120,13 +120,16 @@ object QuickSearchCustomization {
         }
     }
 
-    /** 命中触发词时返回原始动作，供置顶「最佳匹配」行直达。 */
+    /** v7.38: 命中触发词时返回完整配置，供「快捷直达」行展示绑定目标。 */
     @JvmStatic
-    fun matchTrigger(context: Context, q: String): String? {
+    fun matchTriggerEntry(context: Context, q: String): Trigger? {
         val key = q.trim().lowercase(Locale.ROOT)
         if (key.isEmpty()) return null
-        return listTriggers(context).firstOrNull { t -> key in t.words }?.action
+        return listTriggers(context).firstOrNull { key in it.words }
     }
+
+    @JvmStatic
+    fun matchTrigger(context: Context, q: String): String? = matchTriggerEntry(context, q)?.action
 
     /**
      * 移植自上游 AliasParser.detectPrefixAlias / detectSuffixAlias：

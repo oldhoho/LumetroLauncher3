@@ -450,6 +450,121 @@ public final class SlotPanels {
             WebConsoleActivity.showFloatingDialog(b);
         }
 
+        /** v7.38: 统一深色圆角输入框（书签/笔记/提醒等次级页面）。 */
+        private EditText dialogField(String hint, int size, int minLines, int maxLines, int inputType, String initial) {
+            EditText et = new EditText(c);
+            et.setHint(hint);
+            et.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
+            et.setTextColor(C_TEXT);
+            et.setHintTextColor(0xFF6C6C76);
+            et.setPadding(dp(c, 12), dp(c, 9), dp(c, 12), dp(c, 9));
+            android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+            gd.setColor(C_CARD);
+            gd.setCornerRadius(dp(c, 8));
+            gd.setStroke(dp(c, 1), 0xFF2E2E36);
+            et.setBackground(gd);
+            if (minLines > 0) et.setMinLines(minLines);
+            if (maxLines > 0) et.setMaxLines(maxLines);
+            if (inputType != 0) et.setInputType(inputType);
+            if (initial != null) et.setText(initial);
+            if (minLines > 1) et.setGravity(Gravity.TOP);
+            return et;
+        }
+
+        private TextView dialogButton(String text, int bg, int fg, Runnable onClick) {
+            TextView b = label(c, text, 12, fg);
+            b.setGravity(Gravity.CENTER);
+            b.setSingleLine(true);
+            b.setPadding(dp(c, 14), dp(c, 8), dp(c, 14), dp(c, 8));
+            android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+            gd.setColor(bg);
+            gd.setCornerRadius(dp(c, 8));
+            b.setBackground(gd);
+            b.setOnClickListener(v -> onClick.run());
+            return b;
+        }
+
+        /** v7.38: 深色卡片表单弹窗，复用浮层窗口属性，避免被 AI 浮层遮挡或键盘顶掉。 */
+        private android.app.Dialog styledFormDialog(String title, String subtitle, View form,
+                                                    String okText, Runnable onOk,
+                                                    String cancelText,
+                                                    String neutralText, Runnable onNeutral) {
+            LinearLayout root = new LinearLayout(c);
+            root.setOrientation(LinearLayout.VERTICAL);
+            root.setBackground(cardBg(C_ELEVATED, 14));
+
+            LinearLayout head = new LinearLayout(c);
+            head.setOrientation(LinearLayout.VERTICAL);
+            head.setPadding(dp(c, 18), dp(c, 14), dp(c, 18), dp(c, 10));
+            head.addView(label(c, title, 15, C_TEXT));
+            if (subtitle != null && !subtitle.isEmpty()) {
+                TextView sub = label(c, subtitle, 11, C_SUB);
+                sub.setPadding(0, dp(c, 3), 0, 0);
+                head.addView(sub);
+            }
+            root.addView(head, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            View divider = new View(c);
+            divider.setBackgroundColor(0xFF2A2A32);
+            root.addView(divider, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 1));
+
+            LinearLayout body = new LinearLayout(c);
+            body.setOrientation(LinearLayout.VERTICAL);
+            body.setPadding(dp(c, 14), dp(c, 12), dp(c, 14), dp(c, 10));
+            body.addView(form, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            root.addView(body, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            final android.app.Dialog[] holder = new android.app.Dialog[1];
+            LinearLayout foot = new LinearLayout(c);
+            foot.setOrientation(LinearLayout.HORIZONTAL);
+            foot.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            foot.setPadding(dp(c, 12), dp(c, 4), dp(c, 14), dp(c, 12));
+            if (neutralText != null && onNeutral != null) {
+                foot.addView(dialogButton(neutralText, 0xFF33262A, 0xFFE08A8A, () -> {
+                    onNeutral.run();
+                    holder[0].dismiss();
+                }));
+            }
+            if (cancelText != null) {
+                foot.addView(dialogButton(cancelText, 0xFF2A2A30, C_SUB, () -> holder[0].dismiss()));
+            }
+            if (okText != null && onOk != null) {
+                LinearLayout.LayoutParams okp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                okp.leftMargin = dp(c, 8);
+                foot.addView(dialogButton(okText, C_ACCENT, 0xFFFFFFFF, () -> {
+                    onOk.run();
+                    holder[0].dismiss();
+                }), okp);
+            }
+            root.addView(foot, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            android.app.Dialog d = new android.app.Dialog(c);
+            d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+            d.setContentView(root);
+            android.view.Window w = d.getWindow();
+            if (w != null) {
+                w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+                int maxW = c.getResources().getDisplayMetrics().widthPixels - dp(c, 32);
+                android.view.WindowManager.LayoutParams wp = w.getAttributes();
+                wp.width = Math.min(dp(c, 340), maxW);
+                wp.height = android.view.WindowManager.LayoutParams.WRAP_CONTENT;
+                wp.gravity = Gravity.CENTER;
+                wp.dimAmount = 0.55f;
+                w.setAttributes(wp);
+                w.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            }
+            holder[0] = d;
+            WebConsoleActivity.prepareInputDialog(d);
+            d.show();
+            return d;
+        }
+
         public SearchPanel(Context c, Host host) {
             this.c = c;
             this.host = host;
@@ -2015,7 +2130,7 @@ public final class SlotPanels {
                 "EVENT", "REMINDER", "NOTE", "BOOKMARK", "NOTIF", "FILE", "WEB", "PERM"
         };
         private static final String[] SECTION_TITLES = {
-                "最佳匹配", "搜索历史", "即时工具", "应用", "应用快捷方式", "系统设置", "联系人",
+                "快捷直达", "搜索历史", "即时工具", "应用", "应用快捷方式", "系统设置", "联系人",
                 "日历", "提醒", "笔记", "书签", "通知历史", "文件", "网页搜索", "权限"
         };
         private static final int[] SECTION_COLLAPSED_LIMIT = {1, 5, 3, 8, 3, 3, 3, 4, 4, 4, 4, 4, 6, 2, 2};
@@ -2110,7 +2225,7 @@ public final class SlotPanels {
 
         private static String sectionGlyph(String kind, String title) {
             switch (kind) {
-                case "TOP": return "★";
+                case "TOP": return "达";
                 case "TOOL": return "=";
                 case "APP": return "应";
                 case "SHORTCUT": return "捷";
@@ -2521,23 +2636,13 @@ public final class SlotPanels {
 
         /** v7.33: 为任意结果绑定触发词（逗号分隔，输入即置顶可达）。 */
         private void showTriggerDialog(final String action, final String title) {
-            final EditText input = new EditText(c);
-            input.setHint("触发词，逗号分隔，如：wx,微信");
-            input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            input.setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 8));
-            android.app.AlertDialog d = new android.app.AlertDialog.Builder(c)
-                    .setTitle("设置触发词 · " + title)
-                    .setMessage("在全局搜索框输入触发词，该结果将置顶显示")
-                    .setView(input)
-                    .setPositiveButton("保存", (dlg, which) -> {
+            final EditText input = dialogField("触发词，逗号分隔，如：wx,微信", 13, 1, 1, 0, null);
+            styledFormDialog("设置触发词", title + " · 输入触发词后置顶「快捷直达」",
+                    input, "保存", () -> {
                         com.tk.quicksearch.QuickSearchCustomization.setTrigger(
                                 c, action, title, input.getText().toString());
                         ru.queuejw.lumetro.utils.FloatToast.show(c, "已保存触发词", Toast.LENGTH_SHORT);
-                    })
-                    .setNegativeButton("取消", null)
-                    .create();
-            WebConsoleActivity.prepareInputDialog(d);
-            d.show();
+                    }, "取消", null, null);
         }
 
         /** v7.31: 空输入建议区顶部工具条：书签管理、历史清空、日历授权提示。 */
@@ -2620,29 +2725,19 @@ public final class SlotPanels {
             return wrap;
         }
 
-        /** v7.33: 自然语言新增提醒（上游 ReminderNaturalLanguageParser 中文适配）。 */
+        /** v7.38: 自然语言新增提醒（支持中文数字与「提醒我」口语）。 */
         private void showAddReminderDialog() {
-            final EditText input = new EditText(c);
-            input.setHint("如：明天下午3点 开会 / 洗衣 2小时后 / 每周五 18:30 交周报");
-            input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            input.setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 8));
-            android.app.AlertDialog d = new android.app.AlertDialog.Builder(c)
-                    .setTitle("新增本地提醒")
-                    .setMessage("到点后由系统时钟发本地通知，零模型请求")
-                    .setView(input)
-                    .setPositiveButton("保存", (dlg, which) -> {
+            final EditText input = dialogField("如：十分钟后提醒我 / 明天下午三点 开会", 13, 1, 1, 0, null);
+            styledFormDialog("新增本地提醒", "到点后由系统时钟发本地通知，零模型请求",
+                    input, "保存", () -> {
                         com.tk.quicksearch.QuickSearchReminders.Reminder r =
                                 com.tk.quicksearch.QuickSearchReminders.add(c, input.getText().toString());
                         renderGlobalResults("", activeTab);
                         ru.queuejw.lumetro.utils.FloatToast.show(c,
-                                r == null ? "未识别时间，请试试「明天下午3点 开会」"
+                                r == null ? "未识别时间，请试试「十分钟后提醒我」"
                                         : "已设提醒：" + r.getTitle() + " · " + com.tk.quicksearch.QuickSearchReminders.formatSubtitle(r),
                                 Toast.LENGTH_SHORT);
-                    })
-                    .setNegativeButton("取消", null)
-                    .create();
-            WebConsoleActivity.prepareInputDialog(d);
-            d.show();
+                    }, "取消", null, null);
         }
 
         /** v7.33: 自定义别名（前缀/后缀）与触发词管理。 */
@@ -2659,24 +2754,16 @@ public final class SlotPanels {
         }
 
         private void promptAlias(final boolean suffix) {
-            final EditText input = new EditText(c);
-            input.setHint("代码|目标，如 " + (suffix ? "app|SECTION:APP" : "ggl|ENGINE:Google"));
-            input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            input.setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 8));
-            android.app.AlertDialog d = new android.app.AlertDialog.Builder(c)
-                    .setTitle(suffix ? "新增后缀别名" : "新增前缀别名")
-                    .setMessage("目标可填 SECTION:APP/NOTE/REMINDER 等，或 ENGINE:引擎名")
-                    .setView(input)
-                    .setPositiveButton("保存", (dlg, which) -> {
+            final EditText input = dialogField("代码|目标，如 " + (suffix ? "app|SECTION:APP" : "ggl|ENGINE:Google"),
+                    13, 1, 1, 0, null);
+            styledFormDialog(suffix ? "新增后缀别名" : "新增前缀别名",
+                    "目标可填 SECTION:APP/NOTE/REMINDER 等，或 ENGINE:引擎名",
+                    input, "保存", () -> {
                         String[] parts = input.getText().toString().split("\\|", 2);
                         boolean ok = parts.length == 2 && com.tk.quicksearch.QuickSearchCustomization
                                 .addAlias(c, parts[0], parts[1], suffix);
                         ru.queuejw.lumetro.utils.FloatToast.show(c, ok ? "已保存别名" : "格式应为：代码|目标", Toast.LENGTH_SHORT);
-                    })
-                    .setNegativeButton("取消", null)
-                    .create();
-            WebConsoleActivity.prepareInputDialog(d);
-            d.show();
+                    }, "取消", null, null);
         }
 
         private void showCustomizationList() {
@@ -2706,74 +2793,52 @@ public final class SlotPanels {
                     }));
         }
 
-        /** v7.32: 新建（noteId<0）或编辑（noteId>=0）本地笔记。 */
+        /** v7.38: 新建（noteId<0）或编辑（noteId>=0）本地笔记，统一深色卡片样式。 */
         private void showAddNoteDialog(final long noteId) {
             final com.tk.quicksearch.QuickSearchNotes.Note existing =
                     noteId >= 0 ? com.tk.quicksearch.QuickSearchNotes.get(c, noteId) : null;
             if (noteId >= 0 && existing == null) return;
             LinearLayout form = new LinearLayout(c);
             form.setOrientation(LinearLayout.VERTICAL);
-            form.setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 4));
-            final EditText titleInput = new EditText(c);
-            titleInput.setHint("标题");
-            titleInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            if (existing != null) titleInput.setText(existing.getTitle());
-            final EditText bodyInput = new EditText(c);
-            bodyInput.setHint("笔记内容…");
-            bodyInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            bodyInput.setMinLines(5);
-            bodyInput.setMaxLines(10);
-            bodyInput.setGravity(Gravity.TOP);
-            if (existing != null) bodyInput.setText(existing.getContent());
+            final EditText titleInput = dialogField("标题", 14, 1, 1, 0,
+                    existing == null ? null : existing.getTitle());
+            final EditText bodyInput = dialogField("笔记内容…", 13, 5, 10, 0,
+                    existing == null ? null : existing.getContent());
             LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            fp.topMargin = dp(c, 6);
-            form.addView(titleInput, fp);
+            fp.topMargin = dp(c, 8);
+            form.addView(titleInput);
             form.addView(bodyInput, fp);
-            android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(c)
-                    .setTitle(existing == null ? "新增笔记" : "编辑笔记")
-                    .setView(form)
-                    .setPositiveButton("保存", (dlg, which) -> {
+            styledFormDialog(existing == null ? "新增笔记" : "编辑笔记",
+                    "保存在本机，搜标题或正文即可找到",
+                    form, "保存", () -> {
                         String t = titleInput.getText().toString();
                         String body = bodyInput.getText().toString();
                         if (existing == null) com.tk.quicksearch.QuickSearchNotes.add(c, t, body);
                         else com.tk.quicksearch.QuickSearchNotes.update(c, noteId, t, body);
                         renderGlobalResults(lastGlobalQuery, activeTab);
                         ru.queuejw.lumetro.utils.FloatToast.show(c, "已保存笔记", Toast.LENGTH_SHORT);
-                    })
-                    .setNegativeButton("取消", null);
-            if (existing != null) {
-                b.setNeutralButton("删除", (dlg, which) -> {
-                    com.tk.quicksearch.QuickSearchNotes.remove(c, noteId);
-                    renderGlobalResults(lastGlobalQuery, activeTab);
-                    ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除笔记", Toast.LENGTH_SHORT);
-                });
-            }
-            android.app.AlertDialog d = b.create();
-            WebConsoleActivity.prepareInputDialog(d);
-            d.show();
+                    }, "取消",
+                    existing == null ? null : "删除", existing == null ? null : () -> {
+                        com.tk.quicksearch.QuickSearchNotes.remove(c, noteId);
+                        renderGlobalResults(lastGlobalQuery, activeTab);
+                        ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除笔记", Toast.LENGTH_SHORT);
+                    });
         }
 
         private void showAddBookmarkDialog() {
             LinearLayout form = new LinearLayout(c);
             form.setOrientation(LinearLayout.VERTICAL);
-            form.setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 4));
-            final EditText nameInput = new EditText(c);
-            nameInput.setHint("名称（留空取域名）");
-            nameInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            final EditText urlInput = new EditText(c);
-            urlInput.setHint("网址，如 https://example.com");
-            urlInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            urlInput.setInputType(android.text.InputType.TYPE_TEXT_VARIATION_URI);
+            final EditText nameInput = dialogField("名称（留空取域名）", 13, 1, 1, 0, null);
+            final EditText urlInput = dialogField("网址，如 https://example.com", 13, 1, 1,
+                    android.text.InputType.TYPE_TEXT_VARIATION_URI, null);
             LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            fp.topMargin = dp(c, 6);
-            form.addView(nameInput, fp);
+            fp.topMargin = dp(c, 8);
+            form.addView(nameInput);
             form.addView(urlInput, fp);
-            android.app.AlertDialog d = new android.app.AlertDialog.Builder(c)
-                    .setTitle("新增书签")
-                    .setView(form)
-                    .setPositiveButton("保存", (dlg, which) -> {
+            styledFormDialog("新增书签", "收藏常用网页，全局检索直达",
+                    form, "保存", () -> {
                         if (com.tk.quicksearch.QuickSearchBookmarks.add(c,
                                 nameInput.getText().toString(), urlInput.getText().toString())) {
                             renderGlobalResults("", activeTab);
@@ -2781,42 +2846,27 @@ public final class SlotPanels {
                         } else {
                             ru.queuejw.lumetro.utils.FloatToast.show(c, "网址无效", Toast.LENGTH_SHORT);
                         }
-                    })
-                    .setNegativeButton("取消", null)
-                    .create();
-            WebConsoleActivity.prepareInputDialog(d);
-            d.show();
+                    }, "取消", null, null);
         }
 
         private void showImportBookmarksDialog() {
             LinearLayout form = new LinearLayout(c);
             form.setOrientation(LinearLayout.VERTICAL);
-            form.setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 4));
             TextView tip = label(c, "粘贴浏览器导出的书签 HTML（Netscape 格式），自动去重", 11, C_SUB);
             form.addView(tip);
-            final EditText htmlInput = new EditText(c);
-            htmlInput.setHint("<DT><A HREF=\"https://...\">标题</A>");
-            htmlInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            htmlInput.setMinLines(4);
-            htmlInput.setMaxLines(8);
+            final EditText htmlInput = dialogField("<DT><A HREF=\"https://...\">标题</A>", 12, 4, 8, 0, null);
             LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            hp.topMargin = dp(c, 6);
+            hp.topMargin = dp(c, 8);
             form.addView(htmlInput, hp);
-            android.app.AlertDialog d = new android.app.AlertDialog.Builder(c)
-                    .setTitle("导入书签 HTML")
-                    .setView(form)
-                    .setPositiveButton("导入", (dlg, which) -> {
+            styledFormDialog("导入书签 HTML", "支持 Chrome / Edge / Firefox 导出的书签文件",
+                    form, "导入", () -> {
                         int n = com.tk.quicksearch.QuickSearchBookmarks.importHtml(c,
                                 htmlInput.getText().toString());
                         renderGlobalResults("", activeTab);
                         ru.queuejw.lumetro.utils.FloatToast.show(c, n > 0 ? "已解析 " + n + " 条书签" : "未解析到有效书签",
                                 Toast.LENGTH_SHORT);
-                    })
-                    .setNegativeButton("取消", null)
-                    .create();
-            WebConsoleActivity.prepareInputDialog(d);
-            d.show();
+                    }, "取消", null, null);
         }
 
         private void showGlobalSyntaxDialog() {
@@ -2827,7 +2877,7 @@ public final class SlotPanels {
                             + "文件名关键词：合同 / IMG_2026 / 1（单字符可用）\n"
                             + "扩展名过滤：ext:pdf / ext:jpg 合同\n"
                             + "点结果打开文件，长按复制路径；点分类标题可折叠/展开"
-                            : "全局检索：最佳匹配/应用/快捷/设置/联系人/日历/提醒/笔记/书签/通知/工具/网页\n"
+                            : "全局检索：应用/快捷/设置/联系人/日历/提醒/笔记/书签/通知/工具/网页\n"
                             + "应用以 4 列图标网格展示；缩写：yt → YouTube\n"
                             + "31 引擎别名：g/ggl 谷歌 · yt/ytb · b/bng 必应 · ddg · bd 百度 · cgpt · gmi · ppx · gpl · mps · wki 维基 · tr 翻译 等\n"
                             + "中文计算：100乘25加30 / 80的20% / 80打8折\n"
@@ -2835,9 +2885,9 @@ public final class SlotPanels {
                             + "日期时间：3天前 / 2025年3月2日到2026年1月1日 / 9点到17点30\n"
                             + "闹钟计时：7:30 / 25分钟（点按打开系统时钟）\n"
                             + "天气/世界时钟/颜色：北京天气 / 东京时间 / #4BB58C\n"
-                            + "自然语言提醒：明天下午3点 开会 / 洗衣 2小时后 / 每周五 18:30 交周报\n"
-                            + "通知历史：授权后搜已收通知正文；长按联系人可用 WhatsApp/Telegram/Signal/Meet\n"
-                            + "别名与触发词：前缀 app/note/remind，空输入工具条管理；长按任意结果设触发词\n"
+                            + "自然语言提醒：十分钟后提醒我 / 明天下午三点 开会 / 洗衣 两小时后\n"
+                            + "通知历史：授权后搜已收通知正文，空输入可见最近通知；长按联系人可用通讯应用\n"
+                            + "别名与触发词：前缀 app/note/remind；长按结果设触发词，输入即「快捷直达」\n"
                             + "空输入工具条：＋书签 / ＋笔记 / ＋提醒 / 导入导出HTML / 清空历史 / 别名触发 / 清通知史\n"
                             + "文件请切到「文件」标签；点分类标题可折叠/展开")
                     .setPositiveButton("知道了", null));

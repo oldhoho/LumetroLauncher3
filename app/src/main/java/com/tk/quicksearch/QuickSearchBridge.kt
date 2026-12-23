@@ -168,14 +168,11 @@ object QuickSearchBridge {
             val section = aliasTarget.substring(8)
             result = result.filter { it.kind == section }
         }
-        // v7.33: Top Matches / 触发词直达：最高分结果置顶为强调卡
-        val triggerAction = QuickSearchCustomization.matchTrigger(context, q)
-        val topRow = if (triggerAction != null) {
-            Row("TOP", "触发词直达 · $q", "点按打开已绑定的结果", "trigger:$triggerAction", 100000)
-        } else {
-            result.firstOrNull { it.kind != "HISTORY" && !it.action.startsWith("copy:") }?.let {
-                Row("TOP", "最佳匹配 · ${it.title}", it.subtitle, it.action, 99999)
-            }
+        // v7.38: 取消无依据的「最佳匹配」重复卡；仅用户主动设的触发词才置顶为「快捷直达」
+        val trigger = QuickSearchCustomization.matchTriggerEntry(context, q)
+        val topRow = trigger?.let {
+            val target = it.title.ifBlank { "已绑定结果" }
+            Row("TOP", "快捷直达 · $target", "触发词「$q」· 点按直达", "trigger:${it.action}", 100000)
         }
         return if (topRow != null) listOf(topRow) + result else result
     }
@@ -202,7 +199,13 @@ object QuickSearchBridge {
             for (r in QuickSearchReminders.suggestions(context, 4)) {
                 out.add(Row("REMINDER", r.title, QuickSearchReminders.formatSubtitle(r), "reminder:${r.id}", 0))
             }
-            // v7.36: 不再因通知使用权判定差异弹授权提示条；监听服务静默工作，用户可自行在系统设置开启。
+            // v7.38: 空输入建议区直接展示最近捕获的通知，便于确认监听服务是否工作
+            for (e in QuickSearchNotificationHistory.suggestions(context, 3)) {
+                out.add(Row(
+                    "NOTIF", e.title.ifBlank { e.text.take(40) },
+                    QuickSearchNotificationHistory.formatSubtitle(e), "notif:${e.postTime}", 0,
+                ))
+            }
         }
         return out
     }

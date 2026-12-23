@@ -1,5 +1,25 @@
 # 工作日志
 
+## 2026-12-23 21:52 · v7.38-dialog-beautify-cn-reminder-notif（次级页面美化 + 中文数字提醒 + 通知可见性 + 最佳匹配逻辑重塑）
+
+**用户诉求**：「美化一下书签笔记这种次级页面。提醒中我希望支持中文数字，比如十分钟后提醒我。通知似乎看不到，你检查一下。最佳匹配是什么逻辑？在中文语境里似乎不能让人理解。」
+
+**四项改动**：
+1. **次级表单弹窗美化**：`SlotPanels.SearchPanel` 新增 `dialogField()` / `dialogButton()` / `styledFormDialog()` —— 深色圆角卡片（`C_ELEVATED` 底 + 14dp 圆角 + 标题/副标题/分隔线 + 圆角描边输入框 + 底部胶囊按钮栏，取消/中性/保存分级配色），复用 `WebConsoleActivity.prepareInputDialog(d)` 保持 1003 挂靠层级与键盘避让。改造 6 个表单：新增/编辑笔记、新增书签、导入书签 HTML、新增提醒、设置触发词、新增别名。
+2. **中文数字提醒**：`QuickSearchReminders` 新增 `NUM` 中文数字正则（零〇一二两三四五六七八九十百千+阿拉伯数字）与 `parseNumber()`（十/十一/二十/二十三/一百二十/两等），把 `cnRules` 全部 `\d+` 规则替换为中文数字兼容；新增「半小时 / 一刻钟」相对时长；新增 `cleanTitle()` 去掉「提醒我 / 提醒一下 / 记得 / 帮我」口语壳，且送入上游解析器前剥离中文残留避免误当英文标题。
+3. **通知历史可见性**：`QuickSearchNotifListener` 补 `onListenerConnected()` 用 `activeNotifications` 补录已授权时状态栏现存通知，并加 `bound` 静态标记、`onNotificationPosted` 失败记录 `lastRecordError`；`QuickSearchNotificationHistory` 补 `EXTRA_SUMMARY_TEXT` / `android.title.big` 字段回退、`count()` / `suggestions()`；`QuickSearchBridge.querySuggestions()` 空输入建议区直接展示最近 3 条 NOTIF，用户打开全局 tab 即可确认通知是否捕获。
+4. **「最佳匹配」逻辑重塑**：原逻辑是「按 score 排序取第一条（排除 HISTORY / copy:）复制成 TOP 强调卡」，与下方分组重复且中文语义费解。现取消默认「最佳匹配」卡，仅当用户长按绑定触发词后出现「快捷直达」分区，行标题 `快捷直达 · <绑定目标>`、副标题 `触发词「q」· 点按直达`；`QuickSearchCustomization.matchTriggerEntry()` 返回完整 Trigger 以展示目标；分区标题「最佳匹配」→「快捷直达」、glyph「★」→「达」，帮助文案同步更新。
+
+**逻辑实证（编译产物 JVM 直跑 12 例）**：
+- `十分钟后提醒我 → 提醒 | 今天 22:02`、`二十分钟后提醒我一下 → 今天 22:12`、`两小时后洗衣 → 洗衣 | 今天 23:52`、`半小时后提醒我 → 今天 22:22`、`一刻钟后喝水 → 今天 22:07`；
+- `明天下午三点 开会 → 开会 | 明天 15:00`、`后天上午九点半 复诊 → 后天 9:30`、`十点十五分 例会 → 10:15`、`每周五 18:30 交周报 → 重复`、`普通搜索词 → NULL`。
+
+**红线/缓存**：`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 源码与包内一致；零模型 token。
+
+**验证**：BUILD SUCCESSFUL；`aapt versionCode=276 / versionName=7.38-dialog-beautify-cn-reminder-notif`；签名 SHA-256 前缀 `d1bb29c2`；整包 190,372,446 字节 / MD5 `f5e233f1e6f99782c52cdb4e636bb4eb`。
+**版本号**：275→276。
+**交付**：`/workspace/Lumetro-v7.38-dialog-beautify-cn-reminder-notif.apk`；旧 v7.37 已清理。
+
 ## 2026-12-23 21:04 · v7.37-toolbar-history-toast-fix（工具条第二行消失 + 历史点按误弹「无法打开」+ 授权历史残留）
 
 **用户反馈**：附两张实机截图——系统「设备和应用通知」里 Lumetro 已「允许」，但底部仍弹「无法打开：开启通知使用权（通知历史检索）」；全局 tab 空输入只见「搜索历史 · 1」里的旧授权记录，工具条只显示第一行「＋书签 / ＋笔记 / ＋提醒 / 导入HTML」。

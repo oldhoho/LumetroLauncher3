@@ -55,6 +55,15 @@ object QuickSearchNotificationHistory {
     @JvmStatic
     var lastOpenHint: String? = null
 
+    @JvmStatic
+    var lastRecordError: String? = null
+
+    @JvmStatic
+    fun count(context: Context): Int = list(context).size
+
+    @JvmStatic
+    fun suggestions(context: Context, limit: Int = 3): List<Entry> = list(context).take(limit.coerceIn(1, 10))
+
     /**
      * v7.34: 部分机型/ROM 不支持 ACTION_NOTIFICATION_LISTENER_SETTINGS，
      * 逐级回退到应用通知设置 / 应用详情，并给出明确引导，不再静默失败。
@@ -132,9 +141,11 @@ object QuickSearchNotificationHistory {
         if (pkg == context.packageName) return
         val extras = sbn.notification?.extras ?: return
         val title = (extras.getCharSequence(android.app.Notification.EXTRA_TITLE)
-            ?: extras.getCharSequence(android.app.Notification.EXTRA_CONVERSATION_TITLE))?.toString().orEmpty()
+            ?: extras.getCharSequence(android.app.Notification.EXTRA_CONVERSATION_TITLE)
+            ?: extras.getCharSequence("android.title.big"))?.toString().orEmpty()
         val text = (extras.getCharSequence(android.app.Notification.EXTRA_BIG_TEXT)
-            ?: extras.getCharSequence(android.app.Notification.EXTRA_TEXT))?.toString().orEmpty()
+            ?: extras.getCharSequence(android.app.Notification.EXTRA_TEXT)
+            ?: extras.getCharSequence(android.app.Notification.EXTRA_SUMMARY_TEXT))?.toString().orEmpty()
         if (title.isBlank() && text.isBlank()) return
         val appName = runCatching {
             val pm = context.packageManager
@@ -186,7 +197,30 @@ object QuickSearchNotificationHistory {
 
 /** 共享通知监听服务：捕获通知正文供「全局」tab 检索，只写本地 SP，不上传、不发模型。 */
 class QuickSearchNotifListener : android.service.notification.NotificationListenerService() {
+    companion object {
+        /** v7.38: 服务实际绑定标记（区别于系统设置里的开关读数）。 */
+        @Volatile
+        @JvmStatic
+        var bound: Boolean = false
+    }
+
+    override fun onListenerConnected() {
+        bound = true
+        // 绑定成功时补录状态栏当前活跃通知，避免授权前的通知完全空白
+        runCatching {
+            for (sbn in activeNotifications) {
+                QuickSearchNotificationHistory.record(applicationContext, sbn)
+            }
+        }
+    }
+
+    override fun onListenerDisconnected() {
+        bound = false
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        bound = true
         runCatching { QuickSearchNotificationHistory.record(applicationContext, sbn) }
+            .onFailure { QuickSearchNotificationHistory.lastRecordError = it.message?.take(80) }
     }
 }
