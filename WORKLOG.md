@@ -1,5 +1,20 @@
 # 工作日志
 
+## 2026-12-23 21:04 · v7.37-toolbar-history-toast-fix（工具条第二行消失 + 历史点按误弹「无法打开」+ 授权历史残留）
+
+**用户反馈**：附两张实机截图——系统「设备和应用通知」里 Lumetro 已「允许」，但底部仍弹「无法打开：开启通知使用权（通知历史检索）」；全局 tab 空输入只见「搜索历史 · 1」里的旧授权记录，工具条只显示第一行「＋书签 / ＋笔记 / ＋提醒 / 导入HTML」。
+
+**三处根因与修复**：
+1. **工具条第二行被挤出**：`buildSuggestionsHeader()` 的 `bar` 自 v7.33 起是 `HORIZONTAL`，却往里加两个 `MATCH_PARENT` 宽的 `line`，第二行被挤到容器右侧外不可见（也是此前「＋书签那一行高度异常」的真正根源）。改 `bar.setOrientation(LinearLayout.VERTICAL)` + `Gravity.CENTER_HORIZONTAL`，两行 8 项现在真正上下排列。
+2. **HISTORY 行成功却误弹失败**：`activateRow()` 原写法 `if (ok && !"HISTORY".equals(kind)) recordOpened(...) else Toast("无法打开：...")` —— 点历史行且 `execute` 成功时进了 else，导致明明打开了系统授权页却提示「无法打开」。改为先判 `!ok` 才弹失败，成功时仅非 HISTORY 行记打开。
+3. **授权历史残留**：`QuickSearchHistory` 的 `recentOpened()` / `recordOpened()` 过滤 `notifperm` / `notifclear` 无冒号授权动作，旧记录自动隐藏，避免点历史复活授权提示。
+
+**红线/缓存**：`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 源码与包内一致；零模型 token。
+
+**验证**：BUILD SUCCESSFUL；`aapt versionCode=275 / versionName=7.37-toolbar-history-toast-fix`；签名 SHA-256 前缀 `d1bb29c2`；整包 190,370,690 字节 / MD5 `faec8ab175ce8e5a67bb5b34c881a2bb`。
+**版本号**：274→275。
+**交付**：`/workspace/Lumetro-v7.37-toolbar-history-toast-fix.apk`；旧 v7.36 已清理。
+
 ## 2026-12-23 20:58 · v7.36-silent-notif-error-only-log（去除通知授权误报 + 外部日志仅留崩溃/错误）
 
 **用户反馈**：「权限全给了，还是提示通知授权。另外，输出到外部的日志如果不重要就关闭吧，只保留崩溃或错误日志就好」

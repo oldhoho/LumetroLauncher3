@@ -16,6 +16,8 @@ object QuickSearchHistory {
     private const val MAX_QUERIES = 15
     private const val MAX_OPENED = 30
     private val writeLock = Any()
+    // v7.37: 授权类无冒号动作不再写入/回显「最近打开」，避免旧授权条目复活误导用户
+    private val excludedActions = setOf("notifperm", "notifclear")
 
     data class OpenedEntry(
         val title: String,
@@ -76,7 +78,7 @@ object QuickSearchHistory {
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
                 val action = o.optString("action").orEmpty()
-                if (action.isEmpty()) continue
+                if (action.isEmpty() || action in excludedActions) continue
                 out.add(OpenedEntry(
                     title = o.optString("title").orEmpty(),
                     subtitle = o.optString("subtitle").orEmpty(),
@@ -90,7 +92,8 @@ object QuickSearchHistory {
 
     @JvmStatic
     fun recordOpened(context: Context, title: String, subtitle: String, action: String, kind: String) {
-        if (action.isEmpty() || action.startsWith("copy:") || action.startsWith("history:")) return
+        if (action.isEmpty() || action in excludedActions ||
+            action.startsWith("copy:") || action.startsWith("history:")) return
         synchronized(writeLock) {
             val items = recentOpened(context).toMutableList()
             items.removeAll { it.action == action }

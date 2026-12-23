@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 274
-        versionName = "7.36-silent-notif-error-only-log"
+        versionCode = 275
+        versionName = "7.37-toolbar-history-toast-fix"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

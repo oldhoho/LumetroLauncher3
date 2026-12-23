@@ -2361,13 +2361,17 @@ public final class SlotPanels {
             // 否则新开的界面会被常驻浮层盖住；与快捷键点击行为一致。
             try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
             boolean ok = com.tk.quicksearch.QuickSearchBridge.execute(c, action);
-            String err = com.tk.quicksearch.QuickSearchBridge.getLastError();
-            if (ok && !"HISTORY".equals(r.getKind())) com.tk.quicksearch.QuickSearchHistory.recordOpened(
-                    c, r.getTitle(), r.getSubtitle(), action, r.getKind());
-            else ru.queuejw.lumetro.utils.FloatToast.show(c,
-                    "无法打开：" + r.getTitle()
-                            + (err == null || err.isEmpty() ? "" : "（" + err + "）"),
-                    Toast.LENGTH_SHORT);
+            // v7.37: HISTORY 行执行成功不记打开，但也绝不能落进 else 误弹「无法打开」
+            if (!ok) {
+                String err = com.tk.quicksearch.QuickSearchBridge.getLastError();
+                ru.queuejw.lumetro.utils.FloatToast.show(c,
+                        "无法打开：" + r.getTitle()
+                                + (err == null || err.isEmpty() ? "" : "（" + err + "）"),
+                        Toast.LENGTH_SHORT);
+            } else if (!"HISTORY".equals(r.getKind())) {
+                com.tk.quicksearch.QuickSearchHistory.recordOpened(
+                        c, r.getTitle(), r.getSubtitle(), action, r.getKind());
+            }
         }
 
         /** v7.33: 动态长按菜单——联系人多动作、提醒/通知管理、触发词绑定。 */
@@ -2541,8 +2545,8 @@ public final class SlotPanels {
             LinearLayout wrap = new LinearLayout(c);
             wrap.setOrientation(LinearLayout.VERTICAL);
             LinearLayout bar = new LinearLayout(c);
-            bar.setOrientation(LinearLayout.HORIZONTAL);
-            bar.setGravity(Gravity.CENTER_VERTICAL);
+            bar.setOrientation(LinearLayout.VERTICAL); // v7.37: 两行必须纵向排列，HORIZONTAL 会把第二行挤出容器
+            bar.setGravity(Gravity.CENTER_HORIZONTAL);
             bar.setPadding(dp(c, 8), dp(c, 5), dp(c, 8), dp(c, 5));
             bar.setBackground(cardBg(C_CARD, 8));
             LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
