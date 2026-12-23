@@ -13,6 +13,7 @@
 **验证**：BUILD SUCCESSFUL；`aapt versionCode=274 / versionName=7.36-silent-notif-error-only-log`；签名 SHA-256 前缀 `d1bb29c2`；整包 190,371,026 字节 / MD5 `8b03128b8e0b02275079bcef3c7f426a`。
 **版本号**：273→274。
 **交付**：`/workspace/Lumetro-v7.36-silent-notif-error-only-log.apk`；旧 v7.35 已清理。
+**分享卡**：2026-12-23 20:59 已推送成功（`shared to user-selected app`）。
 
 ## 2026-12-23 19:45 · v7.35-notif-perm-activation-fix（通知使用权判定与激活链路修复）
 
