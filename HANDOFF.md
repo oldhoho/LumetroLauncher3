@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-23 10:51**，当前版本 **v7.24-pinpoint-global-tab / versionCode 262**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.24 已构建（Pinpoint 全局检索 tab 最小可验版），分享卡状态见 §11**；**GitHub 已推送到 `72b8bc3`（v7.02–v7.23 全部入库），v7.24 尚未 commit/push**。
+> 最后更新：**2026-12-23 08:24**，当前版本 **v7.23-slot-own-web-bg / versionCode 261**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 分享卡已推送成功并补记 WORKLOG**；**GitHub 已推送到 `c4557d2`（含 v7.02–v7.23 全部 45 文件）**，用户提供的经典 PAT 推送一次成功，远端 main 与本地一致。
 
 ---
 
@@ -11,20 +11,18 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.24，已构建）
+### 当前交付状态（v7.23，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.24-pinpoint-global-tab.apk` |
-| 大小 / MD5 | 190,854,779 字节 / `2485fa7d4e8b011ac257d9f85eaf5506` |
-| 版本 | versionCode 262 / `7.24-pinpoint-global-tab` |
-| 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
+| APK | `/workspace/Lumetro-v7.23-slot-own-web-bg.apk` |
+| 大小 / MD5 | 190,109,082 字节 / `6b21af2047de89a3d5f709f0a5da36c2` |
+| 版本 | versionCode 261 / `7.23-slot-own-web-bg` |
+| 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.22 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | v7.24 见 §11 推送结果；v7.23 于 2026-12-23 08:15 推送成功 |
-| 旧包 | v7.23 及更早 `/workspace/*.apk` 已归档清理，只留 v7.24 |
-| WORKLOG | 已记录到 v7.24 |
-
-- **v7.24 Pinpoint「全局」tab（GPLv3，原作者 yyzmiao）**：`com.pocketeverything.app` 包下 21 文件 / 7,944 行核心引擎 + AIDL + `PinpointBridge.kt`；`SlotPanels.SearchPanel.onTab(1)` 从占位改为原生检索 UI（Everything 语法、FTS5 中文正文、普通/Shizuku 模式、结果打开/复制路径），弃 Compose / libsu / WorkManager / PDFBox；缓存红线零改动。构建须带 `KEYSTORE_FILE=/root/.android/debug.keystore KEYSTORE_PASSWORD=android KEY_ALIAS=androiddebugkey KEY_PASSWORD=android`。「文件」tab（WizTreeEngine）与 PDF 正文解析留待下一轮。
+| 分享卡 | 2026-12-23 08:15 推送成功（`shared to user-selected app`） |
+| 旧包 | v7.22 及更早 `/workspace/*.apk` 已归档清理，只留 v7.23 |
+| WORKLOG | 已记录到 v7.23 |
 
 ### v7.23 关键实现要点
 - **两槽各自侧边栏背景 DIY**：`chat.html` / `normal.html` 侧边栏「设置 → 本槽背景」独立颜色 + 不透明度，localStorage `cx.slotBg.chat` / `cx.slotBg.normal`，前端 `<style id="cx-slot-bg">` 单层背景；原生 `NativeBridge.setSlotWebBg` 同步，槽 1/3 有独立设置时原生不再注入 `lumetro-panel-alpha` 且 `consoleRootView` 让出，仅当前 `slotContainers[activeSlot]` 提供单层背景；点「跟随全局」回退 v7.22 逻辑。
