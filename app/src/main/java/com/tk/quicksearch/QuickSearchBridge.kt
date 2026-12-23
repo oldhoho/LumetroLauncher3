@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.provider.CalendarContract
 import android.provider.MediaStore
 import android.provider.Settings
 import com.tk.quicksearch.search.apps.AppSearchAlgorithm
@@ -29,7 +30,7 @@ import java.util.concurrent.ConcurrentHashMap
 object QuickSearchBridge {
 
     data class Row(
-        val kind: String,   // TOOL / APP / FILE / WEB / SETTING / CONTACT / SHORTCUT / PERM
+        val kind: String,   // TOOL / APP / FILE / WEB / SETTING / CONTACT / SHORTCUT / PERM / EVENT / BOOKMARK / HISTORY
         val title: String,
         val subtitle: String,
         val action: String, // payload for execute()
@@ -104,7 +105,55 @@ object QuickSearchBridge {
         // 6) 网页搜索引擎 alias（g / ddg / bing / bd / yt）
         runCatching { out.addAll(QuickSearchSources.searchEngines(q)) }
 
+        // 7) v7.31: 日历事件（ContentResolver Instances，纯本地）
+        runCatching {
+            for (e in QuickSearchCalendar.query(context, q, 8)) {
+                val sub = QuickSearchCalendar.formatSubtitle(context, e)
+                out.add(Row("EVENT", e.title, sub, "calendar:${e.eventId}", 260))
+            }
+        }
+
+        // 8) v7.31: 本地书签（SharedPreferences + 上游 URL/HTML 解析）
+        runCatching {
+            for (b in QuickSearchBookmarks.query(context, q, 8)) {
+                val host = com.tk.quicksearch.search.data.bookmarks.BookmarkUrls.displayHost(b.url)
+                out.add(Row("BOOKMARK", b.name, host, "bookmark:${b.url}", 250))
+            }
+        }
+
+        // 9) v7.31: 搜索历史（查询词 + 最近打开结果）
+        runCatching {
+            for (h in QuickSearchHistory.matchQueries(context, q, 5)) {
+                out.add(Row("HISTORY", h, "历史搜索 · 点按重新检索", "history:$h", 9800))
+            }
+            val ql = q.lowercase(Locale.ROOT)
+            for (e in QuickSearchHistory.recentOpened(context, 30)) {
+                if (!e.title.lowercase(Locale.ROOT).contains(ql) &&
+                    !e.subtitle.lowercase(Locale.ROOT).contains(ql)) continue
+                out.add(Row("HISTORY", e.title, "最近打开 · " + e.subtitle, e.action, 180))
+            }
+        }
+
         return out.sortedByDescending { it.score }
+    }
+
+    /** v7.31: 「全局」tab 空输入时的建议区：搜索历史 + 最近打开 + 常用书签。 */
+    @JvmStatic
+    fun querySuggestions(context: Context, limit: Int = 12): List<Row> {
+        val out = ArrayList<Row>()
+        runCatching {
+            for (h in QuickSearchHistory.recentQueries(context, 5)) {
+                out.add(Row("HISTORY", h, "历史搜索", "history:$h", 0))
+            }
+            for (e in QuickSearchHistory.recentOpened(context, 5)) {
+                out.add(Row("HISTORY", e.title, "最近打开 · " + e.subtitle, e.action, 0))
+            }
+            for (b in QuickSearchBookmarks.list(context).take(limit.coerceIn(1, 30))) {
+                val host = com.tk.quicksearch.search.data.bookmarks.BookmarkUrls.displayHost(b.url)
+                out.add(Row("BOOKMARK", b.name, host, "bookmark:${b.url}", 0))
+            }
+        }
+        return out
     }
 
     /** v7.28: 「文件」tab 独立检索（MediaStore 候选 + Quick Search 文件排序）。 */
@@ -485,6 +534,36 @@ object QuickSearchBridge {
                         lastError = "无可用时钟应用"
                         return false
                     }
+                    true
+                }
+                "calendar" -> {
+                    val eventId = payload.toLongOrNull()
+                    if (eventId == null) {
+                        lastError = "事件 ID 无效"
+                        return false
+                    }
+                    val intent = Intent(Intent.ACTION_VIEW,
+                        ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)).apply {
+                        type = "vnd.android.cursor.item/event"
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                    true
+                }
+                "bookmark" -> {
+                    if (!com.tk.quicksearch.search.data.bookmarks.BookmarkUrls.isWebUrl(payload)) {
+                        lastError = "书签链接无效"
+                        return false
+                    }
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(payload)).apply {
+                        addCategory(Intent.CATEGORY_BROWSABLE)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                    true
+                }
+                "history" -> {
+                    // 由 SlotPanels 拦截回填输入框；此处仅兜底。
                     true
                 }
                 else -> {

@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 268
-        versionName = "7.30-datetime-alarm-tools"
+        versionCode = 269
+        versionName = "7.31-calendar-bookmarks-history"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

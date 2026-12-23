@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-23 16:12**，当前版本 **v7.30-datetime-alarm-tools / versionCode 268**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.30；**GitHub 远端停在 `72b8bc3`（v7.23）**，v7.25–v7.30 本地已提交待推送。
+> 最后更新：**2026-12-23 16:40**，当前版本 **v7.31-calendar-bookmarks-history / versionCode 269**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.31；**GitHub 远端停在 `72b8bc3`（v7.23）**，v7.25–v7.31 本地已提交待推送。
 
 ---
 
@@ -11,18 +11,25 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.30，已构建）
+### 当前交付状态（v7.31，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.30-datetime-alarm-tools.apk` |
-| 大小 / MD5 | 190,319,314 字节 / `e7b061f99a2a0f0ba82d0d4147893684` |
-| 版本 | versionCode 268 / `7.30-datetime-alarm-tools` |
+| APK | `/workspace/Lumetro-v7.31-calendar-bookmarks-history.apk` |
+| 大小 / MD5 | 190,329,534 字节 / `3387b1e4335f7fc22ce74a9272021305` |
+| 版本 | versionCode 269 / `7.31-calendar-bookmarks-history` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | v7.29 分享卡 15:33 已推送成功；v7.30 尚未推分享卡 |
-| 旧包 | v7.29 及更早 `/workspace/*.apk` 已归档清理，只留 v7.30 |
-| WORKLOG | 已记录到 v7.30 |
+| 分享卡 | v7.29 分享卡 15:33 已推送成功；v7.30/v7.31 尚未推分享卡 |
+| 旧包 | v7.30 及更早 `/workspace/*.apk` 已归档清理，只留 v7.31 |
+| WORKLOG | 已记录到 v7.31 |
+
+### v7.31 关键实现要点
+- **移植规模**：56 文件 / 8,386 行（原仓 1,112 文件 / 234,849 行，约 3.6%）；上游纯逻辑 5 文件 235 行 + 自研轻量 3 模块。
+- **日历**：`QuickSearchCalendar.kt` 用 `Instances.CONTENT_URI` 时间窗查询（今天前 1 天 ~ 未来 1 年，sortOrder 仅 `BEGIN ASC`，绝不带 LIMIT）、全天 UTC 午夜归一、去重、未来优先排序；Manifest 新增 `READ_CALENDAR`，无权限时建议区提供授权入口；`execute("calendar:<id>")` 直达日程。
+- **书签**：移植 `BookmarkUrls` / `BookmarkHtmlParser` / `BookmarkHtmlWriter` / `BookmarkInfo`，`QuickSearchBookmarks.kt` 用 SharedPreferences JSON 替代 Room（200 条上限、URL 规范化、dedupeKey 去重、HTML 导入导出）；空输入工具条支持「＋书签 / 导入HTML / 导出HTML」，长按可删除。
+- **搜索历史**：`QuickSearchHistory.kt` 复刻 15 条查询历史（去重前置）+ 30 条最近打开；回车提交记查询、点结果记最近打开、长按可单删、工具条可清空；点历史词回填输入框重新检索。
+- **分区**：`SECTION_KINDS` 扩至 11 类（历史/工具/应用/快捷/设置/联系人/日历/书签/文件/网页/权限），默认全部折叠到设定条数。
 
 ### v7.30 关键实现要点
 - **移植规模**：50 文件 / 7,660 行（原仓 `com.tk.quicksearch` 1,112 文件 / 234,849 行，约 3.3%）。

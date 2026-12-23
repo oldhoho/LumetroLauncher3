@@ -1,5 +1,21 @@
 # 工作日志
 
+## 2026-12-23 16:40 · v7.31-calendar-bookmarks-history（日历 + 书签 + 搜索历史一次性接入）
+
+**用户诉求**：「接着做第 3 步，日历、书签和搜索历史一起」——按 v7.29 盘点建议的第 3 步，补纯本地数据源与历史，零 Compose/Room/token。
+
+**改动（纯原生，零红线改动）**：
+1. **移植上游 5 文件 / 235 行纯逻辑**（MIT，`com.tk.quicksearch`）：`search/models/CalendarEventInfo.kt`、`BookmarkInfo.kt`、`search/data/bookmarks/BookmarkUrls.kt`（URL 规范化/域名/去重键）、`BookmarkHtmlParser.kt`（Netscape 书签 HTML 解析、实体解码、ICON 过滤、去重）、`BookmarkHtmlWriter.kt`（标准 HTML 导出）。
+2. **新增 3 个轻量自研模块**：
+   - `QuickSearchCalendar.kt`：复刻上游 `CalendarRepository` 的 `Instances.CONTENT_URI` 时间窗查询（`今天前1天 ~ 未来1年`，游标上限 1500，sortOrder 仅 `BEGIN ASC` 不带 LIMIT）、全天 UTC 午夜→本地午夜归一、多日历 `lowerTitle@start` 去重、`FuzzyMatcher` 评分 + 「未来优先/距离现在最近」排序；中文副标题（M月d日 E / 时间区间 / 进行中 / 即将开始）。`AndroidManifest.xml` 补 `READ_CALENDAR`；无权限时建议区显示授权入口。
+   - `QuickSearchBookmarks.kt`：SharedPreferences JSON 替代 Room，限 200 条，URL 归一化 + `dedupeKey` 去重、新增/删除/清空/按 URL 反查 ID、`importHtml` / `exportHtml`、名称与 URL 模糊检索。
+   - `QuickSearchHistory.kt`：复刻上游 `SearchHistoryPreferences` 的「最多 15 条、去重前置、可单删/清空」，另存最多 30 条最近打开结果（按 action 去重）。
+3. **桥接与 UI**：`QuickSearchBridge.query()` 新增 EVENT / BOOKMARK / HISTORY 分区（历史查询 score 9800，日历 260，书签 250）；新增 `querySuggestions()` 空输入建议区；`execute()` 新增 `calendar:`（`ACTION_VIEW` + `vnd.android.cursor.item/event`）、`bookmark:`（浏览器打开）、`history:`（兜底）。`SlotPanels.SearchPanel` 分区扩至 11 类（历史/工具/应用/快捷/设置/联系人/日历/书签/文件/网页/权限），空输入顶部工具条「＋书签 / 导入HTML / 导出HTML / 清空历史」+ 日历授权提示；提交查询时 `recordQuery`，点击结果成功时 `recordOpened`，点历史查询回填输入框重新检索；长按新增「删除记录/删除书签/复制网址」；语法弹窗补充新能力。
+
+**验证**：`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore），versionCode 269 / `7.31-calendar-bookmarks-history`；190,329,534 字节；MD5 `3387b1e4335f7fc22ce74a9272021305`；签名 SHA-256 前缀 `d1bb29c2`；`aapt dump badging` 确认 `uses-permission: name='android.permission.READ_CALENDAR'` 入包；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`（包内=源码，零 cache miss）；dex 复核「搜索历史/日历权限未开启/＋书签/导入HTML/导出HTML/清空历史/最近打开/历史搜索/书签链接无效/vnd.android.cursor.item/event」均入包。jshell 实测纯逻辑：`example.com → https://example.com`、`mailto:`/`javascript:` 拒绝、Netscape HTML 解析 2 条有效（重复 URL 去重、实体解码 `Example & Co`、过滤 `javascript:`）。移植规模 56 文件 / 8,386 行（原仓 1,112 文件 / 234,849 行，约 3.6%）。v7.30 已归档，`/workspace` 只留 v7.31。分享卡尚未推。
+
+**待实机验收**：①「全局」tab 空输入显示历史/最近打开/书签建议区与四个管理按钮；②新增书签、粘贴导入 HTML、导出复制、长按删除书签；③授权 READ_CALENDAR 后输入日程标题命中「日历」分区，点击直达日程；④回车提交写入历史、点历史词回填检索、长按删除单条/清空历史；⑤既有计算/换算/日期/闹钟/文件/应用网格无回归；⑥后端红线零 cache miss。
+
 ## 2026-12-23 16:12 · v7.30-datetime-alarm-tools（移植日期计算 + 闹钟/计时器，中文习惯适配）
 
 **用户诉求**：「继续推进」——按 v7.29 盘点建议的第 2 步，补纯本地、零 Compose/Room、零 token 的即时工具。
