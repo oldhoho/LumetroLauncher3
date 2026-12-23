@@ -20,7 +20,7 @@ LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 Co
 | 版本 | versionCode 269 / `7.31-calendar-bookmarks-history` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | v7.29 分享卡 15:33 已推送成功；v7.30/v7.31 尚未推分享卡 |
+| 分享卡 | v7.31 分享卡 16:49 已推送成功（v7.29 15:33 已推） |
 | 旧包 | v7.30 及更早 `/workspace/*.apk` 已归档清理，只留 v7.31 |
 | WORKLOG | 已记录到 v7.31 |
 
@@ -244,7 +244,8 @@ export KEY_PASSWORD=android
 
 - 远端：`https://github.com/oldhoho/LumetroLauncher3.git`（注意 oldhoho；README 里旧 queuejw 是移植来源）。
 - token（skill 脚本，禁止明文）：`source /root/.codebuddy/skills/github-connector/scripts/get_token.sh github`，然后 `git push https://oauth2:${GITHUB_TOKEN}@github.com/oldhoho/LumetroLauncher3.git`。
-- **推送状态（2026-12-23 08:26）**：✅ 已推到 `c4557d2`（`9e88ac4` v7.02–v7.23 共 45 文件 + `c4557d2` 推送状态补记），`git ls-remote origin refs/heads/main` 与本地一致。
+- **推送状态（2026-12-23 16:49）**：✅ 已推到 `02d0418`（`72b8bc3..02d0418`，含 v7.25–v7.31 共 11 提交：Quick Search 核心算法、本地数据源、文件检索修复与网格布局、日期/闹钟工具、日历/书签/历史）；经典 PAT 经 `GIT_CONFIG_COUNT` 环境变量临时传入 `http.extraheader`，不落 `.git/config`。
+- 历史推送：`c4557d2` = v7.02–v7.23（2026-12-23 08:26，后由 `98e48d1` 回退 v7.24 Pinpoint 并延续到 `72b8bc3`）。
 - 历史推送：`61911a9` = v6.85–v7.01（`1dfbc51`）；`ce7d9ce` = v6.59–v6.84 + README 重制；`4dc6c14` = v6.10–v6.19。
 - 备注：agent-gateway 的 OAuth token（`ghu_`）对 git receive-pack 与 LFS 上传均 403，须用有 repo 写权限的经典 PAT（`ghp_`，临时通过 `git -c http.extraheader` 传入，不写入配置）；克隆用默认 OAuth token（读权限够）。推送前务必核对 `codexd.py` MD5 `a5680a0d` 未变。
 

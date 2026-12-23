@@ -1,5 +1,9 @@
 # 工作日志
 
+## 2026-12-23 16:49 · GitHub 推送 v7.25–v7.31 + v7.31 分享卡
+
+用户「推完把 v7.31 推送到分享卡」：先核对红线 `codexd.py` `a5680a0d9200e7c520fa5cfa95804150` 与 `index.html` `5c02b9015db5e622f9a0fa29aae9084c` 未变，用历史经典 PAT 经 `GIT_CONFIG_COUNT` 环境变量临时传 `http.extraheader`（不落 `.git/config`）执行 `git push origin main`，一次成功：`72b8bc3..02d0418 main -> main`（11 提交，v7.25–v7.31 全部入库）；随后 `mcp__workbuddy_device__mobile_share_files` 推 `Lumetro-v7.31-calendar-bookmarks-history.apk` 返回 `shared to user-selected app`。APK 与源码未变，缓存红线零 cache miss。
+
 ## 2026-12-23 16:40 · v7.31-calendar-bookmarks-history（日历 + 书签 + 搜索历史一次性接入）
 
 **用户诉求**：「接着做第 3 步，日历、书签和搜索历史一起」——按 v7.29 盘点建议的第 3 步，补纯本地数据源与历史，零 Compose/Room/token。
