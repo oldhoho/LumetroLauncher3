@@ -2012,13 +2012,13 @@ public final class SlotPanels {
         /** 按 Quick Search 原项目的结果分区顺序与默认可见条数（ExpandableResultsCard 语义）。 */
         private static final String[] SECTION_KINDS = {
                 "HISTORY", "TOOL", "APP", "SHORTCUT", "SETTING", "CONTACT",
-                "EVENT", "BOOKMARK", "FILE", "WEB", "PERM"
+                "EVENT", "NOTE", "BOOKMARK", "FILE", "WEB", "PERM"
         };
         private static final String[] SECTION_TITLES = {
                 "搜索历史", "即时工具", "应用", "应用快捷方式", "系统设置", "联系人",
-                "日历", "书签", "文件", "网页搜索", "权限"
+                "日历", "笔记", "书签", "文件", "网页搜索", "权限"
         };
-        private static final int[] SECTION_COLLAPSED_LIMIT = {5, 3, 8, 3, 3, 3, 4, 4, 6, 2, 2};
+        private static final int[] SECTION_COLLAPSED_LIMIT = {5, 3, 8, 3, 3, 3, 4, 4, 4, 6, 2, 2};
 
         /** v7.28: 渲染「全局」/「文件」tab 检索结果，按类型分组并支持折叠/展开。 */
         private void renderGlobalResults(String q, int tab) {
@@ -2040,7 +2040,7 @@ public final class SlotPanels {
                     if (suggestionsHeader != null) chatList.addView(suggestionsHeader);
                 }
                 TextView hint = label(c, tab == 1
-                                ? "Quick Search 统一检索\n应用 · 快捷 · 设置 · 联系人 · 日历 · 书签 · 工具 · 网页\n文件请切到「文件」标签"
+                                ? "Quick Search 统一检索\n应用 · 快捷 · 设置 · 联系人 · 日历 · 笔记 · 书签 · 工具 · 网页\n文件请切到「文件」标签"
                                 : "Quick Search 文件检索\n输入文件名关键词，或 ext:pdf 按扩展名过滤",
                         13, C_SUB);
                 hint.setGravity(Gravity.CENTER);
@@ -2097,6 +2097,7 @@ public final class SlotPanels {
                 case "CONTACT": return 0xFF9B7BD4;
                 case "FILE": return 0xFFD08A4A;
                 case "EVENT": return 0xFF4C9A76;
+                case "NOTE": return 0xFFC9935B;
                 case "BOOKMARK": return 0xFFD49A3A;
                 case "HISTORY": return 0xFF6E8FA8;
                 case "PERM": return 0xFFC95858;
@@ -2113,6 +2114,7 @@ public final class SlotPanels {
                 case "CONTACT": return title == null || title.isEmpty() ? "人" : title.substring(0, 1);
                 case "FILE": return "档";
                 case "EVENT": return "历";
+                case "NOTE": return "记";
                 case "BOOKMARK": return "藏";
                 case "HISTORY": return "史";
                 case "PERM": return "权";
@@ -2156,25 +2158,30 @@ public final class SlotPanels {
                     final com.tk.quicksearch.QuickSearchBridge.Row r = group.get(j);
                     LinearLayout cell = new LinearLayout(c);
                     cell.setOrientation(LinearLayout.VERTICAL);
-                    cell.setGravity(Gravity.CENTER_HORIZONTAL);
-                    cell.setPadding(dp(c, 3), dp(c, 8), dp(c, 3), dp(c, 7));
+                    cell.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.CENTER_VERTICAL);
+                    cell.setPadding(dp(c, 3), dp(c, 6), dp(c, 3), dp(c, 5));
                     cell.setBackground(cardBg(C_CARD, 9));
-                    int size = dp(c, 36);
+                    // v7.32: 图标 36→26dp、cell 78→64dp；slot 显式 size×size 居中，
+                    // 修复旧版 cell.addView(slot) 默认 MATCH_PARENT 宽度导致图标左对齐、与居中名字错位。
+                    int size = dp(c, 26);
                     android.widget.FrameLayout slot = new android.widget.FrameLayout(c);
                     String pkg = r.getAction().startsWith("app:") ? r.getAction().substring(4) : "";
                     android.graphics.drawable.Drawable icon = appIcon(pkg);
                     if (icon != null) {
                         android.widget.ImageView iv = new android.widget.ImageView(c);
+                        iv.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
                         iv.setImageDrawable(icon);
-                        slot.addView(iv, new android.widget.FrameLayout.LayoutParams(size, size));
+                        slot.addView(iv, new android.widget.FrameLayout.LayoutParams(size, size, Gravity.CENTER));
                     } else {
                         TextView ph = label(c, r.getTitle().isEmpty() ? "应" : r.getTitle().substring(0, 1),
-                                15, C_TEXT);
+                                12, C_TEXT);
                         ph.setGravity(Gravity.CENTER);
-                        ph.setBackground(cardBg(sectionColor("APP"), 9));
-                        slot.addView(ph, new android.widget.FrameLayout.LayoutParams(size, size));
+                        ph.setBackground(cardBg(sectionColor("APP"), 7));
+                        slot.addView(ph, new android.widget.FrameLayout.LayoutParams(size, size, Gravity.CENTER));
                     }
-                    cell.addView(slot);
+                    LinearLayout.LayoutParams slotLp = new LinearLayout.LayoutParams(size, size);
+                    slotLp.gravity = Gravity.CENTER_HORIZONTAL;
+                    cell.addView(slot, slotLp);
                     TextView name = label(c, r.getTitle(), 11, C_TEXT);
                     name.setSingleLine(true);
                     name.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -2183,7 +2190,7 @@ public final class SlotPanels {
                     cell.addView(name);
                     cell.setOnClickListener(v -> activateRow(r));
                     cell.setOnLongClickListener(v -> onRowLongClick(r));
-                    line.addView(cell, new LinearLayout.LayoutParams(0, dp(c, 78), 1f));
+                    line.addView(cell, new LinearLayout.LayoutParams(0, dp(c, 64), 1f));
                     if (j < Math.min(i + 4, n) - 1) {
                         line.addView(new View(c), new LinearLayout.LayoutParams(dp(c, 4), 1));
                     }
@@ -2318,6 +2325,13 @@ public final class SlotPanels {
                 renderGlobalResults(h, activeTab);
                 return;
             }
+            // v7.32: 笔记结果点按打开编辑弹窗，不收浮层
+            if (action.startsWith("note:")) {
+                long id = 0L;
+                try { id = Long.parseLong(action.substring(5)); } catch (Throwable ignored) {}
+                showAddNoteDialog(id);
+                return;
+            }
             // v7.28: 即时工具结果（计算/换算）点击直接复制，不收浮层
             if (action.startsWith("copy:")) {
                 String val = action.substring(5);
@@ -2347,11 +2361,13 @@ public final class SlotPanels {
             final boolean isHistoryQuery = "HISTORY".equals(kind) && action.startsWith("history:");
             final boolean isHistoryOpened = "HISTORY".equals(kind) && !isHistoryQuery;
             final boolean isBookmark = "BOOKMARK".equals(kind);
+            final boolean isNote = "NOTE".equals(kind) && action.startsWith("note:");
             final String[] items;
             if (isContact) items = new String[]{"拨号", "发短信", "复制号码", "复制姓名"};
             else if (isHistoryQuery) items = new String[]{"重新检索", "删除记录", "复制关键词"};
             else if (isHistoryOpened) items = new String[]{"重新打开", "删除记录", "复制标题"};
             else if (isBookmark) items = new String[]{"打开书签", "删除书签", "复制网址"};
+            else if (isNote) items = new String[]{"编辑笔记", "删除笔记", "复制正文"};
             else items = new String[]{"复制标题", "复制动作/路径"};
             showMenuDialog(new android.app.AlertDialog.Builder(c)
                     .setTitle(r.getTitle())
@@ -2405,6 +2421,19 @@ public final class SlotPanels {
                                 return;
                             }
                             val = url;
+                        } else if (isNote) {
+                            long nid = 0L;
+                            try { nid = Long.parseLong(action.substring(5)); } catch (Throwable ignored) {}
+                            com.tk.quicksearch.QuickSearchNotes.Note n =
+                                    com.tk.quicksearch.QuickSearchNotes.get(c, nid);
+                            if (which == 0) { showAddNoteDialog(nid); return; }
+                            if (which == 1) {
+                                com.tk.quicksearch.QuickSearchNotes.remove(c, nid);
+                                renderGlobalResults(lastGlobalQuery, activeTab);
+                                ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除笔记", Toast.LENGTH_SHORT);
+                                return;
+                            }
+                            val = n == null ? r.getTitle() : n.getContent();
                         } else {
                             val = which == 0 ? r.getTitle() : action;
                         }
@@ -2429,15 +2458,17 @@ public final class SlotPanels {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             bp.topMargin = dp(c, 4);
             wrap.addView(bar, bp);
-            String[] actions = {"＋书签", "导入HTML", "导出HTML", "清空历史"};
+            String[] actions = {"＋书签", "＋笔记", "导入HTML", "导出HTML", "清空历史"};
             for (int i = 0; i < actions.length; i++) {
                 final int idx = i;
-                TextView btn = label(c, actions[i], 11, i == 0 ? C_TEXT : C_SUB);
-                btn.setPadding(dp(c, 8), dp(c, 4), dp(c, 8), dp(c, 4));
+                TextView btn = label(c, actions[i], 10, i <= 1 ? C_TEXT : C_SUB);
+                btn.setGravity(Gravity.CENTER);
+                btn.setPadding(dp(c, 2), dp(c, 4), dp(c, 2), dp(c, 4));
                 btn.setOnClickListener(v -> {
                     if (idx == 0) showAddBookmarkDialog();
-                    else if (idx == 1) showImportBookmarksDialog();
-                    else if (idx == 2) {
+                    else if (idx == 1) showAddNoteDialog(-1L);
+                    else if (idx == 2) showImportBookmarksDialog();
+                    else if (idx == 3) {
                         String html = com.tk.quicksearch.QuickSearchBookmarks.exportHtml(c);
                         android.content.ClipboardManager cm = (android.content.ClipboardManager)
                                 c.getSystemService(Context.CLIPBOARD_SERVICE);
@@ -2471,6 +2502,54 @@ public final class SlotPanels {
                 wrap.addView(perm, pp);
             }
             return wrap;
+        }
+
+        /** v7.32: 新建（noteId<0）或编辑（noteId>=0）本地笔记。 */
+        private void showAddNoteDialog(final long noteId) {
+            final com.tk.quicksearch.QuickSearchNotes.Note existing =
+                    noteId >= 0 ? com.tk.quicksearch.QuickSearchNotes.get(c, noteId) : null;
+            if (noteId >= 0 && existing == null) return;
+            LinearLayout form = new LinearLayout(c);
+            form.setOrientation(LinearLayout.VERTICAL);
+            form.setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 4));
+            final EditText titleInput = new EditText(c);
+            titleInput.setHint("标题");
+            titleInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            if (existing != null) titleInput.setText(existing.getTitle());
+            final EditText bodyInput = new EditText(c);
+            bodyInput.setHint("笔记内容…");
+            bodyInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            bodyInput.setMinLines(5);
+            bodyInput.setMaxLines(10);
+            bodyInput.setGravity(Gravity.TOP);
+            if (existing != null) bodyInput.setText(existing.getContent());
+            LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            fp.topMargin = dp(c, 6);
+            form.addView(titleInput, fp);
+            form.addView(bodyInput, fp);
+            android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(c)
+                    .setTitle(existing == null ? "新增笔记" : "编辑笔记")
+                    .setView(form)
+                    .setPositiveButton("保存", (dlg, which) -> {
+                        String t = titleInput.getText().toString();
+                        String body = bodyInput.getText().toString();
+                        if (existing == null) com.tk.quicksearch.QuickSearchNotes.add(c, t, body);
+                        else com.tk.quicksearch.QuickSearchNotes.update(c, noteId, t, body);
+                        renderGlobalResults(lastGlobalQuery, activeTab);
+                        ru.queuejw.lumetro.utils.FloatToast.show(c, "已保存笔记", Toast.LENGTH_SHORT);
+                    })
+                    .setNegativeButton("取消", null);
+            if (existing != null) {
+                b.setNeutralButton("删除", (dlg, which) -> {
+                    com.tk.quicksearch.QuickSearchNotes.remove(c, noteId);
+                    renderGlobalResults(lastGlobalQuery, activeTab);
+                    ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除笔记", Toast.LENGTH_SHORT);
+                });
+            }
+            android.app.AlertDialog d = b.create();
+            WebConsoleActivity.prepareInputDialog(d);
+            d.show();
         }
 
         private void showAddBookmarkDialog() {
@@ -2546,15 +2625,15 @@ public final class SlotPanels {
                             + "文件名关键词：合同 / IMG_2026 / 1（单字符可用）\n"
                             + "扩展名过滤：ext:pdf / ext:jpg 合同\n"
                             + "点结果打开文件，长按复制路径；点分类标题可折叠/展开"
-                            : "全局检索：应用/快捷/设置/联系人/工具/网页\n"
+                            : "全局检索：应用/快捷/设置/联系人/日历/笔记/书签/工具/网页\n"
                             + "应用以 4 列图标网格展示；缩写：yt → YouTube\n"
-                            + "引擎别名：g 天气 / ddg / bing / bd / yt\n"
+                            + "31 引擎别名：g/ggl 谷歌 · yt/ytb · b/bng 必应 · ddg · bd 百度 · cgpt · gmi · ppx · gpl · mps · wki 维基 · tr 翻译 等\n"
                             + "中文计算：100乘25加30 / 80的20% / 80打8折\n"
                             + "中文换算：10公里换算英里 / 100摄氏度转华氏度\n"
                             + "日期时间：3天前 / 2025年3月2日到2026年1月1日 / 9点到17点30\n"
                             + "闹钟计时：7:30 / 25分钟（点按打开系统时钟）\n"
-                            + "日历：搜索事件标题并直达日程；书签：空输入时点「＋书签 / 导入HTML」管理\n"
-                            + "历史：回车提交记入搜索历史，点结果记入最近打开；长按可单删\n"
+                            + "日历/笔记/书签：搜标题或正文；空输入工具条「＋书签 / ＋笔记 / 导入HTML / 导出HTML / 清空历史」\n"
+                            + "历史：回车提交记入搜索历史，点结果记入最近打开；长按可单删/编辑\n"
                             + "文件请切到「文件」标签；点分类标题可折叠/展开")
                     .setPositiveButton("知道了", null));
         }

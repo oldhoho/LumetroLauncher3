@@ -54,6 +54,7 @@ object QuickSearchCalendar {
 
         val qNorm = SearchTextNormalizer.normalizeForSearch(q)
         val qLower = q.lowercase(Locale.ROOT)
+        val hasCjk = q.any { it.code >= 0x4E00 }
         val locale = Locale.ROOT
         val utcMidnightCache = HashMap<Long, Long>()
         val seen = HashSet<String>()
@@ -80,10 +81,14 @@ object QuickSearchCalendar {
                     val start = if (allDay) utcMidnightToLocal(begin, zone, utcMidnightCache) else begin
                     val key = rawTitle.lowercase(locale) + "@" + start
                     if (!seen.add(key)) continue
-                    val score = FuzzyMatcher.score(
-                        qNorm,
-                        SearchTextNormalizer.normalizeForSearch(rawTitle),
-                    ).takeIf { it > 0 } ?: if (rawTitle.lowercase(locale).contains(qLower)) 60 else 0
+                    val score = if (hasCjk) {
+                        if (rawTitle.contains(q, ignoreCase = true)) 100 else 0
+                    } else {
+                        FuzzyMatcher.score(
+                            qNorm,
+                            SearchTextNormalizer.normalizeForSearch(rawTitle),
+                        ).takeIf { it > 0 } ?: if (rawTitle.lowercase(locale).contains(qLower)) 60 else 0
+                    }
                     if (score == 0) continue
                     val endRaw = cur.getLong(iEnd)
                     val end = if (allDay) utcMidnightToLocal(endRaw, zone, utcMidnightCache) else endRaw

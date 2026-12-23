@@ -30,7 +30,7 @@ import java.util.concurrent.ConcurrentHashMap
 object QuickSearchBridge {
 
     data class Row(
-        val kind: String,   // TOOL / APP / FILE / WEB / SETTING / CONTACT / SHORTCUT / PERM / EVENT / BOOKMARK / HISTORY
+        val kind: String,   // TOOL / APP / FILE / WEB / SETTING / CONTACT / SHORTCUT / PERM / EVENT / BOOKMARK / HISTORY / NOTE
         val title: String,
         val subtitle: String,
         val action: String, // payload for execute()
@@ -121,6 +121,13 @@ object QuickSearchBridge {
             }
         }
 
+        // 8b) v7.32: 本地笔记（标题/正文匹配 + 命中行预览）
+        runCatching {
+            for ((note, snippet) in QuickSearchNotes.query(context, q, 8)) {
+                out.add(Row("NOTE", note.title, snippet, "note:${note.id}", 240))
+            }
+        }
+
         // 9) v7.31: 搜索历史（查询词 + 最近打开结果）
         runCatching {
             for (h in QuickSearchHistory.matchQueries(context, q, 5)) {
@@ -151,6 +158,10 @@ object QuickSearchBridge {
             for (b in QuickSearchBookmarks.list(context).take(limit.coerceIn(1, 30))) {
                 val host = com.tk.quicksearch.search.data.bookmarks.BookmarkUrls.displayHost(b.url)
                 out.add(Row("BOOKMARK", b.name, host, "bookmark:${b.url}", 0))
+            }
+            for (n in QuickSearchNotes.suggestions(context, 5)) {
+                val snippet = n.content.replace(Regex("\\s+"), " ").trim().take(60)
+                out.add(Row("NOTE", n.title, snippet.ifBlank { "笔记" }, "note:${n.id}", 0))
             }
         }
         return out
@@ -562,8 +573,8 @@ object QuickSearchBridge {
                     context.startActivity(intent)
                     true
                 }
-                "history" -> {
-                    // 由 SlotPanels 拦截回填输入框；此处仅兜底。
+                "history", "note" -> {
+                    // 由 SlotPanels 拦截回填输入框 / 打开笔记编辑弹窗；此处仅兜底。
                     true
                 }
                 else -> {

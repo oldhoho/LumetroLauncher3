@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 269
-        versionName = "7.31-calendar-bookmarks-history"
+        versionCode = 270
+        versionName = "7.32-engines-notes-icon-fix"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

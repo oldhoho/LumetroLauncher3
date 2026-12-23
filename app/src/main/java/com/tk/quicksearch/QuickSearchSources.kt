@@ -34,15 +34,49 @@ object QuickSearchSources {
     @Volatile
     private var shortcutAtMs = 0L
 
+    /** v7.32: 上游 SearchEngine 30 个有 URL 引擎全量 alias + 本地百度，模板统一用 %s 占位。 */
     private val engines = listOf(
-        Engine("g", "Google", "https://www.google.com/search?q=", "google.com"),
-        Engine("ddg", "DuckDuckGo", "https://duckduckgo.com/?q=", "duckduckgo.com"),
-        Engine("bing", "Bing", "https://www.bing.com/search?q=", "bing.com"),
-        Engine("bd", "百度", "https://www.baidu.com/s?wd=", "baidu.com"),
-        Engine("yt", "YouTube", "https://www.youtube.com/results?search_query=", "youtube.com"),
+        Engine(listOf("g", "ggl", "google", "谷歌"), "Google", "https://www.google.com/search?q=%s", "google.com", true),
+        Engine(listOf("cgpt", "chatgpt", "gpt"), "ChatGPT", "https://chatgpt.com/?prompt=%s", "chatgpt.com"),
+        Engine(listOf("gmi", "gemini"), "Gemini", "https://gemini.google.com/app?text=%s", "gemini.google.com"),
+        Engine(listOf("ppx", "perplexity"), "Perplexity", "https://www.perplexity.ai/search?q=%s", "perplexity.ai"),
+        Engine(listOf("gpl", "play", "应用商店"), "Google Play", "https://play.google.com/store/search?q=%s&c=apps", "play.google.com"),
+        Engine(listOf("fdr", "fdroid"), "F-Droid", "https://search.f-droid.org/?q=%s", "search.f-droid.org"),
+        Engine(listOf("yt", "ytb", "youtube", "油管"), "YouTube", "https://www.youtube.com/results?search_query=%s", "youtube.com"),
+        Engine(listOf("mps", "maps", "地图"), "Google Maps", "https://maps.google.com/?q=%s", "maps.google.com"),
+        Engine(listOf("wze", "waze"), "Waze", "https://www.waze.com/ul?q=%s", "waze.com"),
+        Engine(listOf("grk", "grok"), "Grok", "https://grok.com/?q=%s", "grok.com"),
+        Engine(listOf("rdt", "reddit"), "Reddit", "https://www.reddit.com/search/?q=%s", "reddit.com"),
+        Engine(listOf("amz", "amazon", "亚马逊"), "Amazon", "https://www.amazon.com/s?k=%s", "amazon.com"),
+        Engine(listOf("twt", "x", "推特"), "X", "https://x.com/search?q=%s", "x.com"),
+        Engine(listOf("ytm", "ytmusic"), "YouTube Music", "https://music.youtube.com/search?q=%s", "music.youtube.com"),
+        Engine(listOf("sfy", "spotify"), "Spotify", "https://open.spotify.com/search/%s", "open.spotify.com"),
+        Engine(listOf("cld", "claude"), "Claude", "https://claude.ai/search?q=%s", "claude.ai"),
+        Engine(listOf("gdr", "drive", "云盘"), "Google Drive", "https://drive.google.com/drive/u/0/search?q=%s", "drive.google.com"),
+        Engine(listOf("gph", "photos", "相册"), "Google Photos", "https://photos.google.com/search/%s", "photos.google.com"),
+        Engine(listOf("gai", "aimode"), "AI Mode", "https://www.google.com/search?q=%s&udm=50", "google.com"),
+        Engine(listOf("ddg", "duckduckgo", "鸭鸭"), "DuckDuckGo", "https://duckduckgo.com/?q=%s", "duckduckgo.com"),
+        Engine(listOf("brv", "brave"), "Brave Search", "https://search.brave.com/search?q=%s", "search.brave.com"),
+        Engine(listOf("fbm", "marketplace"), "Facebook Marketplace", "https://www.facebook.com/marketplace/search/?query=%s", "facebook.com"),
+        Engine(listOf("yu", "youcom"), "You.com", "https://you.com/search?q=%s", "you.com"),
+        Engine(listOf("wki", "wiki", "维基"), "Wikipedia", "https://en.wikipedia.org/w/index.php?search=%s&fulltext=1", "wikipedia.org"),
+        Engine(listOf("b", "bng", "bing", "必应"), "Bing", "https://www.bing.com/search?q=%s", "bing.com", true),
+        Engine(listOf("stp", "startpage"), "Startpage", "https://www.startpage.com/sp/search?query=%s", "startpage.com"),
+        Engine(listOf("tr", "translate", "翻译"), "Google Translate", "https://translate.google.com/?sl=auto&tl=en&text=%s&op=translate", "translate.google.com"),
+        Engine(listOf("kgi", "kagi"), "Kagi", "https://kagi.com/search?q=%s", "kagi.com"),
+        Engine(listOf("kas", "kagiassistant"), "Kagi Assistant", "https://assistant.kagi.com/?q=%s", "assistant.kagi.com"),
+        Engine(listOf("mse", "muse"), "Muse", "https://muse.ai/?q=%s", "muse.ai"),
+        Engine(listOf("tcr", "truecaller"), "Truecaller", "https://www.truecaller.com/search/us/%s", "truecaller.com"),
+        Engine(listOf("bd", "baidu", "百度"), "百度", "https://www.baidu.com/s?wd=%s", "baidu.com", true),
     )
 
-    private data class Engine(val alias: String, val name: String, val url: String, val host: String)
+    private data class Engine(
+        val aliases: List<String>,
+        val name: String,
+        val url: String,
+        val host: String,
+        val defaultWeb: Boolean = false,
+    )
 
     fun searchSettings(context: Context, query: String, limit: Int): List<QuickSearchBridge.Row> {
         val found = DeviceSettingsSearchAlgorithm.searchPrepared(
@@ -198,19 +232,36 @@ object QuickSearchSources {
 
     fun searchEngines(query: String): List<QuickSearchBridge.Row> {
         val lower = query.lowercase(Locale.ROOT)
-        val aliasMatch = engines.firstOrNull { lower.startsWith(it.alias + " ") || lower == it.alias }
-        val terms = if (aliasMatch != null && lower != aliasMatch.alias)
-            query.substring(aliasMatch.alias.length).trim() else query
-        if (terms.isEmpty()) return emptyList()
+        val aliasPairs = engines.flatMap { e -> e.aliases.map { a -> a to e } }
+            .sortedByDescending { it.first.length }
+        val matched = aliasPairs.firstOrNull { (alias, _) ->
+            if (lower == alias) true
+            else if (lower.startsWith(alias + " ")) true
+            else alias.any { it.code >= 0x4E00 } && lower.startsWith(alias)
+        }
+        val targetEngines: List<Engine>
+        val terms: String
+        val primaryScore: Int
+        if (matched != null) {
+            val (alias, engine) = matched
+            terms = query.substring(alias.length).trim()
+            if (terms.isEmpty()) return emptyList()
+            targetEngines = listOf(engine)
+            primaryScore = 9500
+        } else {
+            terms = query.trim()
+            if (terms.isEmpty()) return emptyList()
+            targetEngines = engines.filter { it.defaultWeb }
+            primaryScore = 1
+        }
         val enc = runCatching { URLEncoder.encode(terms, "UTF-8") }.getOrDefault(terms)
-        return engines.map { e ->
-            val primary = aliasMatch == e
+        return targetEngines.map { e ->
             QuickSearchBridge.Row(
                 "WEB",
                 "${e.name} 搜索「$terms」",
                 e.host,
-                "web:${e.url}$enc",
-                if (primary) 9500 else 1,
+                "web:${e.url.replace("%s", enc)}",
+                primaryScore,
             )
         }
     }

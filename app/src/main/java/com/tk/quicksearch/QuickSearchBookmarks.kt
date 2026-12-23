@@ -122,12 +122,15 @@ object QuickSearchBookmarks {
         if (q.isEmpty()) return emptyList()
         val qNorm = SearchTextNormalizer.normalizeForSearch(q)
         val qLower = q.lowercase(Locale.ROOT)
+        val hasCjk = q.any { it.code >= 0x4E00 }
         return list(context).mapNotNull { b ->
-            val nameScore = FuzzyMatcher.score(qNorm, SearchTextNormalizer.normalizeForSearch(b.name))
-            val urlScore = FuzzyMatcher.score(qNorm, SearchTextNormalizer.normalizeForSearch(
+            val nameScore = if (hasCjk) {
+                if (b.name.contains(q, ignoreCase = true)) 100 else 0
+            } else FuzzyMatcher.score(qNorm, SearchTextNormalizer.normalizeForSearch(b.name))
+            val urlScore = if (hasCjk) 0 else FuzzyMatcher.score(qNorm, SearchTextNormalizer.normalizeForSearch(
                 BookmarkUrls.displayHost(b.url) + " " + b.url))
-            val direct = if (b.name.lowercase(Locale.ROOT).contains(qLower) ||
-                b.url.lowercase(Locale.ROOT).contains(qLower)) 70 else 0
+            val direct = if (!hasCjk && (b.name.lowercase(Locale.ROOT).contains(qLower) ||
+                b.url.lowercase(Locale.ROOT).contains(qLower))) 70 else 0
             val score = maxOf(nameScore, urlScore, direct)
             if (score <= 0) null else score to b
         }.sortedByDescending { it.first }.take(limit.coerceIn(1, 80)).map { it.second }

@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-23 16:40**，当前版本 **v7.31-calendar-bookmarks-history / versionCode 269**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.31；**GitHub 远端停在 `72b8bc3`（v7.23）**，v7.25–v7.31 本地已提交待推送。
+> 最后更新：**2026-12-23 17:11**，当前版本 **v7.32-engines-notes-icon-fix / versionCode 270**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.32；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32 本地已提交待推送。
 
 ---
 
@@ -11,18 +11,25 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.31，已构建）
+### 当前交付状态（v7.32，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.31-calendar-bookmarks-history.apk` |
-| 大小 / MD5 | 190,329,534 字节 / `3387b1e4335f7fc22ce74a9272021305` |
-| 版本 | versionCode 269 / `7.31-calendar-bookmarks-history` |
+| APK | `/workspace/Lumetro-v7.32-engines-notes-icon-fix.apk` |
+| 大小 / MD5 | 190,337,050 字节 / `35179623cfd376472c5ebd8309ae0b0c` |
+| 版本 | versionCode 270 / `7.32-engines-notes-icon-fix` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | v7.31 分享卡 16:49 已推送成功（v7.29 15:33 已推） |
-| 旧包 | v7.30 及更早 `/workspace/*.apk` 已归档清理，只留 v7.31 |
-| WORKLOG | 已记录到 v7.31 |
+| 分享卡 | v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底；v7.31 16:49 已推成功 |
+| 旧包 | v7.31 及更早 `/workspace/*.apk` 已归档清理，只留 v7.32 |
+| WORKLOG | 已记录到 v7.32 |
+
+### v7.32 关键实现要点
+- **移植规模**：57 文件 / 8,607 行（原仓 1,112 文件 / 234,849 行，约 3.7%）。
+- **31 引擎 alias**：上游 `SearchEngine` 全部 30 个有 URL 引擎 + 百度，`%s` 模板支持中间参数；多别名与中文别名按长度降序匹配；命中别名只返该引擎（score 9500），未命中返 Google/Bing/百度 3 个默认引擎。
+- **本地笔记**：`QuickSearchNotes.kt` SharedPreferences JSON 替代 Room（100 条上限），标题/正文检索 + 命中行上下文预览；工具条「＋笔记」、点结果编辑、长按编辑/删除/复制正文；NOTE 分区入 `SECTION_KINDS`（现 12 类）。
+- **中文匹配精度**：`FuzzyMatcher` 对汉字给 33–50 噪声分，笔记/书签/日历含 CJK 查询收紧为包含匹配，英文保留模糊容错。
+- **应用图标修复**：`buildAppGrid` 原 `cell.addView(slot)` 默认 `MATCH_PARENT` 宽导致图标左对齐、与居中名字错位；改显式 `size×size` + 居中 + `FIT_CENTER`，图标 36→26dp、cell 78→64dp。
 
 ### v7.31 关键实现要点
 - **移植规模**：56 文件 / 8,386 行（原仓 1,112 文件 / 234,849 行，约 3.6%）；上游纯逻辑 5 文件 235 行 + 自研轻量 3 模块。

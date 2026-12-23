@@ -1,5 +1,19 @@
 # 工作日志
 
+## 2026-12-23 17:11 · v7.32-engines-notes-icon-fix（31 引擎 alias + 本地笔记 + 应用图标错位修复）
+
+**用户诉求**：「继续扩引擎 alias，笔记也一起补上。顺便修复应用图标显示问题（图标和名字错位并且图标占位太大）」。
+
+**改动（纯原生，零红线改动）**：
+1. **引擎 alias 扩至 31 个**（`QuickSearchSources.kt`）：完整抽取上游 `SearchEngine` 30 个有 URL 引擎（DIRECT_SEARCH 无 URL 跳过）+ 本地百度，URL 模板统一 `%s` 占位以支持中间参数（Google Play / Wikipedia / Google Translate / AI Mode）；每引擎配多别名与中文别名（`g/ggl/google/谷歌`、`yt/ytb/youtube/油管`、`b/bng/bing/必应`、`cgpt/gpt`、`gpl/play`、`wki/wiki/维基`、`tr/translate/翻译` 等），按别名长度降序匹配避免短码误命中。`searchEngines()` 改为：命中别名只返回该引擎（score 9500），未命中返回 Google/Bing/百度 3 个默认引擎（score 1），避免 31 行刷屏。
+2. **新增 `QuickSearchNotes.kt`**：本地笔记库（SharedPreferences JSON 替代 Room，100 条上限），支持新增/编辑/删除/按标题正文检索；复刻上游 `NotesTextUtils.matchCenteredPreview` 的命中行上下文预览；接入 `QuickSearchBridge.query()` 的 NOTE 分区与 `querySuggestions()`；`SlotPanels` 建议区工具条加「＋笔记」，点笔记结果弹编辑窗（不收浮层，`prepareInputDialog`），长按「编辑笔记/删除笔记/复制正文」；`SECTION_KINDS` 扩至 12 类。
+3. **中文匹配精度修正（连带）**：实测发现 `FuzzyMatcher.score` 对汉字给出 33–50 噪声分（搜「咖啡」也命中无关笔记/书签/日程）。`QuickSearchNotes` / `QuickSearchBookmarks` / `QuickSearchCalendar` 对含 CJK 查询收紧为包含匹配，英文/数字保留模糊容错。
+4. **应用图标错位与占位修复**（`SlotPanels.buildAppGrid`）：根因是 `cell.addView(slot)` 使用 LinearLayout 默认 `MATCH_PARENT` 宽度，图标在 FrameLayout 内左对齐而名称居中；且图标 36dp、cell 78dp 在 4 列网格中偏大。改为 `slot` 显式 `size×size` + `Gravity.CENTER_HORIZONTAL`，`ImageView` 设 `FIT_CENTER` 且 child `Gravity.CENTER`，图标 36→26dp、cell 78→64dp，cell 垂直居中。
+
+**验证**：`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore），versionCode 270 / `7.32-engines-notes-icon-fix`；190,337,050 字节；MD5 `35179623cfd376472c5ebd8309ae0b0c`；签名 SHA-256 前缀 `d1bb29c2`；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`（包内=源码，零 cache miss）；dex 复核「＋笔记/编辑笔记/删除笔记/复制正文/31 引擎别名/Kagi Assistant/Truecaller/Google Translate/FIT_CENTER」均入包。release 编译类 + jshell 实测：12 组引擎别名（`ytb 周杰伦`、`cgpt hello world`、`gpl tasker`、`wki android`、`tr 你好`、`bd 天气`、`b 新闻`、`谷歌天气`、`x 科技`、`kgi privacy`、`muse ai`、`天气`）URL 与 score 全部正确；模拟 SharedPreferences 实测笔记新增/编辑/删除、中文命中行预览（`笔记移植 → 第一行背景 · 第二行讨论 Quick Search 笔记移植 · 第三行待办事项`）与书签中文精确匹配无噪声。移植规模 57 文件 / 8,607 行（原仓 1,112 文件 / 234,849 行，约 3.7%）。v7.31 已归档，`/workspace` 只留 v7.32。分享卡首次 `-32001 Request timed out`、重试 `-32603 user cancelled`，已用文件卡片兜底。
+
+**待实机验收**：①「全局」tab 应用网格图标与名称居中对齐、尺寸合适；②输入 `ytb`/`tr`/`gpl`/`谷歌天气` 等别名直达对应引擎；③空输入点「＋笔记」新建、点结果编辑、长按删除；④中文搜笔记/书签/日程无无关命中；⑤既有计算/日期/文件/日历/书签/历史无回归；⑥后端红线零 cache miss。
+
 ## 2026-12-23 16:49 · GitHub 推送 v7.25–v7.31 + v7.31 分享卡
 
 用户「推完把 v7.31 推送到分享卡」：先核对红线 `codexd.py` `a5680a0d9200e7c520fa5cfa95804150` 与 `index.html` `5c02b9015db5e622f9a0fa29aae9084c` 未变，用历史经典 PAT 经 `GIT_CONFIG_COUNT` 环境变量临时传 `http.extraheader`（不落 `.git/config`）执行 `git push origin main`，一次成功：`72b8bc3..02d0418 main -> main`（11 提交，v7.25–v7.31 全部入库）；随后 `mcp__workbuddy_device__mobile_share_files` 推 `Lumetro-v7.31-calendar-bookmarks-history.apk` 返回 `shared to user-selected app`。APK 与源码未变，缓存红线零 cache miss。
