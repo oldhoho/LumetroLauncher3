@@ -2067,8 +2067,12 @@ class AppListPanel(
     }
 
     private fun launchBinding(binding: KeyboardKeyBindings.Binding) {
-        // v7.21: 点击任何快捷键先收起 AI 悬浮窗，再执行绑定（只收浮层、不动 task）
-        try { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat() } catch (e: Exception) {}
+        // v7.39: 「已冻结 / 未冻结 / 全部列表」保持 AI 悬浮窗常驻，其余先收起（只收浮层、不动 task）
+        val keepFloat = binding.type == KeyboardKeyBindings.BindingType.BUILTIN &&
+            KeyboardKeyBindings.BuiltinAction.isListAction(binding.value)
+        if (!keepFloat) {
+            try { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat() } catch (e: Exception) {}
+        }
         when (binding.type) {
             KeyboardKeyBindings.BindingType.APP -> {
                 try {
@@ -2591,8 +2595,12 @@ class AppListPanel(
          */
         @JvmStatic
         fun executeBindingForShortcut(ctx: android.content.Context, binding: KeyboardKeyBindings.Binding) {
-            // v7.21: 点击任何快捷键先收起 AI 悬浮窗，再执行绑定动作
-            try { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat() } catch (e: Exception) {}
+            // v7.39: 「已冻结 / 未冻结 / 全部列表」保持 AI 悬浮窗常驻，其余快捷键先收起
+            val keepFloat = binding.type == KeyboardKeyBindings.BindingType.BUILTIN &&
+                KeyboardKeyBindings.BuiltinAction.isListAction(binding.value)
+            if (!keepFloat) {
+                try { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat() } catch (e: Exception) {}
+            }
             when (binding.type) {
                 KeyboardKeyBindings.BindingType.APP -> {
                     try {
@@ -2687,9 +2695,9 @@ class AppListPanel(
                         else -> "all"
                     }
                     try {
-                        // v7.21: 浮层已在入口收起；直接传过滤参数刷工作台图标，不出全屏旧九键图层
+                        // v7.39: 三个列表动作不收起浮层，直接传过滤参数刷工作台图标
                         ru.queuejw.lumetro.components.freeform.WorkbenchManager.getInstance()
-                            ?.showAppsList(keepFloat = false, filterOverride = filter)
+                            ?.showAppsList(keepFloat = true, filterOverride = filter)
                     } catch (e: Exception) {
                         ru.queuejw.lumetro.utils.FloatToast.show(ctx, "请先打开工作台", Toast.LENGTH_SHORT)
                     }

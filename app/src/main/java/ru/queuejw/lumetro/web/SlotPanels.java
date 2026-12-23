@@ -271,7 +271,7 @@ public final class SlotPanels {
             LinearLayout.LayoutParams slp = (LinearLayout.LayoutParams) shortcutScroll.getLayoutParams();
             if (slp != null) {
                 slp.height = style.getAiBarVisible()
-                        ? dp(c, style.getKeyboardHeightDp()) : 0;
+                        ? dp(c, Math.max(40, style.getKeyboardHeightDp())) : 0;
                 slp.weight = style.getAiBarVisible() ? 0f : 1f;
                 shortcutScroll.setLayoutParams(slp);
             }
@@ -738,11 +738,11 @@ public final class SlotPanels {
             shortcutScroll.addView(shortcutGrid, new ScrollView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             // v7.16: 快捷区改九键键帽网格，高度直接跟随九键面板「键盘高度」（renderShortcuts 每次同步）。
-            // v7.21: 快捷键区域最小高度 80dp，避免键盘避让时被压扁。
-            shortcutScroll.setMinimumHeight(dp(c, 80));
+            // v7.39: 快捷键区域最小高度与「快捷栏高度」滑块下限统一为 40dp。
+            shortcutScroll.setMinimumHeight(dp(c, 40));
             root.addView(shortcutScroll, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(c, Math.max(80, new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(c).getKeyboardHeightDp()))));
+                    dp(c, Math.max(40, new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(c).getKeyboardHeightDp()))));
 
             // 底部搜索框（保持在底部原位）
             input.setHint("输入应用名 / 九键拼音…");
@@ -1647,7 +1647,7 @@ public final class SlotPanels {
 
             // 1. 快捷栏底板
             LinearLayout s1 = diySection(box, "快捷栏底板");
-            diySlider(s1, "快捷栏高度", 140, 320, style.getKeyboardHeightDp(), "dp", style::setKeyboardHeightDp);
+            diySlider(s1, "快捷栏高度", 40, 320, style.getKeyboardHeightDp(), "dp", style::setKeyboardHeightDp);
             diyColor(s1, "快捷栏底色", style::getKeyboardPanelColor, style::setKeyboardPanelColor);
             diySlider(s1, "快捷栏不透明度", 0, 100, style.getKeyboardPanelAlpha(), "%", style::setKeyboardPanelAlpha);
             diyImage(s1, "快捷栏背景图片", store.KEYBOARD_PANEL);
@@ -2605,6 +2605,23 @@ public final class SlotPanels {
                 });
                 items.add("复制通知正文");
                 handlers.add(() -> copyText(r.getSubtitle(), "已复制"));
+            } else if ("FILE".equals(kind) && action.startsWith("file:")) {
+                final String uri = action.substring(5);
+                items.add("打开文件");
+                handlers.add(() -> activateRow(r));
+                items.add("在其他应用中打开");
+                handlers.add(() -> {
+                    try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
+                    boolean ok = com.tk.quicksearch.QuickSearchBridge.execute(c, "filechooser:" + uri);
+                    if (!ok) ru.queuejw.lumetro.utils.FloatToast.show(c,
+                            "无法打开：" + com.tk.quicksearch.QuickSearchBridge.getLastError(), Toast.LENGTH_SHORT);
+                });
+                items.add("复制文件名");
+                handlers.add(copyTitle);
+                items.add("复制路径/URI");
+                handlers.add(() -> copyText(uri, "已复制路径"));
+                items.add("设置触发词");
+                handlers.add(() -> showTriggerDialog(action, r.getTitle()));
             } else {
                 items.add("复制标题");
                 handlers.add(copyTitle);
@@ -2910,12 +2927,12 @@ public final class SlotPanels {
             final int keyHeightPx = dp(c, style.getShortcutKeyHeightDp());
             final int gapPx = dp(c, style.getKeyGapDp());
 
-            // 快捷区高度跟随「快捷栏高度」，最小 80dp；内部网格超出可纵向滚动，键位数不限。
+            // 快捷区高度跟随「快捷栏高度」，最小 40dp；内部网格超出可纵向滚动，键位数不限。
             if (shortcutScroll != null) {
-                shortcutScroll.setMinimumHeight(dp(c, 80));
+                shortcutScroll.setMinimumHeight(dp(c, 40));
                 LinearLayout.LayoutParams slp = (LinearLayout.LayoutParams) shortcutScroll.getLayoutParams();
                 if (slp != null) {
-                    slp.height = dp(c, Math.max(80, style.getKeyboardHeightDp()));
+                    slp.height = dp(c, Math.max(40, style.getKeyboardHeightDp()));
                     slp.weight = 0f;
                     shortcutScroll.setLayoutParams(slp);
                 }
@@ -3095,8 +3112,15 @@ public final class SlotPanels {
 
         /** v7.18: 执行一个点按或长按绑定（AI_TASK 直接跑烘焙流程）。 */
         private void runShortcutBinding(ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b) {
-            // v7.21: 点击快捷键先同步收起 AI 悬浮窗，再执行绑定动作
-            try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
+            // v7.39: 「已冻结 / 未冻结 / 全部列表」是悬浮窗内动作，保持 AI 悬浮窗常驻；
+            // v7.21: 其余快捷键先同步收起 AI 悬浮窗，再执行绑定动作。
+            final boolean keepFloat = b.getType()
+                    == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.BUILTIN
+                    && ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BuiltinAction
+                            .isListAction(b.getValue());
+            if (!keepFloat) {
+                try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
+            }
             if (b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK)
                 host.executeTaskFlow(b.getValue());
             else executeBinding(b);

@@ -555,6 +555,21 @@ object QuickSearchBridge {
                     context.startActivity(intent)
                     true
                 }
+                "filechooser" -> {
+                    val uri = Uri.parse(payload)
+                    val view = Intent(Intent.ACTION_VIEW, uri).apply {
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    if (view.resolveActivity(context.packageManager) == null) {
+                        lastError = "没有可打开此文件的应用"
+                        return false
+                    }
+                    val chooser = Intent.createChooser(view, "选择打开方式").apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(chooser)
+                    true
+                }
                 "setting" -> {
                     val intent = Intent.parseUri(payload, Intent.URI_INTENT_SCHEME)
                     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

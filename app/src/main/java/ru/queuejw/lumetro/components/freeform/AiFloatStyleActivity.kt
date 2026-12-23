@@ -137,7 +137,7 @@ class AiFloatStyleActivity : AppCompatActivity() {
         shortcutGroupIndex = content.childCount
         content.settingsGroup("快捷栏", "原九键面板 · 底板、键帽与文字")
         content.section("快捷栏底板") {
-            settingsSlider("快捷栏高度", 140, 320, style.keyboardHeightDp, "dp") {
+            settingsSlider("快捷栏高度", 40, 320, style.keyboardHeightDp, "dp") {
                 style.keyboardHeightDp = it; applyToFloat()
             }
             colorRow("快捷栏底色", { style.keyboardPanelColor }) {

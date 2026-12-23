@@ -1,5 +1,25 @@
 # 工作日志
 
+## 2026-12-23 22:28 · v7.39-shortcut-height-40-list-keepfloat-file-chooser-cn-contacts（快捷高度下限 40 + 列表键保浮层 + 文件多选打开 + 中文联系人）
+
+**用户诉求**：「快捷界面的快捷区域高度设置下限改为40。点击"已冻结""未冻结""全部列表"这三个按钮时不要隐藏悬浮窗。文件搜索结果能不能增加在其他可打开应用中打开选项？联系人搜索支持中文名。」
+
+**四项改动**：
+1. **快捷栏高度下限 40dp**：`AiFloatStyleActivity.settingsSlider("快捷栏高度", 40, 320, …)` 与 `SlotPanels.buildDiyPanel().diySlider("快捷栏高度", 40, 320, …)` 同步把滑块下限 140→40；快捷区实际高度约束 `Math.max(80, keyboardHeightDp)` 与 `setMinimumHeight(dp(c, 80))` 两处、以及 `applyDiy()` 中 `slp.height` 一并改为 `40`，保证设到 40 时真正生效。
+2. **三个列表快捷键不收浮层**：`KeyboardKeyBindings.BuiltinAction.isListAction()` 统一判定 `frozen_list / unfrozen_list / all_list`；`SlotPanels.runShortcutBinding`、`AppListPanel.executeBindingForShortcut`、`AppListPanel.launchBinding` 三处入口对该类动作跳过 `collapseFloat()`；`executeBuiltin` 调 `WorkbenchManager.showAppsList(keepFloat = true, filterOverride = filter)`，其余快捷键保持「先收浮层再执行」。
+3. **文件结果「在其他应用中打开」**：`QuickSearchBridge.execute` 新增 `filechooser:` 分支（`ACTION_VIEW` + `FLAG_GRANT_READ_URI_PERMISSION` + `Intent.createChooser`，`resolveActivity` 无匹配时回写 `lastError="没有可打开此文件的应用"`）；`SlotPanels.onRowLongClick` 新增 FILE 分支：打开文件 / 在其他应用中打开 / 复制文件名 / 复制路径/URI / 设置触发词。
+4. **联系人中文名检索**：`QuickSearchSources.searchContacts` 对中文查询放开单字门槛，并新增 `scoreChineseContactName()`（精确 100 / 前缀 96 / 包含 88（单字 86）/ 顺序子序列 74+ / 全字命中 60），英文与号码仍走上游 `FuzzyMatcher` 容错。
+
+**逻辑实证（release 编译类 JVM 直调）**：
+- 中文联系人：`张→张三 96`、`张→李张伟 86`、`伟→张伟 86`、`张三→张三丰 96`、`张明→张小明 78`、`小明→王小明 88`、`王小明→王小明 100`、`张伟→张伟 (工作) 96`、`伟张→张伟 60`、`张→李雷 0`。
+- `isListAction`：`frozen_list/unfrozen_list/all_list = true`，`power_save/one_key_freeze = false`。
+
+**红线/缓存**：`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 源码与包内一致；零模型 token。
+
+**验证**：BUILD SUCCESSFUL；`aapt versionCode=277 / versionName=7.39-shortcut-height-40-list-keepfloat-file-chooser-cn-contacts`；签名 SHA-256 前缀 `d1bb29c2`；整包 190,373,230 字节 / MD5 `b3d1a9172bcae52f6051b92c0138e906`。
+**版本号**：276→277。
+**交付**：`/workspace/Lumetro-v7.39-shortcut-height-40-list-keepfloat-file-chooser-cn-contacts.apk`；旧 v7.38 已清理。
+
 ## 2026-12-23 21:52 · v7.38-dialog-beautify-cn-reminder-notif（次级页面美化 + 中文数字提醒 + 通知可见性 + 最佳匹配逻辑重塑）
 
 **用户诉求**：「美化一下书签笔记这种次级页面。提醒中我希望支持中文数字，比如十分钟后提醒我。通知似乎看不到，你检查一下。最佳匹配是什么逻辑？在中文语境里似乎不能让人理解。」

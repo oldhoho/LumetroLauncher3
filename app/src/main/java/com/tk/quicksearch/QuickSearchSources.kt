@@ -104,7 +104,9 @@ object QuickSearchSources {
             ))
         }
         val qNorm = SearchTextNormalizer.normalizeForSearch(query)
-        if (qNorm.length < 2) return emptyList()
+        // v7.39: 中文姓名允许单字检索（如「张」「伟」），英文/数字仍保持 ≥2 字门槛
+        val hasCjk = qNorm.any { it.code in 0x3400..0x9FFF || it.code in 0xF900..0xFAFF }
+        if (qNorm.length < 2 && !hasCjk) return emptyList()
         val out = ArrayList<Pair<Int, QuickSearchBridge.Row>>(32)
         val proj = arrayOf(
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
@@ -128,8 +130,11 @@ object QuickSearchSources {
                 val id = if (iId >= 0) cur.getLong(iId) else continue
                 if (!seen.add(id)) continue
                 if (name.isEmpty() && num.isEmpty()) continue
-                val nameScore = FuzzyMatcher.score(qNorm, SearchTextNormalizer.normalizeForSearch(name))
-                val numScore = if (num.isNotEmpty() && qNorm.any { it.isDigit() })
+                // v7.39: 中文名走包含/前缀/子序列匹配，避免上游编辑距离对中文噪声过高；
+                // 英文/数字保留上游 FuzzyMatcher 容错与号码匹配。
+                val nameScore = if (hasCjk) scoreChineseContactName(qNorm, name)
+                    else FuzzyMatcher.score(qNorm, SearchTextNormalizer.normalizeForSearch(name))
+                val numScore = if (!hasCjk && num.isNotEmpty() && qNorm.any { it.isDigit() })
                     FuzzyMatcher.score(query, num.replace(Regex("[\\s\\-+()]"), "")) else 0
                 val best = maxOf(nameScore, numScore)
                 if (best < 45) continue
@@ -140,6 +145,30 @@ object QuickSearchSources {
             }
         }
         return out.sortedByDescending { it.first }.take(limit.coerceIn(1, 8)).map { it.second }
+    }
+
+    /** v7.39: 中文联系人名匹配——精确/前缀/包含/顺序子序列，避免编辑距离对中文的高噪声。 */
+    @JvmStatic
+    fun scoreChineseContactName(query: String, name: String): Int {
+        val q = SearchTextNormalizer.compactForSearch(SearchTextNormalizer.normalizeForSearch(query))
+        val n = SearchTextNormalizer.compactForSearch(SearchTextNormalizer.normalizeForSearch(name))
+        if (q.isEmpty() || n.isEmpty()) return 0
+        if (q == n) return 100
+        if (n.startsWith(q)) return 96
+        if (n.contains(q)) return if (q.length == 1) 86 else 88
+        // 顺序子序列：如「张明」→「张小明」、「李雷」→「李雷雷」
+        var qi = 0
+        var hits = 0
+        for (ch in n) {
+            if (qi < q.length && ch == q[qi]) {
+                qi++
+                hits++
+            }
+        }
+        if (qi == q.length) return 74 + (hits * 12) / (n.length + hits)
+        // 多字乱序但全部命中（如「伟张」→「张伟」）
+        if (q.length >= 2 && q.all { it in n }) return 60
+        return 0
     }
 
     fun searchShortcuts(context: Context, query: String, limit: Int): List<QuickSearchBridge.Row> {

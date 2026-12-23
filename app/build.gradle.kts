@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 276
-        versionName = "7.38-dialog-beautify-cn-reminder-notif"
+        versionCode = 277
+        versionName = "7.39-shortcut-height-40-list-keepfloat-file-chooser-cn-contacts"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
