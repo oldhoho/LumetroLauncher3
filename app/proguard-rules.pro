@@ -24,6 +24,7 @@
 # v7.25: Quick Search (MIT) core algorithms + native bridge called from Java SlotPanels
 -keep class com.tk.quicksearch.QuickSearchBridge { *; }
 -keep class com.tk.quicksearch.QuickSearchBridge$Row { *; }
+-keep class com.tk.quicksearch.QuickSearchSources { *; }
 -keep class com.tk.quicksearch.search.** { *; }
 -keep class com.tk.quicksearch.tools.calculator.CalculatorUtils { *; }
 -keep class com.tk.quicksearch.tools.unitConverter.UnitConverterUtils { *; }

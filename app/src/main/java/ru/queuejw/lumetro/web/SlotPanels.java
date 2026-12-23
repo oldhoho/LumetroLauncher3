@@ -1993,6 +1993,7 @@ public final class SlotPanels {
                 uiPost(() -> {
                     if (activeTab != 1 || !query.equals(lastGlobalQuery)) return;
                     chatList.removeAllViews();
+                    if (chatStatus != null) chatStatus.setText("●  Quick Search · " + rows.size() + " 条结果");
                     if (rows.isEmpty()) {
                         TextView none = label(c, "无匹配结果", 13, C_SUB);
                         none.setGravity(Gravity.CENTER);
@@ -2012,9 +2013,17 @@ public final class SlotPanels {
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(dp(c, 8), dp(c, 8), dp(c, 8), dp(c, 8));
-            String badge = "APP".equals(r.getKind()) ? "应用" :
-                    "FILE".equals(r.getKind()) ? "文件" :
-                    "TOOL".equals(r.getKind()) ? "工具" : "网页";
+            String badge;
+            switch (r.getKind()) {
+                case "APP": badge = "应用"; break;
+                case "FILE": badge = "文件"; break;
+                case "TOOL": badge = "工具"; break;
+                case "SETTING": badge = "设置"; break;
+                case "CONTACT": badge = "联系人"; break;
+                case "SHORTCUT": badge = "快捷"; break;
+                case "PERM": badge = "权限"; break;
+                default: badge = "网页"; break;
+            }
             TextView tag = label(c, badge, 10, C_SUB);
             tag.setPadding(dp(c, 6), dp(c, 2), dp(c, 6), dp(c, 2));
             row.addView(tag, new LinearLayout.LayoutParams(
@@ -2039,10 +2048,32 @@ public final class SlotPanels {
                 if (!ok) ru.queuejw.lumetro.utils.FloatToast.show(c, "无法打开：" + r.getTitle(), Toast.LENGTH_SHORT);
             });
             row.setOnLongClickListener(v -> {
+                final boolean isContact = "CONTACT".equals(r.getKind()) && r.getAction().startsWith("contact:tel:");
+                final String[] items = isContact
+                        ? new String[]{"拨号", "发短信", "复制号码", "复制姓名"}
+                        : new String[]{"复制标题", "复制动作/路径"};
                 showMenuDialog(new android.app.AlertDialog.Builder(c)
                         .setTitle(r.getTitle())
-                        .setItems(new String[]{"复制标题", "复制动作/路径"}, (d, which) -> {
-                            String val = which == 0 ? r.getTitle() : r.getAction();
+                        .setItems(items, (d, which) -> {
+                            String val;
+                            if (isContact) {
+                                String num = r.getAction().substring("contact:tel:".length());
+                                if (which == 0) {
+                                    com.tk.quicksearch.QuickSearchBridge.execute(c, r.getAction());
+                                    return;
+                                }
+                                if (which == 1) {
+                                    android.content.Intent sms = new android.content.Intent(
+                                            android.content.Intent.ACTION_SENDTO, android.net.Uri.parse("smsto:" + num));
+                                    sms.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                    try { c.startActivity(sms); }
+                                    catch (Throwable t) { ru.queuejw.lumetro.utils.FloatToast.show(c, "无法打开短信", Toast.LENGTH_SHORT); }
+                                    return;
+                                }
+                                val = which == 2 ? num : r.getTitle();
+                            } else {
+                                val = which == 0 ? r.getTitle() : r.getAction();
+                            }
                             android.content.ClipboardManager cm = (android.content.ClipboardManager)
                                     c.getSystemService(Context.CLIPBOARD_SERVICE);
                             if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("QuickSearch", val));
@@ -2056,11 +2087,12 @@ public final class SlotPanels {
         private void showGlobalSyntaxDialog() {
             showMenuDialog(new android.app.AlertDialog.Builder(c)
                     .setTitle("Quick Search 语法")
-                    .setMessage("实时模糊匹配应用名/缩写/首字母（如 yt → YouTube）\n"
+                    .setMessage("统一检索：应用/快捷/设置/联系人/文件/工具/网页\n"
+                            + "应用缩写：yt → YouTube；引擎别名：g 天气 / ddg / bing / bd / yt\n"
                             + "计算器：100*25+30 / 20% off 80\n"
                             + "单位换算：100 USD to EUR / 10 km to mi\n"
                             + "文件扩展名：ext:pdf 或 .jpg 合同\n"
-                            + "回车或 ➤ 立即检索；点结果打开，长按复制")
+                            + "回车或 ➤ 立即检索；点结果打开，长按复制/拨号/短信")
                     .setPositiveButton("知道了", null));
         }
 

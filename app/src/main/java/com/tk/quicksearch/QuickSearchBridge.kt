@@ -7,6 +7,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.MediaStore
+import android.provider.Settings
 import com.tk.quicksearch.search.apps.AppSearchAlgorithm
 import com.tk.quicksearch.search.apps.FuzzyAppSearchStrategy
 import com.tk.quicksearch.search.files.FileSearchAlgorithm
@@ -101,13 +102,19 @@ object QuickSearchBridge {
             }
         }
 
-        // 4) Web search shortcuts (Quick Search style)
-        val enc = runCatching { URLEncoder.encode(q, "UTF-8") }.getOrDefault(q)
-        out.add(Row("WEB", "Google 搜索「$q」", "google.com", "web:https://www.google.com/search?q=$enc", 1))
-        out.add(Row("WEB", "Bing 搜索「$q」", "bing.com", "web:https://www.bing.com/search?q=$enc", 1))
-        out.add(Row("WEB", "百度搜索「$q」", "baidu.com", "web:https://www.baidu.com/s?wd=$enc", 1))
-        out.add(Row("WEB", "YouTube 搜索「$q」", "youtube.com", "web:https://www.youtube.com/results?search_query=$enc", 1))
-        return out
+        // 4) App shortcuts (LauncherApps static/dynamic shortcuts)
+        runCatching { out.addAll(QuickSearchSources.searchShortcuts(context, q, limit)) }
+
+        // 5) Device settings (Quick Search DeviceSettingsSearchAlgorithm)
+        runCatching { out.addAll(QuickSearchSources.searchSettings(context, q, limit)) }
+
+        // 6) Contacts (Quick Search FuzzyMatcher ranking)
+        runCatching { out.addAll(QuickSearchSources.searchContacts(context, q, limit)) }
+
+        // 7) Web search engines + aliases (g / ddg / bing / bd / yt)
+        runCatching { out.addAll(QuickSearchSources.searchEngines(q)) }
+
+        return out.sortedByDescending { it.score }
     }
 
     private data class ExtQuery(val ext: String, val nameQuery: String)
@@ -207,16 +214,31 @@ object QuickSearchBridge {
                     context.startActivity(intent)
                     true
                 }
-                "file", "web" -> {
+                "file", "web", "contact" -> {
                     val uri = Uri.parse(payload)
-                    val intent = Intent(Intent.ACTION_VIEW)
+                    val intent = Intent(Intent.ACTION_VIEW, uri)
                     if (kind == "file") {
                         intent.setDataAndType(uri, guessMime(payload))
                         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    } else {
-                        intent.data = uri
+                    } else if (kind == "contact") {
+                        intent.action = Intent.ACTION_DIAL
                     }
                     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(intent)
+                    true
+                }
+                "setting" -> {
+                    val intent = Intent.parseUri(payload, Intent.URI_INTENT_SCHEME)
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(intent)
+                    true
+                }
+                "shortcut" -> QuickSearchSources.startShortcut(context, payload)
+                "perm" -> {
+                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:" + context.packageName)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
                     context.startActivity(intent)
                     true
                 }

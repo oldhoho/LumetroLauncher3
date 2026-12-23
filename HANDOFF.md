@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-23 11:45**，当前版本 **v7.25-quick-search-global-tab / versionCode 263**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.25；**GitHub 远端停在 `72b8bc3`（v7.23）**，v7.25 本地已提交待推送。
+> 最后更新：**2026-12-23 12:31**，当前版本 **v7.26-quick-search-unified-sources / versionCode 264**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.26；**GitHub 远端停在 `72b8bc3`（v7.23）**，v7.25/v7.26 本地已提交待推送。
 
 ---
 
@@ -11,21 +11,21 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.25，已构建）
+### 当前交付状态（v7.26，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.25-quick-search-global-tab.apk` |
-| 大小 / MD5 | 190,288,826 字节 / `5b76a92bc03b51e58851f2fb5e68801b` |
-| 版本 | versionCode 263 / `7.25-quick-search-global-tab` |
+| APK | `/workspace/Lumetro-v7.26-quick-search-unified-sources.apk` |
+| 大小 / MD5 | 190,300,126 字节 / `eae594397edec27d67bc838b1c3a1c03` |
+| 版本 | versionCode 264 / `7.26-quick-search-unified-sources` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | 2026-12-23 11:46 推送成功（`shared to user-selected app`） |
-| 旧包 | v7.24 Pinpoint 与 v7.23 及更早 `/workspace/*.apk` 已归档清理，只留 v7.25 |
-| WORKLOG | 已记录到 v7.25 |
+| 分享卡 | 2026-12-23 12:31 推送成功（`shared to user-selected app`） |
+| 旧包 | v7.25 及更早 `/workspace/*.apk` 已归档清理，只留 v7.26 |
+| WORKLOG | 已记录到 v7.26 |
 
-### v7.25 关键实现要点
-- **Quick Search「全局」tab**：`com.tk.quicksearch` 下移植 38 文件 / 5,398 行 MIT 核心算法（模糊匹配、应用缩写/首字母/容错、文件类型与排序、计算器、单位换算），无 Compose/Room 依赖；`QuickSearchBridge.kt` 为唯一桥接；`SlotPanels.SearchPanel.onTab(1)` 复用 `chatWrap` 显示结果，120ms 防抖，弹窗走 `showMenuDialog`，未动 `aiFloatLp`。后续扩联系人/日历/笔记/引擎可直接沿用此桥接模式。
+### v7.25–v7.26 关键实现要点
+- **Quick Search「全局」tab**：`com.tk.quicksearch` 下移植 41 文件 / 5,876 行 MIT 核心算法（模糊匹配、应用缩写/首字母/容错、文件类型与排序、设备设置搜索与策略、计算器、单位换算），无 Compose/Room 依赖；`QuickSearchBridge.kt` 汇总 + `QuickSearchSources.kt` 本地数据源；`SlotPanels.SearchPanel.onTab(1)` 复用 `chatWrap` 显示结果，120ms 防抖，弹窗走 `showMenuDialog`，未动 `aiFloatLp`。数据源：应用、快捷方式、36 项系统设置、联系人（`READ_CONTACTS`）、文件（MediaStore）、计算器/换算、5 引擎 alias。后续扩日历/笔记/书签/提醒/工具可直接沿用此桥接模式。
 
 ### v7.23 关键实现要点
 - **两槽各自侧边栏背景 DIY**：`chat.html` / `normal.html` 侧边栏「设置 → 本槽背景」独立颜色 + 不透明度，localStorage `cx.slotBg.chat` / `cx.slotBg.normal`，前端 `<style id="cx-slot-bg">` 单层背景；原生 `NativeBridge.setSlotWebBg` 同步，槽 1/3 有独立设置时原生不再注入 `lumetro-panel-alpha` 且 `consoleRootView` 让出，仅当前 `slotContainers[activeSlot]` 提供单层背景；点「跟随全局」回退 v7.22 逻辑。

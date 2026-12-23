@@ -1,5 +1,22 @@
 # 工作日志
 
+## 2026-12-23 12:31 · v7.26-quick-search-unified-sources（全局 tab 本地数据源补全）
+
+**用户诉求**：确认 v7.25 只是基本功能还是框架，并继续下一步。
+
+**现状澄清**：v7.25 是真实可运行的核心算法 + 最小可验子集（应用模糊匹配/FTS 式排序、计算器/单位换算、文件检索、网页入口），非空框架，但未覆盖 Quick Search 其余数据源与工具。本版按「统一搜索」补齐本地数据源。
+
+**改动（纯原生，零 Compose，零后端/前端红线改动）**：
+1. 原样移植 Quick Search `DeviceSetting.kt` / `DeviceSettingsSearchAlgorithm.kt` / `DeviceSettingsSearchPolicy.kt`（478 行，MIT）；新增 `QuickSearchSources.kt`：36 项标准 Android 设置目录（含悬浮窗/安装未知应用/所有文件访问等 Lumetro 专项权限入口，按 minSdk 过滤，Intent 序列化到 `setting:` 动作），用 `DeviceSettingsSearchAlgorithm.searchPrepared` 模糊检索。
+2. 联系人搜索：`ContactsContract.CommonDataKinds.Phone` 查询 + `Quick Search FuzzyMatcher.score` / `SearchTextNormalizer` 排序；Manifest 新增 `READ_CONTACTS`；无权限时给 `PERM` 行点击跳应用详情授权；联系人点按拨号，长按菜单「拨号 / 发短信 / 复制号码 / 复制姓名」。
+3. 应用快捷方式：`LauncherApps.ShortcutQuery`（API 25+，DYNAMIC/MANIFEST/PINNED）缓存 5 分钟 + `FuzzyMatcher` 排序，`LauncherApps.startShortcut` 启动，异常安全兜底。
+4. 搜索引擎 alias：`g` / `ddg` / `bing` / `bd` / `yt` 命中时对应引擎置顶，其余保留为次级；`QuickSearchBridge.query` 全源按 score 归并排序；`SlotPanels` 顶栏显示结果条数，徽标细分应用/文件/工具/设置/联系人/快捷/权限/网页，语法速查同步更新。
+5. `proguard-rules.pro` 补 `QuickSearchSources` keep。
+
+**验证**：versionCode 264 / `7.26-quick-search-unified-sources`；190,300,126 字节；MD5 `eae594397edec27d67bc838b1c3a1c03`；签名 SHA-256 前缀 `d1bb29c2`（可直接覆盖 v7.25/v7.23）；`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c`（包内=源码，零 cache miss）；dex 复核 `QuickSearchBridge` / `QuickSearchSources` / `DeviceSettingsSearchAlgorithm` / `DeviceSetting` 保留；APK 权限含 `READ_CONTACTS`。`/workspace` 只留 v7.26，v7.25 已归档。
+
+**版权与后续**：仍含 Quick Search（MIT，Copyright © 2025 Teja Karlapudi）衍生代码；联系人/日历/笔记/书签/提醒/通知历史/日期时间/天气/词典/31 引擎与 Quick Answer 中，日历/笔记/书签/提醒/通知历史与联网工具留待后续。
+
 ## 2026-12-23 11:45 · v7.25-quick-search-global-tab（回退 v7.24 Pinpoint，改移植 Quick Search 到「全局」tab）
 
 **用户诉求**：回退到 v7.23，改移植 `https://github.com/teja2495/quick-search.git`（认为更契合）。
