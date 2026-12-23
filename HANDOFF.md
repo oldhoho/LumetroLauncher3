@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-23 13:13**，当前版本 **v7.28-file-tab-grouped-zh-tools / versionCode 266**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.28；**GitHub 远端停在 `72b8bc3`（v7.23）**，v7.25–v7.28 本地已提交待推送。
+> 最后更新：**2026-12-23 15:07**，当前版本 **v7.29-file-search-fix-grid-results / versionCode 267**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.29；**GitHub 远端停在 `72b8bc3`（v7.23）**，v7.25–v7.29 本地已提交待推送。
 
 ---
 
@@ -11,18 +11,22 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.28，已构建）
+### 当前交付状态（v7.29，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.28-file-tab-grouped-zh-tools.apk` |
-| 大小 / MD5 | 190,304,778 字节 / `c19980a89f1d5de3d5581afbf6d3b730` |
-| 版本 | versionCode 266 / `7.28-file-tab-grouped-zh-tools` |
+| APK | `/workspace/Lumetro-v7.29-file-search-fix-grid-results.apk` |
+| 大小 / MD5 | 190,307,126 字节 / `7893f6a3b2237c64ebdb3f36c8afec35` |
+| 版本 | versionCode 267 / `7.29-file-search-fix-grid-results` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | 2026-12-23 13:13 三次 `-32001 Request timed out`，待重推 |
-| 旧包 | v7.27 及更早 `/workspace/*.apk` 已归档清理，只留 v7.28 |
-| WORKLOG | 已记录到 v7.28 |
+| 分享卡 | v7.28 分享卡 14:59 已重推成功；v7.29 尚未推分享卡 |
+| 旧包 | v7.28 及更早 `/workspace/*.apk` 已归档清理，只留 v7.29 |
+| WORKLOG | 已记录到 v7.29 |
+
+### v7.29 关键实现要点
+- **文件检索修复**：`ContentResolver.query` 的 `sortOrder` 严禁带 `LIMIT`（抛 `Invalid token LIMIT`）；`QuickSearchBridge.loadFileCandidates` 与 `QuickSearchSources.searchContacts` 均已移除，上限改在游标循环内控制。LIKE 输入转义 `%/_/\` + `ESCAPE '\'`；补 `RELATIVE_PATH` 列。`queryFiles` 对单字符（如 `1`）与仅 `ext:pdf` 走本地时间排序分支，绕过 Quick Search 原算法 `>=2` 字符门槛。
+- **全局结果按类型分化**：`SlotPanels.SearchPanel` 应用 4 列真图标网格（`appIconCache`），工具粗体强调卡，文件扩展名色块，联系人首字母圆形头像，其余分区色块 + 右箭头；分组标题条 C_CARD，默认折叠到默认条数（工具2/应用8/快捷3/设置3/联系人3/文件6/网页2），点击标题或「展开更多/收起」切换；点击/长按抽 `activateRow` / `onRowLongClick` 共用。
 
 ### v7.27–v7.28 关键实现要点
 - **tab 指示块**：v7.27 的 `LayerDrawable` 第二层会铺满底色导致背景被字体色污染，v7.28 恢复纯色 `activeBg`；保留 `PREF_SEARCH_TAB` 持久化 + `restoreTab()` 在 `summonFloat`/`ensureAiFloatShown`/`gotoSlot` 同步复位；非快捷 tab 空白/滑动不清空输入与结果；结果点击/拨号/短信执行前先 `collapseFloat()`；快捷方式 `shortcut:pkg/id` 三级回退；`QuickSearchBridge.getLastError()` 给出精确失败提示。

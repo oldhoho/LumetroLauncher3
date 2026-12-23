@@ -1,5 +1,25 @@
 # 工作日志
 
+## 2026-12-23 15:07 · v7.29-file-search-fix-grid-results（修复文件检索 Invalid token LIMIT + 全局结果按类型定制布局）
+
+**用户反馈（v7.28 实机，附截图）**：①「文件」tab 输入 `1` 报 `检索失败：Invalid token LIMIT`；② 全局搜索不必全用列表排列，应用之类用网格更合理，其余自行设计。
+
+**根因（代码实证）**：
+1. `QuickSearchBridge.loadFileCandidates` 把 `LIMIT 2000` 拼进 `ContentResolver.query` 的 `sortOrder`；Android `SQLiteQueryBuilder` 不接受 sortOrder 中的 LIMIT 子句，直接抛 `Invalid token LIMIT`（`QuickSearchSources.searchContacts` 同样把 `LIMIT 3000` 拼进 sortOrder，但被 `runCatching` 静默吞掉，导致联系人检索实际一直为空）。
+2. Quick Search 原 `FileSearchAlgorithm.filterCandidates` 对 `normalizedQuery.length < 2` 直接返回空列表，因此即使修好 SQL，单字符 `1` 仍会「无匹配结果」。
+
+**改动（纯原生，零红线改动）**：
+1. **修 SQL 与单字符检索**：`QuickSearchBridge.loadFileCandidates` 的 `sortOrder` 只保留 `${DATE_MODIFIED} DESC`，2000 条上限改在游标循环内 `out.size < 2000`；LIKE 输入转义 `%`/`_`/`\` 并加 `ESCAPE '\'`；API 29+ 读取 `RELATIVE_PATH` 填 `DeviceFile.relativePath`，文件副标题显示「类型 · 路径」。`queryFiles` 对 `fileQ.length < 2` 与仅 `ext:pdf` 走本地分支（名称包含 + 修改时间倒序），≥2 字符仍走 Quick Search `FileSearchAlgorithm` 排序。`QuickSearchSources.searchContacts` 同步去掉 sortOrder 里的 `LIMIT`，改循环 `scanned++ < 3000`。
+2. **结果布局按类型分化（`SlotPanels.SearchPanel`）**：
+   - **应用 APP**：4 列图标网格，真应用图标（`PackageManager.getApplicationIcon` + `ConcurrentHashMap` 缓存，失败回退首字母色块），单元格 78dp 圆角卡片，点击启动 / 长按菜单。
+   - **即时工具 TOOL**：15sp 粗体结果卡 + 算式副标题，点击复制不收浮层。
+   - **文件 FILE**：扩展名彩色方块（PDF/JPG/APK…）+ 文件名 + 类型·路径；**联系人 CONTACT**：姓名首字圆形头像 + 姓名/号码；**快捷/设置/网页/权限**：分区色块 + 标题/副标题 + 右箭头。
+   - **分区交互**：分组标题条改为 C_CARD 圆角条，默认各分区折叠到默认条数（工具 2 / 应用 8=2 行 / 快捷 3 / 设置 3 / 联系人 3 / 文件 6 / 网页 2），点标题或「展开更多/收起」切换；点击/长按逻辑抽为 `activateRow` / `onRowLongClick` 供网格与列表共用。语法弹窗同步更新（单字符可用 / 应用网格）。
+
+**验证**：versionCode 267 / `7.29-file-search-fix-grid-results`；190,307,126 字节；MD5 `7893f6a3b2237c64ebdb3f36c8afec35`；签名 SHA-256 前缀 `d1bb29c2`（同 v7.02–v7.28，可直接覆盖安装）；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`（包内=源码，零 cache miss）；源码 `sortOrder LIMIT` 残留 0；dex 字符串复核「单字符可用」「4 列图标网格」「展开更多」「文件检索语法」均入包；`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore）。v7.28 已归档至临时 artifact 目录，`/workspace` 只留 v7.29。
+
+**待实机验收**：①「文件」tab 输入 `1` / 文件名 / `ext:pdf` 均有结果、不再报 `Invalid token LIMIT`；②「全局」tab 应用以 4 列图标网格显示、默认折叠、点标题与「展开更多」正常；③联系人搜索恢复；④点击/长按结果、复制、跳转不收/先收浮层行为无回归；⑤后端红线零 cache miss。
+
 ## 2026-12-23 13:13 · v7.28-file-tab-grouped-zh-tools（指示块颜色修正 + 文件独立 tab + 分类折叠 + 中文工具）
 
 **用户反馈（v7.27 实机）**：① 指示块修复导致字体颜色与背景颜色都被字体颜色设置；② 文件搜索应单独迁移到「文件」标签；③ 优化/移植原项目对不同类型搜索结果的分类折叠逻辑；④ 计算器和单位换算尽量转为中文习惯。

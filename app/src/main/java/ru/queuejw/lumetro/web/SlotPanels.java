@@ -197,7 +197,10 @@ public final class SlotPanels {
         // v7.28: 移植 Quick Search 按类型分组折叠逻辑（原项目 ExpandableResultsCard / SectionRenderingState）
         private final java.util.List<com.tk.quicksearch.QuickSearchBridge.Row> lastResultRows =
                 new java.util.ArrayList<>();
-        private final java.util.Set<String> collapsedSections = new java.util.HashSet<>();
+        // v7.29: 默认各分区折叠到默认条数（应用 2 行网格 / 其余 2-6 条），点标题或「展开更多」展开全部
+        private final java.util.Set<String> collapsedSections =
+                new java.util.HashSet<>(java.util.Arrays.asList(
+                        "TOOL", "APP", "SHORTCUT", "SETTING", "CONTACT", "FILE", "WEB"));
         private int lastResultTab = -1;
 
         public void setPanelAlpha(float alpha) {
@@ -2007,7 +2010,7 @@ public final class SlotPanels {
         private static final String[] SECTION_TITLES = {
                 "即时工具", "应用", "应用快捷方式", "系统设置", "联系人", "文件", "网页搜索"
         };
-        private static final int[] SECTION_COLLAPSED_LIMIT = {2, 3, 3, 3, 3, 6, 2};
+        private static final int[] SECTION_COLLAPSED_LIMIT = {2, 8, 3, 3, 3, 6, 2};
 
         /** v7.28: 渲染「全局」/「文件」tab 检索结果，按类型分组并支持折叠/展开。 */
         private void renderGlobalResults(String q, int tab) {
@@ -2056,7 +2059,116 @@ public final class SlotPanels {
             }, "qs-global-search").start();
         }
 
-        /** v7.28: 仿 Quick Search 分区 + 折叠：分组标题可点，超默认条数显示「展开更多」。 */
+        /** v7.29: 按分区渲染，应用用 4 列图标网格，工具强调卡片，其余按类型图标列表。 */
+        private android.graphics.drawable.GradientDrawable cardBg(int color, int radiusDp) {
+            android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+            gd.setColor(color);
+            gd.setCornerRadius(dp(c, radiusDp));
+            return gd;
+        }
+
+        private static int sectionColor(String kind) {
+            switch (kind) {
+                case "TOOL": return 0xFF4BB58C;
+                case "APP": return 0xFF5573E8;
+                case "SHORTCUT": return 0xFF4FA3A5;
+                case "SETTING": return 0xFF7C8BA1;
+                case "CONTACT": return 0xFF9B7BD4;
+                case "FILE": return 0xFFD08A4A;
+                case "PERM": return 0xFFC95858;
+                default: return 0xFFB56A8C;
+            }
+        }
+
+        private static String sectionGlyph(String kind, String title) {
+            switch (kind) {
+                case "TOOL": return "=";
+                case "APP": return "应";
+                case "SHORTCUT": return "捷";
+                case "SETTING": return "设";
+                case "CONTACT": return title == null || title.isEmpty() ? "人" : title.substring(0, 1);
+                case "FILE": return "档";
+                case "PERM": return "权";
+                default: return "搜";
+            }
+        }
+
+        private static String fileExtLabel(String name) {
+            int dot = name == null ? -1 : name.lastIndexOf('.');
+            if (dot < 0 || dot >= name.length() - 1) return "FILE";
+            String e = name.substring(dot + 1).toUpperCase(java.util.Locale.ROOT);
+            return e.length() > 4 ? e.substring(0, 4) : e;
+        }
+
+        private final java.util.Map<String, android.graphics.drawable.Drawable> appIconCache =
+                new java.util.concurrent.ConcurrentHashMap<>();
+
+        private android.graphics.drawable.Drawable appIcon(String pkg) {
+            if (pkg == null || pkg.isEmpty()) return null;
+            if (appIconCache.containsKey(pkg)) return appIconCache.get(pkg);
+            try {
+                android.graphics.drawable.Drawable d = c.getPackageManager().getApplicationIcon(pkg);
+                appIconCache.put(pkg, d);
+                return d;
+            } catch (Throwable t) {
+                appIconCache.put(pkg, null);
+                return null;
+            }
+        }
+
+        /** v7.29: 应用分区 4 列图标网格。 */
+        private LinearLayout buildAppGrid(java.util.List<com.tk.quicksearch.QuickSearchBridge.Row> group, int limit) {
+            LinearLayout grid = new LinearLayout(c);
+            grid.setOrientation(LinearLayout.VERTICAL);
+            int n = Math.min(limit, group.size());
+            for (int i = 0; i < n; i += 4) {
+                LinearLayout line = new LinearLayout(c);
+                line.setOrientation(LinearLayout.HORIZONTAL);
+                line.setGravity(Gravity.CENTER_VERTICAL);
+                for (int j = i; j < Math.min(i + 4, n); j++) {
+                    final com.tk.quicksearch.QuickSearchBridge.Row r = group.get(j);
+                    LinearLayout cell = new LinearLayout(c);
+                    cell.setOrientation(LinearLayout.VERTICAL);
+                    cell.setGravity(Gravity.CENTER_HORIZONTAL);
+                    cell.setPadding(dp(c, 3), dp(c, 8), dp(c, 3), dp(c, 7));
+                    cell.setBackground(cardBg(C_CARD, 9));
+                    int size = dp(c, 36);
+                    android.widget.FrameLayout slot = new android.widget.FrameLayout(c);
+                    String pkg = r.getAction().startsWith("app:") ? r.getAction().substring(4) : "";
+                    android.graphics.drawable.Drawable icon = appIcon(pkg);
+                    if (icon != null) {
+                        android.widget.ImageView iv = new android.widget.ImageView(c);
+                        iv.setImageDrawable(icon);
+                        slot.addView(iv, new android.widget.FrameLayout.LayoutParams(size, size));
+                    } else {
+                        TextView ph = label(c, r.getTitle().isEmpty() ? "应" : r.getTitle().substring(0, 1),
+                                15, C_TEXT);
+                        ph.setGravity(Gravity.CENTER);
+                        ph.setBackground(cardBg(sectionColor("APP"), 9));
+                        slot.addView(ph, new android.widget.FrameLayout.LayoutParams(size, size));
+                    }
+                    cell.addView(slot);
+                    TextView name = label(c, r.getTitle(), 11, C_TEXT);
+                    name.setSingleLine(true);
+                    name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    name.setGravity(Gravity.CENTER);
+                    name.setPadding(0, dp(c, 5), 0, 0);
+                    cell.addView(name);
+                    cell.setOnClickListener(v -> activateRow(r));
+                    cell.setOnLongClickListener(v -> onRowLongClick(r));
+                    line.addView(cell, new LinearLayout.LayoutParams(0, dp(c, 78), 1f));
+                    if (j < Math.min(i + 4, n) - 1) {
+                        line.addView(new View(c), new LinearLayout.LayoutParams(dp(c, 4), 1));
+                    }
+                }
+                LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                glp.topMargin = dp(c, 3);
+                grid.addView(line, glp);
+            }
+            return grid;
+        }
+
         private void renderGroupedRows() {
             if (chatList == null) return;
             chatList.removeAllViews();
@@ -2078,20 +2190,28 @@ public final class SlotPanels {
                 final boolean collapsed = collapsedSections.contains(kind);
                 final int limit = collapsed ? SECTION_COLLAPSED_LIMIT[s] : group.size();
                 TextView header = label(c, (collapsed ? "▸  " : "▾  ")
-                        + SECTION_TITLES[s] + " · " + group.size(), 11, C_SUB);
-                header.setPadding(dp(c, 10), dp(c, 7), dp(c, 10), dp(c, 3));
+                        + SECTION_TITLES[s] + " · " + group.size(), 11, C_TEXT);
+                header.setPadding(dp(c, 8), dp(c, 7), dp(c, 8), dp(c, 5));
+                header.setBackground(cardBg(C_CARD, 7));
                 header.setOnClickListener(v -> {
                     if (collapsed) collapsedSections.remove(kind);
                     else collapsedSections.add(kind);
                     renderGroupedRows();
                 });
-                chatList.addView(header);
-                for (int i = 0; i < Math.min(limit, group.size()); i++) {
-                    chatList.addView(buildGlobalRow(group.get(i)));
+                LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                hp.topMargin = dp(c, 6);
+                chatList.addView(header, hp);
+                if ("APP".equals(kind)) {
+                    chatList.addView(buildAppGrid(group, limit));
+                } else {
+                    for (int i = 0; i < Math.min(limit, group.size()); i++) {
+                        chatList.addView(buildGlobalRow(group.get(i)));
+                    }
                 }
                 if (group.size() > limit) {
                     TextView more = label(c, "展开更多（还有 " + (group.size() - limit) + " 条） ▾", 11, C_SUB);
-                    more.setPadding(dp(c, 14), dp(c, 5), dp(c, 10), dp(c, 5));
+                    more.setPadding(dp(c, 12), dp(c, 5), dp(c, 10), dp(c, 5));
                     more.setOnClickListener(v -> {
                         collapsedSections.remove(kind);
                         renderGroupedRows();
@@ -2099,7 +2219,7 @@ public final class SlotPanels {
                     chatList.addView(more);
                 } else if (!collapsed && group.size() > SECTION_COLLAPSED_LIMIT[s]) {
                     TextView less = label(c, "收起 ▴", 11, C_SUB);
-                    less.setPadding(dp(c, 14), dp(c, 5), dp(c, 10), dp(c, 5));
+                    less.setPadding(dp(c, 12), dp(c, 5), dp(c, 10), dp(c, 5));
                     less.setOnClickListener(v -> {
                         collapsedSections.add(kind);
                         renderGroupedRows();
@@ -2110,29 +2230,34 @@ public final class SlotPanels {
         }
 
         private View buildGlobalRow(com.tk.quicksearch.QuickSearchBridge.Row r) {
+            final String kind = r.getKind();
             LinearLayout row = new LinearLayout(c);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(c, 8), dp(c, 8), dp(c, 8), dp(c, 8));
-            String badge;
-            switch (r.getKind()) {
-                case "APP": badge = "应用"; break;
-                case "FILE": badge = "文件"; break;
-                case "TOOL": badge = "工具"; break;
-                case "SETTING": badge = "设置"; break;
-                case "CONTACT": badge = "联系人"; break;
-                case "SHORTCUT": badge = "快捷"; break;
-                case "PERM": badge = "权限"; break;
-                default: badge = "网页"; break;
-            }
-            TextView tag = label(c, badge, 10, C_SUB);
-            tag.setPadding(dp(c, 6), dp(c, 2), dp(c, 6), dp(c, 2));
-            row.addView(tag, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            row.setPadding(dp(c, 8), dp(c, 8), dp(c, 10), dp(c, 8));
+            row.setBackground(cardBg(C_CARD, 8));
+            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rp.topMargin = dp(c, 3);
+            row.setLayoutParams(rp);
+
+            int glyphSize = dp(c, 34);
+            TextView glyph = label(c, "FILE".equals(kind)
+                    ? fileExtLabel(r.getTitle()) : sectionGlyph(kind, r.getTitle()),
+                    "FILE".equals(kind) ? 9 : 13, Color.WHITE);
+            glyph.setGravity(Gravity.CENTER);
+            glyph.setSingleLine(true);
+            glyph.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            glyph.setBackground(cardBg(sectionColor(kind),
+                    "CONTACT".equals(kind) ? 18 : 8));
+            row.addView(glyph, new LinearLayout.LayoutParams(glyphSize, glyphSize));
+
             LinearLayout text = new LinearLayout(c);
             text.setOrientation(LinearLayout.VERTICAL);
-            text.setPadding(dp(c, 8), 0, dp(c, 4), 0);
-            TextView title = label(c, r.getTitle(), 13, C_TEXT);
+            text.setPadding(dp(c, 10), 0, dp(c, 4), 0);
+            boolean isTool = "TOOL".equals(kind);
+            TextView title = label(c, r.getTitle(), isTool ? 15 : 13, C_TEXT);
+            if (isTool) title.setTypeface(null, android.graphics.Typeface.BOLD);
             title.setSingleLine(true);
             title.setEllipsize(android.text.TextUtils.TruncateAt.END);
             text.addView(title);
@@ -2144,63 +2269,72 @@ public final class SlotPanels {
             }
             row.addView(text, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            row.setOnClickListener(v -> {
-                // v7.28: 即时工具结果（计算/换算）点击直接复制，不收浮层
-                if (r.getAction().startsWith("copy:")) {
-                    String val = r.getAction().substring(5);
-                    android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                            c.getSystemService(Context.CLIPBOARD_SERVICE);
-                    if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("QuickSearch", val));
-                    ru.queuejw.lumetro.utils.FloatToast.show(c, "已复制：" + val, Toast.LENGTH_SHORT);
-                    return;
-                }
-                // v7.27: 跳转外部应用/设置/网页前先收起 AI 浮层（2038），
-                // 否则新开的界面会被常驻浮层盖住；与快捷键点击行为一致。
-                try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
-                boolean ok = com.tk.quicksearch.QuickSearchBridge.execute(c, r.getAction());
-                String err = com.tk.quicksearch.QuickSearchBridge.getLastError();
-                if (!ok) ru.queuejw.lumetro.utils.FloatToast.show(c,
-                        "无法打开：" + r.getTitle()
-                                + (err == null || err.isEmpty() ? "" : "（" + err + "）"),
-                        Toast.LENGTH_SHORT);
-            });
-            row.setOnLongClickListener(v -> {
-                final boolean isContact = "CONTACT".equals(r.getKind()) && r.getAction().startsWith("contact:tel:");
-                final String[] items = isContact
-                        ? new String[]{"拨号", "发短信", "复制号码", "复制姓名"}
-                        : new String[]{"复制标题", "复制动作/路径"};
-                showMenuDialog(new android.app.AlertDialog.Builder(c)
-                        .setTitle(r.getTitle())
-                        .setItems(items, (d, which) -> {
-                            String val;
-                            if (isContact) {
-                                String num = r.getAction().substring("contact:tel:".length());
-                                if (which == 0) {
-                                    try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
-                                    com.tk.quicksearch.QuickSearchBridge.execute(c, r.getAction());
-                                    return;
-                                }
-                                if (which == 1) {
-                                    try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
-                                    android.content.Intent sms = new android.content.Intent(
-                                            android.content.Intent.ACTION_SENDTO, android.net.Uri.parse("smsto:" + num));
-                                    sms.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                                    try { c.startActivity(sms); }
-                                    catch (Throwable t) { ru.queuejw.lumetro.utils.FloatToast.show(c, "无法打开短信", Toast.LENGTH_SHORT); }
-                                    return;
-                                }
-                                val = which == 2 ? num : r.getTitle();
-                            } else {
-                                val = which == 0 ? r.getTitle() : r.getAction();
-                            }
-                            android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                                    c.getSystemService(Context.CLIPBOARD_SERVICE);
-                            if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("QuickSearch", val));
-                            ru.queuejw.lumetro.utils.FloatToast.show(c, "已复制", Toast.LENGTH_SHORT);
-                        }));
-                return true;
-            });
+            if (!isTool) {
+                TextView arrow = label(c, "›", 16, C_SUB);
+                arrow.setPadding(dp(c, 4), 0, 0, 0);
+                row.addView(arrow);
+            }
+            row.setOnClickListener(v -> activateRow(r));
+            row.setOnLongClickListener(v -> onRowLongClick(r));
             return row;
+        }
+
+        private void activateRow(com.tk.quicksearch.QuickSearchBridge.Row r) {
+            // v7.28: 即时工具结果（计算/换算）点击直接复制，不收浮层
+            if (r.getAction().startsWith("copy:")) {
+                String val = r.getAction().substring(5);
+                android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                        c.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("QuickSearch", val));
+                ru.queuejw.lumetro.utils.FloatToast.show(c, "已复制：" + val, Toast.LENGTH_SHORT);
+                return;
+            }
+            // v7.27: 跳转外部应用/设置/网页前先收起 AI 浮层（2038），
+            // 否则新开的界面会被常驻浮层盖住；与快捷键点击行为一致。
+            try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
+            boolean ok = com.tk.quicksearch.QuickSearchBridge.execute(c, r.getAction());
+            String err = com.tk.quicksearch.QuickSearchBridge.getLastError();
+            if (!ok) ru.queuejw.lumetro.utils.FloatToast.show(c,
+                    "无法打开：" + r.getTitle()
+                            + (err == null || err.isEmpty() ? "" : "（" + err + "）"),
+                    Toast.LENGTH_SHORT);
+        }
+
+        private boolean onRowLongClick(com.tk.quicksearch.QuickSearchBridge.Row r) {
+            final boolean isContact = "CONTACT".equals(r.getKind()) && r.getAction().startsWith("contact:tel:");
+            final String[] items = isContact
+                    ? new String[]{"拨号", "发短信", "复制号码", "复制姓名"}
+                    : new String[]{"复制标题", "复制动作/路径"};
+            showMenuDialog(new android.app.AlertDialog.Builder(c)
+                    .setTitle(r.getTitle())
+                    .setItems(items, (d, which) -> {
+                        String val;
+                        if (isContact) {
+                            String num = r.getAction().substring("contact:tel:".length());
+                            if (which == 0) {
+                                try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
+                                com.tk.quicksearch.QuickSearchBridge.execute(c, r.getAction());
+                                return;
+                            }
+                            if (which == 1) {
+                                try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
+                                android.content.Intent sms = new android.content.Intent(
+                                        android.content.Intent.ACTION_SENDTO, android.net.Uri.parse("smsto:" + num));
+                                sms.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                try { c.startActivity(sms); }
+                                catch (Throwable t) { ru.queuejw.lumetro.utils.FloatToast.show(c, "无法打开短信", Toast.LENGTH_SHORT); }
+                                return;
+                            }
+                            val = which == 2 ? num : r.getTitle();
+                        } else {
+                            val = which == 0 ? r.getTitle() : r.getAction();
+                        }
+                        android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                                c.getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("QuickSearch", val));
+                        ru.queuejw.lumetro.utils.FloatToast.show(c, "已复制", Toast.LENGTH_SHORT);
+                    }));
+            return true;
         }
 
         private void showGlobalSyntaxDialog() {
@@ -2208,11 +2342,12 @@ public final class SlotPanels {
                     .setTitle(activeTab == 2 ? "文件检索语法" : "Quick Search 语法")
                     .setMessage(activeTab == 2
                             ? "文件单独在「文件」标签检索：\n"
-                            + "文件名关键词：合同 / IMG_2026\n"
+                            + "文件名关键词：合同 / IMG_2026 / 1（单字符可用）\n"
                             + "扩展名过滤：ext:pdf / ext:jpg 合同\n"
                             + "点结果打开文件，长按复制路径；点分类标题可折叠/展开"
                             : "全局检索：应用/快捷/设置/联系人/工具/网页\n"
-                            + "应用缩写：yt → YouTube；引擎别名：g 天气 / ddg / bing / bd / yt\n"
+                            + "应用以 4 列图标网格展示；缩写：yt → YouTube\n"
+                            + "引擎别名：g 天气 / ddg / bing / bd / yt\n"
                             + "中文计算：100乘25加30 / 80的20% / 80打8折\n"
                             + "中文换算：10公里换算英里 / 100摄氏度转华氏度\n"
                             + "文件请切到「文件」标签；点分类标题可折叠/展开")

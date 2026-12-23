@@ -115,25 +115,38 @@ object QuickSearchBridge {
         val candidates = loadFileCandidates(context, q, extQuery)
         if (candidates.isEmpty()) return out
         val fileQ = extQuery?.nameQuery?.takeIf { it.isNotEmpty() } ?: q
-        runCatching {
-            val ranked = FileSearchAlgorithm.search(
-                fullList = candidates,
-                query = fileQ,
-                enabledFileTypes = FileType.entries.toSet(),
-                excludedFileUris = emptySet<String>(),
-                excludedFileExtensions = emptySet<String>(),
-                folderWhitelistPatterns = emptySet<String>(),
-                folderBlacklistPatterns = emptySet<String>(),
-                showFolders = true,
-                showSystemFiles = false,
-                fileNicknames = emptyMap(),
-                resultLimit = limit.coerceIn(1, 80),
-            )
-            for (f in ranked) {
-                val type = FileTypeUtilsLabel.label(FileTypeUtilsType.of(f))
-                out.add(Row("FILE", f.displayName, type + (f.relativePath?.let { " · $it" } ?: ""),
-                    "file:${f.uri}", 50))
+        val cap = limit.coerceIn(1, 80)
+        val ranked = when {
+            // ext:pdf 单独输入：候选已按扩展名过滤，直接按修改时间倒序
+            fileQ.isEmpty() -> candidates.sortedByDescending { it.lastModified }.take(cap)
+            // v7.29: Quick Search 原算法要求查询 >=2 字符，单字符（如 "1"）本地按名称包含直接排
+            fileQ.length < 2 -> candidates.filter {
+                it.displayName.contains(fileQ, ignoreCase = true)
+            }.sortedByDescending { it.lastModified }.take(cap)
+            else -> runCatching {
+                FileSearchAlgorithm.search(
+                    fullList = candidates,
+                    query = fileQ,
+                    enabledFileTypes = FileType.entries.toSet(),
+                    excludedFileUris = emptySet<String>(),
+                    excludedFileExtensions = emptySet<String>(),
+                    folderWhitelistPatterns = emptySet<String>(),
+                    folderBlacklistPatterns = emptySet<String>(),
+                    showFolders = true,
+                    showSystemFiles = false,
+                    fileNicknames = emptyMap(),
+                    resultLimit = cap,
+                )
+            }.getOrDefault(emptyList())
+        }
+        for (f in ranked) {
+            val type = FileTypeUtilsLabel.label(FileTypeUtilsType.of(f))
+            val path = f.relativePath?.trim()?.takeIf { it.isNotEmpty() }
+            val sub = buildString {
+                append(type)
+                if (path != null) append(" · ").append(path)
             }
+            out.add(Row("FILE", f.displayName, sub, "file:${f.uri}", 50))
         }
         return out
     }
@@ -322,44 +335,56 @@ object QuickSearchBridge {
         return null
     }
 
+    /** 转义 LIKE 通配符，避免用户输入 % / _ 变成通配符。 */
+    private fun escapeLike(s: String): String = s.replace("\\", "\\\\")
+        .replace("%", "\\%").replace("_", "\\_")
+
     private fun loadFileCandidates(context: Context, q: String, ext: ExtQuery?): List<DeviceFile> {
         val base = MediaStore.Files.getContentUri("external")
-        val proj = arrayOf(
-            MediaStore.Files.FileColumns._ID,
-            MediaStore.Files.FileColumns.DISPLAY_NAME,
-            MediaStore.Files.FileColumns.MIME_TYPE,
-            MediaStore.Files.FileColumns.DATE_MODIFIED,
-        )
+        // v7.29: sortOrder 不能带 LIMIT（ContentResolver 会抛 "Invalid token LIMIT"），
+        // 上限改在游标读取循环里控制。
+        val relPathCol = if (android.os.Build.VERSION.SDK_INT >= 29)
+            MediaStore.Files.FileColumns.RELATIVE_PATH else null
+        val proj = buildList {
+            add(MediaStore.Files.FileColumns._ID)
+            add(MediaStore.Files.FileColumns.DISPLAY_NAME)
+            add(MediaStore.Files.FileColumns.MIME_TYPE)
+            add(MediaStore.Files.FileColumns.DATE_MODIFIED)
+            if (relPathCol != null) add(relPathCol)
+        }.toTypedArray()
         val sel: String
         val args: Array<String>
         if (ext != null) {
-            sel = "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ?"
-            args = arrayOf("%.${ext.ext}")
+            sel = "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ? ESCAPE '\\'"
+            args = arrayOf("%.${escapeLike(ext.ext)}")
         } else {
             val token = q.split(Regex("\\s+")).firstOrNull { it.length >= 2 } ?: q
-            sel = "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ?"
-            args = arrayOf("%$token%")
+            sel = "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ? ESCAPE '\\'"
+            args = arrayOf("%${escapeLike(token)}%")
         }
         val out = ArrayList<DeviceFile>(512)
         context.contentResolver.query(
-            base, proj, sel, args, "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC LIMIT 2000"
+            base, proj, sel, args, "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
         )?.use { cur ->
             val iId = cur.getColumnIndex(MediaStore.Files.FileColumns._ID)
             val iName = cur.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
             val iMime = cur.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
             val iDate = cur.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
-            while (cur.moveToNext()) {
+            val iRel = if (relPathCol != null) cur.getColumnIndex(relPathCol) else -1
+            while (cur.moveToNext() && out.size < 2000) {
                 val name = if (iName >= 0) cur.getString(iName) ?: "" else ""
                 if (name.isEmpty()) continue
                 val id = if (iId >= 0) cur.getLong(iId) else continue
                 val mime = if (iMime >= 0) cur.getString(iMime) else null
                 val date = if (iDate >= 0) cur.getLong(iDate) else 0L
+                val rel = if (iRel >= 0) cur.getString(iRel) else null
                 out.add(DeviceFile(
                     uri = ContentUris.withAppendedId(base, id),
                     displayName = name,
                     mimeType = mime,
                     lastModified = date,
                     isDirectory = mime == "vnd.android.document/directory",
+                    relativePath = rel,
                 ))
             }
         }

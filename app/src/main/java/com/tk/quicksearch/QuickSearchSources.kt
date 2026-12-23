@@ -77,16 +77,18 @@ object QuickSearchSources {
             ContactsContract.CommonDataKinds.Phone.NUMBER,
             ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
         )
+        // v7.29: sortOrder 不能带 LIMIT（ContentResolver 抛 "Invalid token LIMIT"），上限在循环内控。
         context.contentResolver.query(
             ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
             proj, null, null,
-            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC LIMIT 3000"
+            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
         )?.use { cur ->
             val iName = cur.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
             val iNum = cur.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
             val iId = cur.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
             val seen = HashSet<Long>()
-            while (cur.moveToNext()) {
+            var scanned = 0
+            while (cur.moveToNext() && scanned++ < 3000) {
                 val name = if (iName >= 0) cur.getString(iName) ?: "" else ""
                 val num = if (iNum >= 0) cur.getString(iNum)?.trim().orEmpty() else ""
                 val id = if (iId >= 0) cur.getLong(iId) else continue
