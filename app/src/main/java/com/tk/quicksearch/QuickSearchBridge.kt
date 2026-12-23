@@ -620,7 +620,11 @@ object QuickSearchBridge {
                     true
                 }
                 "trigger" -> execute(context, payload)
-                "notifperm" -> QuickSearchNotificationHistory.openSettings(context)
+                "notifperm" -> {
+                    val ok = QuickSearchNotificationHistory.openSettings(context)
+                    if (!ok) lastError = QuickSearchNotificationHistory.lastOpenError
+                    ok
+                }
                 "notifclear" -> {
                     QuickSearchNotificationHistory.clearAll(context)
                     true

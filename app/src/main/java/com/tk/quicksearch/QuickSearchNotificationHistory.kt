@@ -1,6 +1,8 @@
 package com.tk.quicksearch
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import android.service.notification.StatusBarNotification
 import com.tk.quicksearch.search.utils.FuzzyMatcher
@@ -43,13 +45,41 @@ object QuickSearchNotificationHistory {
     }
 
     @JvmStatic
-    fun openSettings(context: Context): Boolean = runCatching {
-        context.startActivity(
-            android.content.Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+    var lastOpenError: String? = null
+
+    @JvmStatic
+    var lastOpenHint: String? = null
+
+    /**
+     * v7.34: 部分机型/ROM 不支持 ACTION_NOTIFICATION_LISTENER_SETTINGS，
+     * 逐级回退到应用通知设置 / 应用详情，并给出明确引导，不再静默失败。
+     */
+    @JvmStatic
+    fun openSettings(context: Context): Boolean {
+        lastOpenError = null
+        lastOpenHint = null
+        val steps = listOf(
+            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) to "请在「通知使用权」中开启 Lumetro",
+            Intent("android.settings.NOTIFICATION_LISTENER_SETTINGS") to "请在「通知使用权」中开启 Lumetro",
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName) to
+                "请在「通知 → 通知使用权」中开启 Lumetro",
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.parse("package:" + context.packageName)) to
+                "请在「通知 → 通知使用权」中开启 Lumetro",
         )
-        true
-    }.getOrDefault(false)
+        for ((intent, hint) in steps) {
+            try {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+                lastOpenHint = hint
+                return true
+            } catch (ignored: Throwable) {
+            }
+        }
+        lastOpenError = "系统未找到通知授权页，请手动到设置 → 应用 → Lumetro → 通知"
+        return false
+    }
 
     @JvmStatic
     fun list(context: Context): List<Entry> {

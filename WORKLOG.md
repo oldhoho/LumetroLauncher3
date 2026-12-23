@@ -1,5 +1,19 @@
 # 工作日志
 
+## 2026-12-23 19:25 · v7.34-notif-perm-fallback-toolbar-fix（通知授权跳转修复 + 建议区工具条行高统一）
+
+**用户反馈**：「无法打开：通知历史检索...。另外+书签那一行图标高度异常」
+
+**诊断与修复**：
+1. **通知授权失败**：`QuickSearchNotificationHistory.openSettings()` 直接拉 `Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS`，部分机型/ROM 无该 Activity 时 `runCatching` 静默吞掉异常返回 false，桥接 `notifperm` 又未回写 `lastError`，导致 PERM 行「开启通知历史检索」点按只弹笼统「无法打开：开启通知历史检索」。改为四级回退：`ACTION_NOTIFICATION_LISTENER_SETTINGS` → `android.settings.NOTIFICATION_LISTENER_SETTINGS` → `ACTION_APP_NOTIFICATION_SETTINGS` → `ACTION_APPLICATION_DETAILS_SETTINGS`，并新增 `lastOpenHint` / `lastOpenError`；`QuickSearchBridge.execute("notifperm")` 失败时回写 `lastError`；工具条「通知授权」按钮在跳转成功时弹具体引导（「请在通知使用权中开启 Lumetro」），全失败时弹明确原因。
+2. **「＋书签」行高度异常**：建议区工具条 v7.33 由单行 5 项改两行 8 项，按钮用 `WRAP_CONTENT` 且未关 `includeFontPadding`，全角「＋」与「HTML」混排导致同行按钮高度不齐。改为所有按钮固定 `26dp` 高、`setSingleLine(true)`、`setIncludeFontPadding(false)`、上下 padding 归零，两行 `line` 也固定 `26dp` 高 + 行间 `2dp`，卡片上下 padding 对称 `5dp/5dp`。
+
+**红线/缓存**：`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 源码与包内一致；零模型 token。
+
+**验证**：BUILD SUCCESSFUL；`aapt versionCode=272 / versionName=7.34-notif-perm-fallback-toolbar-fix`；签名 SHA-256 前缀 `d1bb29c2`；整包 190,370,682 字节 / MD5 `d06d9fea9fd7e9c6a0bf9d424b6163ed`。
+**版本号**：271→272。
+**交付**：`/workspace/Lumetro-v7.34-notif-perm-fallback-toolbar-fix.apk`；旧 v7.33 已清理。
+
 ## 2026-12-23 18:45 · v7.33-quicksearch-full-tools（提醒 + 通知历史 + 汇率天气世界时钟颜色 + 别名触发器 Top Matches 联系人多动作）
 
 **用户诉求**：「除了可选，其他4条一起做」——即对上一轮诊断中「还值得移植的」前四档全量落地，跳过「可选」档（网页搜索建议 / Screen Time / APK 文件图标）。

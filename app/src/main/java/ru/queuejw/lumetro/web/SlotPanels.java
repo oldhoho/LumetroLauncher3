@@ -2543,7 +2543,7 @@ public final class SlotPanels {
             LinearLayout bar = new LinearLayout(c);
             bar.setOrientation(LinearLayout.HORIZONTAL);
             bar.setGravity(Gravity.CENTER_VERTICAL);
-            bar.setPadding(dp(c, 8), dp(c, 6), dp(c, 8), dp(c, 4));
+            bar.setPadding(dp(c, 8), dp(c, 5), dp(c, 8), dp(c, 5));
             bar.setBackground(cardBg(C_CARD, 8));
             LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2562,7 +2562,9 @@ public final class SlotPanels {
                     final int idx = row * 4 + col;
                     TextView btn = label(c, actionRows[row][col], 10, idx <= 2 ? C_TEXT : C_SUB);
                     btn.setGravity(Gravity.CENTER);
-                    btn.setPadding(dp(c, 2), dp(c, 4), dp(c, 2), dp(c, 4));
+                    btn.setSingleLine(true);
+                    btn.setIncludeFontPadding(false); // v7.34: 去掉全角「＋」与「HTML」混排的额外行高
+                    btn.setPadding(dp(c, 2), 0, dp(c, 2), 0);
                     btn.setOnClickListener(v -> {
                         if (idx == 0) showAddBookmarkDialog();
                         else if (idx == 1) showAddNoteDialog(-1L);
@@ -2584,15 +2586,21 @@ public final class SlotPanels {
                                 ru.queuejw.lumetro.utils.FloatToast.show(c, "通知使用权已开启", Toast.LENGTH_SHORT);
                             } else {
                                 try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
-                                com.tk.quicksearch.QuickSearchNotificationHistory.openSettings(c);
+                                boolean ok = com.tk.quicksearch.QuickSearchNotificationHistory.openSettings(c);
+                                String msg = ok
+                                        ? com.tk.quicksearch.QuickSearchNotificationHistory.getLastOpenHint()
+                                        : "无法打开通知授权：" + com.tk.quicksearch.QuickSearchNotificationHistory.getLastOpenError();
+                                if (msg != null) ru.queuejw.lumetro.utils.FloatToast.show(c, msg, Toast.LENGTH_SHORT);
                             }
                         }
                     });
                     line.addView(btn, new LinearLayout.LayoutParams(0,
-                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                            dp(c, 26), 1f));
                 }
-                bar.addView(line, new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(c, 26));
+                if (row > 0) lp.topMargin = dp(c, 2);
+                bar.addView(line, lp);
             }
             if (!com.tk.quicksearch.QuickSearchCalendar.hasPermission(c)) {
                 TextView perm = label(c, "日历权限未开启 · 点此前往授权", 11, C_SUB);
