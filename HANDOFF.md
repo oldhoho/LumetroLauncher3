@@ -20,7 +20,7 @@ LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 Co
 | 版本 | versionCode 272 / `7.34-notif-perm-fallback-toolbar-fix` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | v7.33 19:06 已推送成功；v7.34 尚未推送；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
+| 分享卡 | v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
 | 旧包 | v7.33 及更早 `/workspace/*.apk` 已归档清理，只留 v7.34 |
 | WORKLOG | 已记录到 v7.34 |
 

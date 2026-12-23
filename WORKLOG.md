@@ -13,6 +13,7 @@
 **验证**：BUILD SUCCESSFUL；`aapt versionCode=272 / versionName=7.34-notif-perm-fallback-toolbar-fix`；签名 SHA-256 前缀 `d1bb29c2`；整包 190,370,682 字节 / MD5 `d06d9fea9fd7e9c6a0bf9d424b6163ed`。
 **版本号**：271→272。
 **交付**：`/workspace/Lumetro-v7.34-notif-perm-fallback-toolbar-fix.apk`；旧 v7.33 已清理。
+**分享卡**：2026-12-23 19:26 已推送成功（`shared to user-selected app`）。
 
 ## 2026-12-23 18:45 · v7.33-quicksearch-full-tools（提醒 + 通知历史 + 汇率天气世界时钟颜色 + 别名触发器 Top Matches 联系人多动作）
 
