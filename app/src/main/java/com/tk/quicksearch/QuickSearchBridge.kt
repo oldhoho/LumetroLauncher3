@@ -43,6 +43,18 @@ object QuickSearchBridge {
     private var appCache: AppSnapshot? = null
     private val strategy = FuzzyAppSearchStrategy(FuzzySearchConfig.DEFAULT_APP_CONFIG)
 
+    @Volatile
+    private var lastError: String? = null
+
+    /** v7.27: 最后一次 execute 失败原因，供 UI 精确提示（而非笼统"无法打开"）。 */
+    @JvmStatic
+    fun getLastError(): String? = lastError
+
+    @JvmStatic
+    fun setLastError(msg: String?) {
+        lastError = msg
+    }
+
     @JvmStatic
     fun query(context: Context, raw: String, limit: Int = 24): List<Row> {
         val q = raw.trim()
@@ -201,15 +213,22 @@ object QuickSearchBridge {
 
     @JvmStatic
     fun execute(context: Context, action: String): Boolean {
+        lastError = null
         val idx = action.indexOf(':')
-        if (idx <= 0) return false
+        if (idx <= 0) {
+            lastError = "动作格式无效"
+            return false
+        }
         val kind = action.substring(0, idx)
         val payload = action.substring(idx + 1)
         return runCatching {
             when (kind) {
                 "app" -> {
                     val intent = context.packageManager.getLaunchIntentForPackage(payload)
-                        ?: return false
+                    if (intent == null) {
+                        lastError = "找不到启动入口"
+                        return false
+                    }
                     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     context.startActivity(intent)
                     true
@@ -218,7 +237,8 @@ object QuickSearchBridge {
                     val uri = Uri.parse(payload)
                     val intent = Intent(Intent.ACTION_VIEW, uri)
                     if (kind == "file") {
-                        intent.setDataAndType(uri, guessMime(payload))
+                        // MediaStore content:// 由系统 ContentResolver 推断 MIME 更可靠，
+                        // 强制 setDataAndType 在部分 ROM 上会导致无匹配应用。
                         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     } else if (kind == "contact") {
                         intent.action = Intent.ACTION_DIAL
@@ -242,9 +262,19 @@ object QuickSearchBridge {
                     context.startActivity(intent)
                     true
                 }
-                else -> false
+                else -> {
+                    lastError = "未知动作类型"
+                    false
+                }
             }
-        }.getOrDefault(false)
+        }.getOrElse { t ->
+            lastError = when (t) {
+                is android.content.ActivityNotFoundException -> "无匹配应用"
+                is java.lang.SecurityException -> "无启动权限（需默认启动器）"
+                else -> t.message?.take(60) ?: t.javaClass.simpleName
+            }
+            false
+        }
     }
 
     private fun guessMime(action: String): String =

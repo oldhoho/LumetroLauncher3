@@ -1,5 +1,17 @@
 # 工作日志
 
+## 2026-12-23 12:44 · v7.27-quick-search-fixes（全局 tab 四项实机问题修复）
+
+**用户反馈（v7.26 实机）**：① 切到全局/文件/新闻 tab 后隐藏再打开 AI 窗，选中指示块错位；② 滑动或点击搜索结果页空白区域，结果与输入内容被清空；③ 点击搜索结果跳转被 AI 窗遮挡；④ 部分功能不可用，如搜索到的快捷方式提示无法打开。
+
+**改动（纯原生，零红线改动）**：
+1. **tab 指示块不再错位**：`SlotPanels.refreshTabColors()` 改为在选中 tab 自身内部用 `LayerDrawable`（底色 + 底部 3dp 高亮条）绘制指示块，不再依赖独立坐标；新增 `PREF_SEARCH_TAB` 持久化与 `restoreTab()`，`onTab` 保存、`build()` 恢复，`WebConsoleActivity.summonFloat` / `ensureAiFloatShown` / `gotoSlot` 三处重挂浮层时同步复位，指示块与内容区始终一致。
+2. **结果页空白/滑动不清空**：`dispatchTouchEvent` 的 `pendingTouchClear` 与抬手 post 清空均限定 `activeTab == 0`；`clearInput()` 在非快捷 tab 时保留输入与结果；切回「快捷」tab 时由 `onTab` 主动清空输入，不破坏旧行为。
+3. **跳转不再被 AI 窗遮挡**：`buildGlobalRow` 点击行与长按菜单「拨号 / 发短信」执行前先 `WebConsoleActivity.collapseFloat()`（与 v7.21 快捷键行为一致），再启动外部界面；复制类菜单保持浮层不动。
+4. **快捷方式启动三级回退**：`QuickSearchSources` 快捷方式动作由缓存索引 `shortcut:#idx` 改为稳定的 `shortcut:pkg/id`；启动依次尝试 `LauncherApps.hasShortcutHostPermission()` + `startShortcut(pkg,id,...)` → `ShortcutInfo.intents` 直接 `startActivity` → 宿主应用 `getLaunchIntentForPackage`，并给出可读原因。`QuickSearchBridge` 新增 `getLastError/setLastError`，`execute` 对 file 分支不再强制 `setDataAndType`（由 ContentResolver 推断 MIME），失败时 UI 显示精确原因（如「无启动权限（需默认启动器）」「无匹配应用」）。
+
+**验证**：versionCode 265 / `7.27-quick-search-fixes`；190,300,886 字节；MD5 `cae9a3d10ee2e0e08874a4bb9f02304a`；签名 SHA-256 前缀 `d1bb29c2`；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`（包内=源码，零 cache miss）；dex 复核 `getLastError`、`hasShortcutHostPermission`、`lumetro_search_active_tab` 均入包。分享卡 12:44 推送成功；`/workspace` 只留 v7.27，v7.26 已归档。
+
 ## 2026-12-23 12:31 · v7.26-quick-search-unified-sources（全局 tab 本地数据源补全）
 
 **用户诉求**：确认 v7.25 只是基本功能还是框架，并继续下一步。

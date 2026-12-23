@@ -30,7 +30,7 @@ object QuickSearchSources {
     private val preparedSettings = DeviceSettingsSearchAlgorithm.prepareCatalog(settingCatalog)
 
     @Volatile
-    private var shortcutCache: List<ShortcutInfo> = emptyList()
+    private var shortcutCache: Map<String, ShortcutInfo> = emptyMap()
     @Volatile
     private var shortcutAtMs = 0L
 
@@ -112,43 +112,86 @@ object QuickSearchSources {
         if (qNorm.length < 2) return emptyList()
         val list = loadShortcuts(context)
         val out = ArrayList<Pair<Int, QuickSearchBridge.Row>>(16)
-        for ((idx, si) in list.withIndex()) {
+        for ((key, si) in list) {
             val label = si.shortLabel?.toString() ?: continue
+            val pkg = si.`package` ?: continue
             val score = FuzzyMatcher.score(qNorm, SearchTextNormalizer.normalizeForSearch(label))
             if (score < 50) continue
             out.add(score to QuickSearchBridge.Row(
-                "SHORTCUT", label, si.`package` ?: "应用快捷方式", "shortcut:#$idx", 400 + score
+                "SHORTCUT", label, pkg, "shortcut:$key", 400 + score
             ))
         }
         return out.sortedByDescending { it.first }.take(limit.coerceIn(1, 8)).map { it.second }
     }
 
+    /** v7.27: 快捷方式启动三级回退：
+     *  1) 有默认启动器权限时用 LauncherApps.startShortcut(pkg, id, ...) 标准启动；
+     *  2) 无默认启动器权限或调用失败时，直接执行 ShortcutInfo 内嵌 intent；
+     *  3) 仍失败则打开宿主应用，并给出可读原因。 */
     fun startShortcut(context: Context, action: String): Boolean {
         if (Build.VERSION.SDK_INT < 25) return false
-        val idx = action.removePrefix("shortcut:#").toIntOrNull() ?: return false
-        val si = shortcutCache.getOrNull(idx) ?: return false
-        val la = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps ?: return false
-        la.startShortcut(si, null, null)
-        return true
+        val key = action.removePrefix("shortcut:")
+        val entry = shortcutCache[key] ?: loadShortcuts(context)[key]
+        if (entry == null) {
+            QuickSearchBridge.setLastError("快捷方式已失效，请重新搜索")
+            return false
+        }
+        val pkg = entry.`package`
+        val id = entry.id
+        val la = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
+        if (la != null && la.hasShortcutHostPermission()) {
+            val ok = runCatching {
+                la.startShortcut(pkg, id, null, null, Process.myUserHandle())
+                true
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        val intents = runCatching { entry.intents }.getOrDefault(null)
+        val direct = intents?.firstOrNull()
+        if (direct != null) {
+            val ok = runCatching {
+                direct.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(direct)
+                true
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        if (pkg != null) {
+            val launch = context.packageManager.getLaunchIntentForPackage(pkg)
+            if (launch != null) {
+                runCatching {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(launch)
+                }
+                QuickSearchBridge.setLastError("已打开宿主应用（快捷方式需默认启动器）")
+                return true
+            }
+        }
+        QuickSearchBridge.setLastError("快捷方式不可用（需设为默认启动器）")
+        return false
     }
 
-    private fun loadShortcuts(context: Context): List<ShortcutInfo> {
+    private fun loadShortcuts(context: Context): Map<String, ShortcutInfo> {
         val now = System.currentTimeMillis()
         if (now - shortcutAtMs < 300_000L) return shortcutCache
-        if (Build.VERSION.SDK_INT < 25) return emptyList()
+        if (Build.VERSION.SDK_INT < 25) return emptyMap()
         return runCatching {
             val la = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
-                ?: return emptyList()
+                ?: return emptyMap()
             val sq = LauncherApps.ShortcutQuery().setQueryFlags(
                 LauncherApps.ShortcutQuery.FLAG_MATCH_DYNAMIC or
                     LauncherApps.ShortcutQuery.FLAG_MATCH_MANIFEST or
                     LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED
             )
-            val list = la.getShortcuts(sq, Process.myUserHandle()).orEmpty()
-            shortcutCache = list
+            val result = HashMap<String, ShortcutInfo>()
+            for (si in la.getShortcuts(sq, Process.myUserHandle()).orEmpty()) {
+                val pkg = si.`package` ?: continue
+                result["$pkg/${si.id}"] = si
+            }
+            shortcutCache = result
             shortcutAtMs = now
-            list
-        }.getOrDefault(emptyList())
+            result
+        }.getOrDefault(emptyMap())
     }
 
     fun searchEngines(query: String): List<QuickSearchBridge.Row> {

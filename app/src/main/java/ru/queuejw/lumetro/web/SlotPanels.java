@@ -146,6 +146,7 @@ public final class SlotPanels {
         private final TextView[] tabs = new TextView[4];
         private final String[] tabNames = {"快捷", "全局", "文件", "新闻"};
         private int activeTab = 0;
+        private static final String PREF_SEARCH_TAB = "lumetro_search_active_tab";
         // v5.1.1: 触摸清空标记 —— 非输入框点击/滑动只在抬手后清空，
         // 且清空时不重建快捷列表，避免 ACTION_DOWN 重建打断 onClick/onLongClick。
         private boolean pendingTouchClear = false;
@@ -382,7 +383,9 @@ public final class SlotPanels {
             renderShortcuts();
         }
 
-        /** v7.18: 标签栏文字/选中底色随 DIY 变化。 */
+        /** v7.18: 标签栏文字/选中底色随 DIY 变化。
+         *  v7.27: 选中指示条直接画在对应 tab 自身内部（LayerDrawable 底部高亮条），
+         *  不再依赖窗口显隐/尺寸变化时的外部坐标，彻底杜绝隐藏重开后指示块错位。 */
         private void refreshTabColors() {
             if (tabs == null || tabs[0] == null) return;
             ru.queuejw.lumetro.components.freeform.WorkbenchStyle style =
@@ -393,12 +396,29 @@ public final class SlotPanels {
                     .colorOf(style.getTopBarActiveColor());
             int activeBg = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
                     .colorOf(style.getTopBarActiveBgColor());
-            int normalBg = Color.TRANSPARENT;
+            android.graphics.drawable.GradientDrawable selectedBg = new android.graphics.drawable.GradientDrawable();
+            selectedBg.setColor(activeBg);
+            android.graphics.drawable.GradientDrawable indicator = new android.graphics.drawable.GradientDrawable();
+            indicator.setColor(active);
+            android.graphics.drawable.LayerDrawable selected = new android.graphics.drawable.LayerDrawable(
+                    new android.graphics.drawable.Drawable[]{selectedBg, indicator});
+            selected.setLayerInset(0, 0, 0, 0, dp(c, 3));
             for (int i = 0; i < tabs.length; i++) {
                 if (tabs[i] == null) continue;
                 tabs[i].setTextColor(i == activeTab ? active : normal);
-                tabs[i].setBackgroundColor(i == activeTab ? activeBg : normalBg);
+                tabs[i].setBackgroundDrawable(i == activeTab ? selected : null);
             }
+        }
+
+        /** v7.27: AI 窗隐藏再呼出时，按持久化的 tab 状态复位选中指示块与内容区。 */
+        public void restoreTab() {
+            try {
+                int saved = c.getSharedPreferences(PREF_SEARCH_TAB, Context.MODE_PRIVATE)
+                        .getInt("tab", 0);
+                if (saved < 0 || saved >= tabNames.length) saved = 0;
+                if (saved != activeTab) onTab(saved);
+                else refreshTabColors();
+            } catch (Throwable ignored) {}
         }
 
         private static void applyTextColorTree(View v, int color) {
@@ -454,12 +474,17 @@ public final class SlotPanels {
                         // v5.1.1: 只判断落点，标记意图；绝不在 DOWN 阶段重建列表——
                         // 否则手指正按着的条目被 removeAllViews 销毁，onClick/onLongClick
                         // 的 touch target 丢失，表现为「快捷点不到、整个界面无法操作」。
-                        android.graphics.Rect box = new android.graphics.Rect();
-                        View boxRef = findInputBox();
-                        if (boxRef != null && boxRef.getGlobalVisibleRect(box)) {
-                            pendingTouchClear = !box.contains((int) ev.getRawX(), (int) ev.getRawY());
-                        } else {
-                            pendingTouchClear = true;
+                        // v7.27: 空白/滑动清空只属于「快捷」tab；全局/文件/新闻的结果区
+                        // 点击空白、纵向滚动列表绝不清空输入与检索结果。
+                        pendingTouchClear = false;
+                        if (activeTab == 0) {
+                            android.graphics.Rect box = new android.graphics.Rect();
+                            View boxRef = findInputBox();
+                            if (boxRef != null && boxRef.getGlobalVisibleRect(box)) {
+                                pendingTouchClear = !box.contains((int) ev.getRawX(), (int) ev.getRawY());
+                            } else {
+                                pendingTouchClear = true;
+                            }
                         }
                     } else if (action == android.view.MotionEvent.ACTION_MOVE) {
                         if (!swipeHandled && swipeDownX >= 0f && !drawerOpen) {
@@ -492,6 +517,7 @@ public final class SlotPanels {
                             // 抬手后 post 到队列尾，让本轮事件的 onClick/onLongClick
                             // 先执行完（子 view 正常响应），再清空输入框。
                             post(() -> {
+                                if (activeTab != 0) return;
                                 suppressShortcutRender = true;
                                 try {
                                     input.setText("");
@@ -681,6 +707,7 @@ public final class SlotPanels {
             applyAppearance();
             registerChatListener();
             refreshChat();
+            restoreTab(); // v7.27: 恢复上次选中的 tab（指示块与内容区同步）
             return drawerRoot;
         }
 
@@ -1885,12 +1912,14 @@ public final class SlotPanels {
          * 只在离前台（切槽/失焦/暂停/进控制台）时调用，回到槽0 保持干净。
          */
         public void clearInput() {
+            try { host.submitAppQuery(""); } catch (Throwable ignored) {}
+            // v7.27: 非「快捷」tab 时保留全局检索输入与结果，避免隐藏/重开 AI 窗误清空。
+            if (activeTab != 0) return;
             try {
                 input.setText("");
                 input.setSelection(0);   // v5.0: 光标复位到起点
             } catch (Throwable ignored) {}
-            try { host.submitAppQuery(""); } catch (Throwable ignored) {}
-            try { if (activeTab == 0) renderShortcuts(); } catch (Throwable ignored) {}
+            try { renderShortcuts(); } catch (Throwable ignored) {}
         }
 
         /** v4.3/v4.4: 导入工作台预填 token → 灌进搜索框并驱动工作台实时应用匹配。 */
@@ -1914,13 +1943,24 @@ public final class SlotPanels {
         }
 
         private void onTab(int idx) {
+            int prev = activeTab;
             activeTab = idx;
+            try {
+                c.getSharedPreferences(PREF_SEARCH_TAB, Context.MODE_PRIVATE).edit()
+                        .putInt("tab", idx).apply();
+            } catch (Throwable ignored) {}
             refreshTabColors();
             if (globalQueryTask != null) {
                 globalHandler.removeCallbacks(globalQueryTask);
                 globalQueryTask = null;
             }
             if (idx == 0) {
+                if (prev != 0) {
+                    suppressShortcutRender = true;
+                    try { input.setText(""); input.setSelection(0); } catch (Throwable ignored) {}
+                    finally { suppressShortcutRender = false; }
+                    try { host.submitAppQuery(""); } catch (Throwable ignored) {}
+                }
                 shortcutScroll.setVisibility(View.VISIBLE);
                 if (chatStatus != null) chatStatus.setText("●  手机控制 · 就绪");
                 if (globalClearBtn != null) globalClearBtn.setText("清空");
@@ -2044,8 +2084,15 @@ public final class SlotPanels {
             row.addView(text, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             row.setOnClickListener(v -> {
+                // v7.27: 跳转外部应用/设置/网页前先收起 AI 浮层（2038），
+                // 否则新开的界面会被常驻浮层盖住；与快捷键点击行为一致。
+                try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
                 boolean ok = com.tk.quicksearch.QuickSearchBridge.execute(c, r.getAction());
-                if (!ok) ru.queuejw.lumetro.utils.FloatToast.show(c, "无法打开：" + r.getTitle(), Toast.LENGTH_SHORT);
+                String err = com.tk.quicksearch.QuickSearchBridge.getLastError();
+                if (!ok) ru.queuejw.lumetro.utils.FloatToast.show(c,
+                        "无法打开：" + r.getTitle()
+                                + (err == null || err.isEmpty() ? "" : "（" + err + "）"),
+                        Toast.LENGTH_SHORT);
             });
             row.setOnLongClickListener(v -> {
                 final boolean isContact = "CONTACT".equals(r.getKind()) && r.getAction().startsWith("contact:tel:");
@@ -2059,10 +2106,12 @@ public final class SlotPanels {
                             if (isContact) {
                                 String num = r.getAction().substring("contact:tel:".length());
                                 if (which == 0) {
+                                    try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
                                     com.tk.quicksearch.QuickSearchBridge.execute(c, r.getAction());
                                     return;
                                 }
                                 if (which == 1) {
+                                    try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
                                     android.content.Intent sms = new android.content.Intent(
                                             android.content.Intent.ACTION_SENDTO, android.net.Uri.parse("smsto:" + num));
                                     sms.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);

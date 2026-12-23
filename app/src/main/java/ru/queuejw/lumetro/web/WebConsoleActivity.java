@@ -1503,6 +1503,8 @@ public class WebConsoleActivity extends Activity {
             }
             aiWm.addView(aiFloatRoot, aiFloatLp);
             aiFloatShown = true;
+            // v7.27: 重挂浮层后同步 tab 选中指示块与内容区，防止隐藏再打开错位
+            try { if (searchPanel != null) searchPanel.restoreTab(); } catch (Throwable ignored) {}
             logD(TAG_AI_FLOAT, "re-shown on resume");
             notifyFloatYieldSnapshot();
         } catch (Throwable t) {
@@ -5132,6 +5134,7 @@ public class WebConsoleActivity extends Activity {
                 try {
                     if (a.activeSlot != target) a.switchSlot(target);
                     if (target == 0 && a.searchPanel != null) {
+                        a.searchPanel.restoreTab();
                         a.searchPanel.clearInput();
                         // v7.00: 浮层已存在时再次点搜索→复位后必须无条件重新聚焦光标并弹键盘，
                         // 否则键盘不弹→检测不到 kb→底边不上抬（用户实测）。去掉 v6.99 的
@@ -5435,6 +5438,7 @@ public class WebConsoleActivity extends Activity {
                 try {
                     if (activeSlot != gotoSlot) switchSlot(gotoSlot);
                     if (gotoSlot == 0 && searchPanel != null) {
+                        searchPanel.restoreTab();
                         searchPanel.clearInput();
                         // v7.02: 冷启动呼出浮层同样无条件复位搜索页 + 强制聚焦光标弹键盘，
                         // 与就地 summonFloat(0) 语义一致（带重试，防浮层窗口焦点未稳）。

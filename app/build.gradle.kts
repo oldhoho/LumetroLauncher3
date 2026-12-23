@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 264
-        versionName = "7.26-quick-search-unified-sources"
+        versionCode = 265
+        versionName = "7.27-quick-search-fixes"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
