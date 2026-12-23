@@ -29,14 +29,15 @@ android {
     buildFeatures {
         viewBinding = true
         buildConfig = true
+        aidl = true
     }
 
     defaultConfig {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 261
-        versionName = "7.23-slot-own-web-bg"
+        versionCode = 262
+        versionName = "7.24-pinpoint-global-tab"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -153,6 +154,8 @@ dependencies {
     implementation("org.tukaani:xz:1.12")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    // Pinpoint 全局检索：SQLite FTS5 + WAL（纯原生侧，不触碰 codexd.py / 前端红线）
+    implementation("androidx.sqlite:sqlite-bundled:2.6.2")
     implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.core:core:1.12.0")

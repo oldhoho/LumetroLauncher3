@@ -21,3 +21,17 @@
 #-renamesourcefileattribute SourceFile
 # PP-OCRv5 JNI looks these classes and native methods up by name.
 -keep class me.fleey.ppocrv5.ocr.** { *; }
+
+# Pinpoint (GPLv3) 全局检索引擎：AIDL + Shizuku UserService 反射入口 + SQLite JNI
+-keep class com.pocketeverything.app.ipc.** { *; }
+-keep class com.pocketeverything.app.fs.** { *; }
+-keep class com.pocketeverything.app.search.** { *; }
+-keep class com.pocketeverything.app.fs.ShizukuFsService { *; }
+-keep class com.pocketeverything.app.PinpointBridge { *; }
+-keep class com.pocketeverything.app.PinpointBridge$Row { *; }
+-keep class com.pocketeverything.app.indexer.** { *; }
+-keep class com.pocketeverything.app.parser.** { *; }
+-keep class com.pocketeverything.app.data.** { *; }
+-keep class com.pocketeverything.app.filter.** { *; }
+-keep class androidx.sqlite.driver.bundled.** { *; }
+-keepattributes InnerClasses,Signature

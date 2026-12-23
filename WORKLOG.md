@@ -1,5 +1,23 @@
 # 工作日志
 
+## 2026-12-23 10:51 · v7.24-pinpoint-global-tab（Pinpoint 离线检索引擎移植 → AI 窗「全局」tab 最小可验版）
+
+**用户诉求**：评估 `https://github.com/yyzmiao/Pinpoint.git` 能否移植到 AI 窗预留的「全局」「文件」tab；确认后先做「全局」tab 最小可验版本（普通 + Shizuku、不含 Root/libsu、不含 PDF 正文解析）。
+
+**选型依据（clone 实测）**：Pinpoint 52 个源文件 / 25,303 行；Compose UI 12,245 行全弃，核心引擎 10,498 行纯 Kotlin，除 `AppStorageAttribution.kt` 一处外与 Compose/Activity 零耦合，由 `AppContainer(context)` 一处初始化。Shizuku `13.1.5` 与 Lumetro 同版本；`MANAGE_EXTERNAL_STORAGE`/`ShizukuProvider`/`QUERY_ALL_PACKAGES`/`FOREGROUND_SERVICE_SPECIAL_USE`/`POST_NOTIFICATIONS`/`RECEIVE_BOOT_COMPLETED` 均已具备；Lumetro 原用 `ShizukuBinderWrapper` 未用 `UserService`，AIDL 无冲突；两边同 GPLv3，保留原作者版权声明即可。
+
+**改动（纯原生侧，零前端/后端红线改动）**：
+1. 新增 `app/src/main/aidl/com/pocketeverything/app/ipc/IPrivilegedFsService.aidl` 与 `app/src/main/java/com/pocketeverything/app/{search,indexer,fs,filter,parser,data}` 共 21 文件 / 7,944 行（GPLv3，原作者 yyzmiao）：`QuerySyntaxParser` + `SqliteSearchDatabase`(FTS5+WAL) + `TwoTierIndexManager` + `NormalFileProvider` / Shizuku `PrivilegedFileProvider` + `FileOpener` + 正文抽取（txt/md/docx）。
+2. 适配裁剪：`FileSystemProvider.kt` 移除 libsu/Root 分支与 `com.pocketeverything.app.BuildConfig`，改用 `ru.queuejw.lumetro.BuildConfig`，Shizuku 授权文案改 Lumetro；`ExtractorDispatcher.kt` 移除 `PdfExtractor`（PDF 暂返回 SKIPPED_FILTER），不引 Compose / libsu / WorkManager / PDFBox；`build.gradle.kts` 开 `aidl = true`、加 `androidx.sqlite:sqlite-bundled:2.6.2`、versionCode 261→262；Manifest 补 `<queries>moe.shizuku.privileged.api`；`proguard-rules.pro` 保留 AIDL、ShizukuFsService、PinpointBridge、indexer 与 SQLite JNI。
+3. 新增 `PinpointBridge.kt`：`init/triggerSync/statusText/search/searchWithError/openPath/copyPath/enableShizukuMode/useNormalMode`，索引库落 `filesDir/pinpoint_index_v1.db`，结果打开复用 Lumetro `${applicationId}.fileprovider`。
+4. `SlotPanels.SearchPanel`：`onTab(1)` 替换「全局搜索即将支持」占位，复用底部输入框 + `chatWrap` 内新增 `globalWrap`（状态栏 + 结果列表）；输入 120ms 防抖检索、回车/➤ 在全局 tab 改为检索；点结果调系统打开、长按菜单（复制路径/系统打开）走 `showMenuDialog`→`showFloatingDialog` 提层；顶部状态栏点击弹模式菜单（普通/Shizuku/立即同步/语法速查）；`applyTabVisibility()` 与 `applyAppearance()` 联动避免 DIY 显隐覆盖；`pendingTouchClear` 在 tab1 不清空查询词；**未动 `aiFloatLp`**，键盘避让与 DIY 透明度保持原样。
+
+**验证**：BUILD SUCCESSFUL（assembleRelease，KEYSTORE_FILE=/root/.android/debug.keystore）；versionCode 262 / `7.24-pinpoint-global-tab`；190,854,779 字节；MD5 `2485fa7d4e8b011ac257d9f85eaf5506`；签名 SHA-256 前缀 `d1bb29c2`（与 v7.23 一致，可覆盖安装）；包内 `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c`（包内=源码，零 cache miss）；dex 含 `ShizukuFsService`/`IPrivilegedFsService`/`PinpointBridge`/`TwoTierIndexManager`/`SqliteSearchDatabase`/`QuerySyntaxParser`；`lib/arm64-v8a/libsqliteJni.so` 1,096,032 字节；`/workspace` 只留 v7.24，v7.23 已归档。
+
+**待实机验收**：①AI 窗槽0 左右滑或点「全局」→ 状态栏显示索引进度与模式，首次全盘建库完成后可搜到文件名；②输入 `合同`/`IMG_2026*.jpg`/`ext:pdf` 等 Everything 语法命中正确，中文任意片段毫秒返回；③点顶部状态栏切 Shizuku 模式后可穿透 `/Android/data` 增量建库；④点结果系统打开、长按复制路径，弹窗不被 AI 窗遮挡；⑤切回「快捷」tab、键盘避让、DIY 底色/透明度零回归。
+
+**版权与后续**：本版包含 Pinpoint (GPLv3, Copyright © 2026 yyzmia1) 衍生代码，须随分发保留 GPLv3 授权与来源标注；「文件」tab（WizTreeEngine 空间透视）与 PDF 正文解析留待下一轮；分享卡 2026-12-23 10:52 推送成功（`shared to user-selected app`）；v7.24 尚未提交/推送 GitHub。
+
 ## 2026-12-23 08:26 · GitHub 推送完成（v7.02–v7.23）
 
 用户提供有 repo 写权限的经典 PAT（`ghp_`），通过 `git -c http.extraheader` 临时传入不落盘，`git push origin main` 一次成功：`61911a9..c4557d2 main -> main`。`9e88ac4`（v7.02–v7.23 共 45 文件）+ `c4557d2`（推送受阻补记）全部入库，`git ls-remote origin refs/heads/main` 确认远端 `c4557d2`。同步更新 HANDOFF.md §9 推送状态；代码与 APK 未变，缓存红线（codexd.py `a5680a0d` / index.html `5c02b901`）未动。

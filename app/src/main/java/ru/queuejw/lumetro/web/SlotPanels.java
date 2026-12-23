@@ -189,6 +189,14 @@ public final class SlotPanels {
         private float panelAlpha = 1.0f;
         private float menuAlpha = 1.0f;
 
+        // v7.24: 「全局」tab — Pinpoint 离线全盘/正文检索引擎（原生 View，零 Compose / 零 token）
+        private LinearLayout globalWrap;
+        private TextView globalStatus;
+        private LinearLayout globalList;
+        private final android.os.Handler globalHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+        private Runnable globalQueryTask;
+        private Runnable globalStatusPoll;
+
         public void setPanelAlpha(float alpha) {
             panelAlpha = Math.min(Math.max(alpha, 0.3f), 1.0f);
         }
@@ -251,7 +259,9 @@ public final class SlotPanels {
             int chatTextColor = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
                     .colorOf(style.getAiBarTextColor());
             applyTextColorTree(chatWrap, chatTextColor);
-            chatWrap.setVisibility(style.getAiBarVisible() ? View.VISIBLE : View.GONE);
+            chatWrap.setVisibility((style.getAiBarVisible() || activeTab == 1)
+                    ? View.VISIBLE : View.GONE);
+            applyTabVisibility();
             // 隐藏上方对话框时，快捷栏自动撑满剩余空间，避免留白
             LinearLayout.LayoutParams slp = (LinearLayout.LayoutParams) shortcutScroll.getLayoutParams();
             if (slp != null) {
@@ -481,19 +491,22 @@ public final class SlotPanels {
                             return true; // 吞掉滑动的抬手，防止误触列表项
                         }
                         if (pendingTouchClear) {
+                            boolean shouldClear = activeTab != 1; // v7.24: 全局 tab 点结果不清查询词
                             pendingTouchClear = false;
-                            // 抬手后 post 到队列尾，让本轮事件的 onClick/onLongClick
-                            // 先执行完（子 view 正常响应），再清空输入框。
-                            post(() -> {
-                                suppressShortcutRender = true;
-                                try {
-                                    input.setText("");
-                                    input.setSelection(0);
-                                } finally {
-                                    suppressShortcutRender = false;
-                                }
-                                try { host.submitAppQuery(""); } catch (Throwable ignored) {}
-                            });
+                            if (shouldClear) {
+                                // 抬手后 post 到队列尾，让本轮事件的 onClick/onLongClick
+                                // 先执行完（子 view 正常响应），再清空输入框。
+                                post(() -> {
+                                    suppressShortcutRender = true;
+                                    try {
+                                        input.setText("");
+                                        input.setSelection(0);
+                                    } finally {
+                                        suppressShortcutRender = false;
+                                    }
+                                    try { host.submitAppQuery(""); } catch (Throwable ignored) {}
+                                });
+                            }
                         }
                     }
                     return super.dispatchTouchEvent(ev);
@@ -570,6 +583,26 @@ public final class SlotPanels {
             chatDivider = new View(c);
             chatWrap.addView(chatDivider, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 1));
+            // v7.24: 「全局」tab 内容（与 chatList 互斥，复用 chatWrap 的 DIY 底色/文字色）
+            globalWrap = new LinearLayout(c);
+            globalWrap.setOrientation(LinearLayout.VERTICAL);
+            globalWrap.setVisibility(View.GONE);
+            globalStatus = label(c, "全局检索 · 点击切换索引模式", 12, C_SUB);
+            globalStatus.setPadding(dp(c, 10), dp(c, 6), dp(c, 10), dp(c, 6));
+            globalStatus.setSingleLine(true);
+            globalStatus.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            globalStatus.setOnClickListener(v -> showGlobalModeMenu());
+            globalWrap.addView(globalStatus, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            globalList = new LinearLayout(c);
+            globalList.setOrientation(LinearLayout.VERTICAL);
+            ScrollView globalScroll = new ScrollView(c);
+            globalScroll.addView(globalList, new ScrollView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            globalWrap.addView(globalScroll, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            chatWrap.addView(globalWrap, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
             // weight=1 占大头；无对话时显示引导语而非隐藏，保持手机控制主页形态。
             root.addView(chatWrap, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -616,6 +649,8 @@ public final class SlotPanels {
                     // v5.1: 同一 token 也驱动「快捷」栏混合列表实时排序（高匹配到起点）。
                     // v5.1.1: 触摸清空期间屏蔽，避免 setText("") 触发重建导致点击失效/列表抖动。
                     if (activeTab == 0 && !suppressShortcutRender) renderShortcuts(tok);
+                    // v7.24: 全局 tab 输入即检索（Everything 语法 / 中文正文）
+                    if (activeTab == 1 && !suppressShortcutRender) scheduleGlobalSearch(now == null ? "" : now.toString());
                 }
             });
             // v6.67: 回车/软键盘动作 = 把整句作为指令发给手机控制（device 模式）。
@@ -645,7 +680,13 @@ public final class SlotPanels {
             aiSendBtn = label(c, "➤", 18, Color.WHITE); // v6.85: 去「AI」文字，图标化
             aiSendBtn.setGravity(Gravity.CENTER);
             aiSendBtn.setPadding(dp(c, 13), dp(c, 9), dp(c, 13), dp(c, 9));
-            aiSendBtn.setOnClickListener(v -> submitToAiChat());
+            aiSendBtn.setOnClickListener(v -> {
+                if (activeTab == 1) {
+                    runGlobalSearch(input.getText() == null ? "" : input.getText().toString().trim());
+                } else {
+                    submitToAiChat();
+                }
+            });
             inputRow.addView(aiSendBtn, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             inputBox.addView(inputRow, new FrameLayout.LayoutParams(
@@ -675,6 +716,8 @@ public final class SlotPanels {
         private void submitCommand() {
             String text = input.getText() == null ? "" : input.getText().toString().trim();
             if (text.isEmpty()) return;
+            // v7.24: 全局 tab 回车 = 立即检索，不触发手机控制
+            if (activeTab == 1) { runGlobalSearch(text); return; }
             input.setText("");
             suppressShortcutRender = true;
             try { host.submitAppQuery(""); } catch (Throwable ignored) {}
@@ -1898,11 +1941,27 @@ public final class SlotPanels {
         private void onTab(int idx) {
             activeTab = idx;
             refreshTabColors();
+            input.setHint(idx == 1 ? "全局检索：Everything 语法 / 中文正文…" : "输入应用名 / 九键拼音…");
+            stopGlobalStatusPoll();
             // v6.68: 手机控制主页只在「快捷」tab；其余 tab 用提示占位，隐藏压缩快捷栏。
             if (idx == 0) {
                 shortcutScroll.setVisibility(View.VISIBLE);
+                applyTabVisibility();
                 renderShortcuts();
                 refreshChat();
+            } else if (idx == 1) {
+                // v7.24: 「全局」tab 接入 Pinpoint 离线检索引擎（普通/Shizuku，零缓存影响）
+                shortcutScroll.setVisibility(View.GONE);
+                applyTabVisibility();
+                try {
+                    com.pocketeverything.app.PinpointBridge.init(c);
+                    globalStatus.setText(com.pocketeverything.app.PinpointBridge.statusText());
+                    com.pocketeverything.app.PinpointBridge.triggerSync();
+                    runGlobalSearch(input.getText() == null ? "" : input.getText().toString().trim());
+                    startGlobalStatusPoll();
+                } catch (Throwable t) {
+                    globalStatus.setText("全局检索初始化失败：" + t.getMessage());
+                }
             } else {
                 shortcutScroll.setVisibility(View.GONE);
                 chatList.removeAllViews();
@@ -1912,8 +1971,169 @@ public final class SlotPanels {
                 hint.setPadding(dp(c, 12), dp(c, 40), dp(c, 12), dp(c, 40));
                 chatList.addView(hint);
                 chatWrap.setVisibility(View.VISIBLE);
+                applyTabVisibility();
                 renderedChatSignatures.clear(); // 切回 tab0 时强制重建日志
             }
+        }
+
+        /** v7.24: 按 tab 与 DIY 显隐开关统一刷新 chatWrap 内各子区，避免 applyAppearance 覆盖。 */
+        private void applyTabVisibility() {
+            if (chatScroll == null || globalWrap == null) return;
+            ru.queuejw.lumetro.components.freeform.WorkbenchStyle style =
+                    new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(c);
+            boolean isGlobal = activeTab == 1;
+            boolean isMain = activeTab == 0;
+            chatScroll.setVisibility(isGlobal ? View.GONE : View.VISIBLE);
+            chatHeader.setVisibility(isMain && style.getChatHeaderVisible() ? View.VISIBLE : View.GONE);
+            chatDivider.setVisibility(isMain ? View.VISIBLE : View.GONE);
+            globalWrap.setVisibility(isGlobal ? View.VISIBLE : View.GONE);
+            chatWrap.setVisibility((isMain && style.getAiBarVisible()) || isGlobal
+                    ? View.VISIBLE : View.GONE);
+        }
+
+        /** v7.24: 输入防抖 120ms，避免每敲一个字就全库检索。 */
+        private void scheduleGlobalSearch(String query) {
+            if (globalQueryTask != null) globalHandler.removeCallbacks(globalQueryTask);
+            globalQueryTask = () -> runGlobalSearch(query);
+            globalHandler.postDelayed(globalQueryTask, 120L);
+        }
+
+        private void runGlobalSearch(String query) {
+            if (globalQueryTask != null) globalHandler.removeCallbacks(globalQueryTask);
+            if (globalWrap == null) return;
+            try {
+                com.pocketeverything.app.PinpointBridge.init(c);
+            } catch (Throwable t) {
+                globalStatus.setText("引擎初始化失败：" + t.getMessage());
+                return;
+            }
+            final String q = query == null ? "" : query.trim();
+            new Thread(() -> {
+                try {
+                    final List<com.pocketeverything.app.PinpointBridge.Row> rows =
+                            com.pocketeverything.app.PinpointBridge.search(q, 80);
+                    final String info = com.pocketeverything.app.PinpointBridge.lastSearchInfo;
+                    globalHandler.post(() -> {
+                        if (activeTab != 1) return;
+                        renderGlobalRows(rows);
+                        globalStatus.setText(info + " · " + com.pocketeverything.app.PinpointBridge.statusText());
+                        globalStatus.setOnClickListener(v -> showGlobalModeMenu());
+                    });
+                } catch (Throwable t) {
+                    globalHandler.post(() -> {
+                        if (activeTab == 1) globalStatus.setText("检索失败：" + t.getMessage());
+                    });
+                }
+            }, "pinpoint-global-search").start();
+        }
+
+        private void renderGlobalRows(List<com.pocketeverything.app.PinpointBridge.Row> rows) {
+            globalList.removeAllViews();
+            if (rows == null || rows.isEmpty()) {
+                TextView empty = label(c, "暂无结果\n输入关键词或点顶部状态栏切换索引模式", 13, C_SUB);
+                empty.setGravity(Gravity.CENTER);
+                empty.setPadding(dp(c, 12), dp(c, 32), dp(c, 12), dp(c, 32));
+                globalList.addView(empty);
+                return;
+            }
+            for (com.pocketeverything.app.PinpointBridge.Row r : rows) {
+                LinearLayout item = new LinearLayout(c);
+                item.setOrientation(LinearLayout.VERTICAL);
+                item.setPadding(dp(c, 10), dp(c, 7), dp(c, 10), dp(c, 7));
+                TextView title = label(c, (r.isDir() ? "📁 " : "📄 ") + r.getName(), 13, C_TEXT);
+                title.setSingleLine(true);
+                title.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+                item.addView(title, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                TextView path = label(c, r.getPath() + (r.getSnippet().isEmpty() ? "" : "\n" + r.getSnippet()),
+                        10, C_SUB);
+                path.setMaxLines(2);
+                path.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                item.addView(path, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                final String target = r.getPath();
+                final boolean isDir = r.isDir();
+                item.setOnClickListener(v -> {
+                    String msg = com.pocketeverything.app.PinpointBridge.openPath(c, target, isDir);
+                    ru.queuejw.lumetro.utils.FloatToast.show(c, msg, Toast.LENGTH_SHORT);
+                });
+                item.setOnLongClickListener(v -> {
+                    showMenuDialog(new android.app.AlertDialog.Builder(c)
+                            .setTitle(target)
+                            .setItems(new String[]{"复制完整路径", "系统打开"}, (d, which) -> {
+                                if (which == 0) {
+                                    com.pocketeverything.app.PinpointBridge.copyPath(c, target);
+                                    ru.queuejw.lumetro.utils.FloatToast.show(c, "已复制路径", Toast.LENGTH_SHORT);
+                                } else {
+                                    String msg = com.pocketeverything.app.PinpointBridge.openPath(c, target, isDir);
+                                    ru.queuejw.lumetro.utils.FloatToast.show(c, msg, Toast.LENGTH_SHORT);
+                                }
+                            }));
+                    return true;
+                });
+                globalList.addView(item, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            }
+        }
+
+        private void startGlobalStatusPoll() {
+            stopGlobalStatusPoll();
+            globalStatusPoll = new Runnable() {
+                @Override public void run() {
+                    if (activeTab != 1) return;
+                    try {
+                        String s = com.pocketeverything.app.PinpointBridge.statusText();
+                        globalStatus.setText(s);
+                        globalStatus.setOnClickListener(v -> showGlobalModeMenu());
+                        if (s.startsWith("索引中")) globalHandler.postDelayed(this, 800L);
+                    } catch (Throwable ignored) {}
+                }
+            };
+            globalHandler.postDelayed(globalStatusPoll, 800L);
+        }
+
+        private void stopGlobalStatusPoll() {
+            if (globalStatusPoll != null) {
+                globalHandler.removeCallbacks(globalStatusPoll);
+                globalStatusPoll = null;
+            }
+            if (globalQueryTask != null) {
+                globalHandler.removeCallbacks(globalQueryTask);
+                globalQueryTask = null;
+            }
+        }
+
+        /** 顶部状态栏弹窗：模式切换 / 立即同步 / 语法速查（走浮层提层，不被 AI 窗遮挡）。 */
+        private void showGlobalModeMenu() {
+            showMenuDialog(new android.app.AlertDialog.Builder(c)
+                    .setTitle("全局检索 · 索引模式")
+                    .setItems(new String[]{
+                            "切换到 Shizuku 模式（穿透 /Android/data）",
+                            "切换回普通模式",
+                            "立即增量同步",
+                            "查询语法速查"
+                    }, (d, which) -> {
+                        String msg = "";
+                        switch (which) {
+                            case 0: msg = com.pocketeverything.app.PinpointBridge.enableShizukuMode(); break;
+                            case 1: msg = com.pocketeverything.app.PinpointBridge.useNormalMode(); break;
+                            case 2:
+                                com.pocketeverything.app.PinpointBridge.triggerSync();
+                                msg = "已触发增量同步";
+                                startGlobalStatusPoll();
+                                break;
+                            case 3:
+                                showMenuDialog(new android.app.AlertDialog.Builder(c)
+                                        .setTitle("Everything 查询语法")
+                                        .setMessage("空格=且  | =或  -关键词=排除\n\"精确短语\"  *.jpg  regex:正则\nname:  path:  content:  ext:pdf;docx\nsize:>10mb  dm:today  type:folder\n例：(合同 | 预算) ext:docx -终版")
+                                        .setPositiveButton("知道了", null));
+                                return;
+                        }
+                        ru.queuejw.lumetro.utils.FloatToast.show(c, msg, Toast.LENGTH_SHORT);
+                        globalStatus.setText(com.pocketeverything.app.PinpointBridge.statusText());
+                        startGlobalStatusPoll();
+                        runGlobalSearch(input.getText() == null ? "" : input.getText().toString().trim());
+                    }));
         }
 
         /** v5.1: 快捷界面——收藏任务与普通快捷合并成单一列表，从输入框往上按名称排列；
