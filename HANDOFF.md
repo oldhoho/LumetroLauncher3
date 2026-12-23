@@ -3,7 +3,7 @@
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
 > 最后更新：**2026-12-23 08:24**，当前版本 **v7.23-slot-own-web-bg / versionCode 261**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 分享卡已推送成功并补记 WORKLOG**；**GitHub 本地已提交 9e88ac4（v7.02–v7.23 共 45 文件）但推送受阻**：沙箱重置后经典 PAT 丢失，OAuth `ghu_` 与 GitHub MCP 均 403（`Resource not accessible by integration`），等用户提供有 repo 写权限的 `ghp_` PAT 后一条命令推送。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 分享卡已推送成功并补记 WORKLOG**；**GitHub 已推送到 `c4557d2`（含 v7.02–v7.23 全部 45 文件）**，用户提供的经典 PAT 推送一次成功，远端 main 与本地一致。
 
 ---
 
@@ -221,10 +221,9 @@ export KEY_PASSWORD=android
 
 - 远端：`https://github.com/oldhoho/LumetroLauncher3.git`（注意 oldhoho；README 里旧 queuejw 是移植来源）。
 - token（skill 脚本，禁止明文）：`source /root/.codebuddy/skills/github-connector/scripts/get_token.sh github`，然后 `git push https://oauth2:${GITHUB_TOKEN}@github.com/oldhoho/LumetroLauncher3.git`。
-- **推送状态（2026-12-22 11:44）**：✅ 已推到 `61911a9`（含 `1dfbc51` v6.85–v7.01 全部改动：真系统浮层 + 空白主页 + 键盘避让根因 + HANDOFF/WORKLOG 更新）。
-- ⚠️ **v7.02 改动当前仍在工作区未提交**（WebConsoleActivity / WorkbenchOverlay / build.gradle.kts / WORKLOG.md / HANDOFF.md）。新会话如需入库，先 `git add -A && git commit -m "v7.02: 搜索键与上滑改悬浮窗开关+上滑接下滑回空白主页+外部动作自动收起"` 再推。
-- 历史推送：`ce7d9ce` = v6.59–v6.84 + README 重制；`4dc6c14` = v6.10–v6.19。
-- 备注：agent-gateway 的 OAuth token（`ghu_`）对 git receive-pack 与 LFS 上传均 403，须用有 repo 写权限的经典 PAT（`ghp_`，用户此前提供，本地历史记录中可提取）；克隆用默认 OAuth token（读权限够）。推送前务必核对 `codexd.py` MD5 `a5680a0d` 未变。
+- **推送状态（2026-12-23 08:26）**：✅ 已推到 `c4557d2`（`9e88ac4` v7.02–v7.23 共 45 文件 + `c4557d2` 推送状态补记），`git ls-remote origin refs/heads/main` 与本地一致。
+- 历史推送：`61911a9` = v6.85–v7.01（`1dfbc51`）；`ce7d9ce` = v6.59–v6.84 + README 重制；`4dc6c14` = v6.10–v6.19。
+- 备注：agent-gateway 的 OAuth token（`ghu_`）对 git receive-pack 与 LFS 上传均 403，须用有 repo 写权限的经典 PAT（`ghp_`，临时通过 `git -c http.extraheader` 传入，不写入配置）；克隆用默认 OAuth token（读权限够）。推送前务必核对 `codexd.py` MD5 `a5680a0d` 未变。
 
 ---
 
