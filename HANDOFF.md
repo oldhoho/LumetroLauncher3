@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-23 12:44**，当前版本 **v7.27-quick-search-fixes / versionCode 265**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.27；**GitHub 远端停在 `72b8bc3`（v7.23）**，v7.25/v7.26/v7.27 本地已提交待推送。
+> 最后更新：**2026-12-23 13:13**，当前版本 **v7.28-file-tab-grouped-zh-tools / versionCode 266**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.28；**GitHub 远端停在 `72b8bc3`（v7.23）**，v7.25–v7.28 本地已提交待推送。
 
 ---
 
@@ -11,21 +11,22 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.27，已构建）
+### 当前交付状态（v7.28，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.27-quick-search-fixes.apk` |
-| 大小 / MD5 | 190,300,886 字节 / `cae9a3d10ee2e0e08874a4bb9f02304a` |
-| 版本 | versionCode 265 / `7.27-quick-search-fixes` |
+| APK | `/workspace/Lumetro-v7.28-file-tab-grouped-zh-tools.apk` |
+| 大小 / MD5 | 190,304,778 字节 / `c19980a89f1d5de3d5581afbf6d3b730` |
+| 版本 | versionCode 266 / `7.28-file-tab-grouped-zh-tools` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | 2026-12-23 12:44 推送成功（`shared to user-selected app`） |
-| 旧包 | v7.26 及更早 `/workspace/*.apk` 已归档清理，只留 v7.27 |
-| WORKLOG | 已记录到 v7.27 |
+| 分享卡 | 2026-12-23 13:13 三次 `-32001 Request timed out`，待重推 |
+| 旧包 | v7.27 及更早 `/workspace/*.apk` 已归档清理，只留 v7.28 |
+| WORKLOG | 已记录到 v7.28 |
 
-### v7.27 关键修复要点
-- **tab 指示块**：`refreshTabColors()` 用 tab 自身 `LayerDrawable`（底色 + 3dp 底部条）绘制，配 `PREF_SEARCH_TAB` 持久化 + `restoreTab()` 在 `summonFloat`/`ensureAiFloatShown`/`gotoSlot` 同步复位；非快捷 tab 空白/滑动不再清空输入与结果；结果点击/拨号/短信执行前先 `collapseFloat()`；快捷方式 `shortcut:pkg/id` 三级回退（LauncherApps → ShortcutInfo.intents → 宿主应用），`QuickSearchBridge.getLastError()` 给出精确失败提示。
+### v7.27–v7.28 关键实现要点
+- **tab 指示块**：v7.27 的 `LayerDrawable` 第二层会铺满底色导致背景被字体色污染，v7.28 恢复纯色 `activeBg`；保留 `PREF_SEARCH_TAB` 持久化 + `restoreTab()` 在 `summonFloat`/`ensureAiFloatShown`/`gotoSlot` 同步复位；非快捷 tab 空白/滑动不清空输入与结果；结果点击/拨号/短信执行前先 `collapseFloat()`；快捷方式 `shortcut:pkg/id` 三级回退；`QuickSearchBridge.getLastError()` 给出精确失败提示。
+- **v7.28 文件独立 tab + 折叠 + 中文工具**：`queryFiles()` 拆出文件检索并接入 `onTab(2)`；结果按 Quick Search 分区顺序（即时工具/应用/快捷/设置/联系人/文件/网页）默认显示前 N 条 + 「展开更多/收起」；`zhMathToAscii` / `zhUnitQueryToEnglish` / `localizeUnitResult` 支持中文算式与中文单位换算，工具行点击复制。
 
 ### v7.25–v7.26 关键实现要点
 - **Quick Search「全局」tab**：`com.tk.quicksearch` 下移植 41 文件 / 5,876 行 MIT 核心算法（模糊匹配、应用缩写/首字母/容错、文件类型与排序、设备设置搜索与策略、计算器、单位换算），无 Compose/Room 依赖；`QuickSearchBridge.kt` 汇总 + `QuickSearchSources.kt` 本地数据源；`SlotPanels.SearchPanel.onTab(1)` 复用 `chatWrap` 显示结果，120ms 防抖，弹窗走 `showMenuDialog`，未动 `aiFloatLp`。数据源：应用、快捷方式、36 项系统设置、联系人（`READ_CONTACTS`）、文件（MediaStore）、计算器/换算、5 引擎 alias。后续扩日历/笔记/书签/提醒/工具可直接沿用此桥接模式。

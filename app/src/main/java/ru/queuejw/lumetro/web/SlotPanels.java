@@ -189,11 +189,16 @@ public final class SlotPanels {
         private TextView aiSendBtn;
         private float panelAlpha = 1.0f;
         private float menuAlpha = 1.0f;
-        // v7.25: Quick Search「全局」tab 实时检索（120ms 防抖 + 后台线程，绝不阻塞 UI）
+        // v7.25: Quick Search「全局」/「文件」tab 实时检索（120ms 防抖 + 后台线程，绝不阻塞 UI）
         private final android.os.Handler globalHandler = new android.os.Handler(android.os.Looper.getMainLooper());
         private Runnable globalQueryTask;
         private TextView globalClearBtn;
         private String lastGlobalQuery = "";
+        // v7.28: 移植 Quick Search 按类型分组折叠逻辑（原项目 ExpandableResultsCard / SectionRenderingState）
+        private final java.util.List<com.tk.quicksearch.QuickSearchBridge.Row> lastResultRows =
+                new java.util.ArrayList<>();
+        private final java.util.Set<String> collapsedSections = new java.util.HashSet<>();
+        private int lastResultTab = -1;
 
         public void setPanelAlpha(float alpha) {
             panelAlpha = Math.min(Math.max(alpha, 0.3f), 1.0f);
@@ -378,14 +383,15 @@ public final class SlotPanels {
                     aiSendBtn.setLayoutParams(blp);
                 }
             }
-            // v7.25: 全局 tab 的结果区复用 chatWrap，即使 DIY 隐藏上方对话框也须显示。
-            if (activeTab == 1 && chatWrap != null) chatWrap.setVisibility(View.VISIBLE);
+            // v7.25/v7.28: 全局与文件 tab 的结果区复用 chatWrap，即使 DIY 隐藏上方对话框也须显示。
+            if ((activeTab == 1 || activeTab == 2) && chatWrap != null) chatWrap.setVisibility(View.VISIBLE);
             renderShortcuts();
         }
 
         /** v7.18: 标签栏文字/选中底色随 DIY 变化。
-         *  v7.27: 选中指示条直接画在对应 tab 自身内部（LayerDrawable 底部高亮条），
-         *  不再依赖窗口显隐/尺寸变化时的外部坐标，彻底杜绝隐藏重开后指示块错位。 */
+         *  v7.28: 回退 v7.27 的 LayerDrawable 方案——其第二层默认铺满 bounds，
+         *  把选中底色整块覆盖成了「选中文字颜色」。恢复纯色 activeBg，
+         *  错位问题由 PREF_SEARCH_TAB 持久化 + restoreTab() 同步状态解决。 */
         private void refreshTabColors() {
             if (tabs == null || tabs[0] == null) return;
             ru.queuejw.lumetro.components.freeform.WorkbenchStyle style =
@@ -396,17 +402,10 @@ public final class SlotPanels {
                     .colorOf(style.getTopBarActiveColor());
             int activeBg = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
                     .colorOf(style.getTopBarActiveBgColor());
-            android.graphics.drawable.GradientDrawable selectedBg = new android.graphics.drawable.GradientDrawable();
-            selectedBg.setColor(activeBg);
-            android.graphics.drawable.GradientDrawable indicator = new android.graphics.drawable.GradientDrawable();
-            indicator.setColor(active);
-            android.graphics.drawable.LayerDrawable selected = new android.graphics.drawable.LayerDrawable(
-                    new android.graphics.drawable.Drawable[]{selectedBg, indicator});
-            selected.setLayerInset(0, 0, 0, 0, dp(c, 3));
             for (int i = 0; i < tabs.length; i++) {
                 if (tabs[i] == null) continue;
                 tabs[i].setTextColor(i == activeTab ? active : normal);
-                tabs[i].setBackgroundDrawable(i == activeTab ? selected : null);
+                tabs[i].setBackgroundColor(i == activeTab ? activeBg : Color.TRANSPARENT);
             }
         }
 
@@ -595,7 +594,7 @@ public final class SlotPanels {
             globalClearBtn = label(c, "清空", 11, C_SUB); // 移除 🗑 图标、文字视觉弱化
             globalClearBtn.setPadding(dp(c, 10), dp(c, 4), dp(c, 10), dp(c, 4));
             globalClearBtn.setOnClickListener(v -> {
-                if (activeTab == 1) showGlobalSyntaxDialog();
+                if (activeTab == 1 || activeTab == 2) showGlobalSyntaxDialog();
                 else clearTaskRecords();
             });
             TextView clearBtn = globalClearBtn;
@@ -653,7 +652,7 @@ public final class SlotPanels {
                     // v5.1: 同一 token 也驱动「快捷」栏混合列表实时排序（高匹配到起点）。
                     // v5.1.1: 触摸清空期间屏蔽，避免 setText("") 触发重建导致点击失效/列表抖动。
                     if (activeTab == 0 && !suppressShortcutRender) renderShortcuts(tok);
-                    else if (activeTab == 1) scheduleGlobalQuery(now);
+                    else if (activeTab == 1 || activeTab == 2) scheduleGlobalQuery(now);
                 }
             });
             // v6.67: 回车/软键盘动作 = 把整句作为指令发给手机控制（device 模式）。
@@ -684,9 +683,9 @@ public final class SlotPanels {
             aiSendBtn.setGravity(Gravity.CENTER);
             aiSendBtn.setPadding(dp(c, 13), dp(c, 9), dp(c, 13), dp(c, 9));
             aiSendBtn.setOnClickListener(v -> {
-                if (activeTab == 1) {
+                if (activeTab == 1 || activeTab == 2) {
                     String t = input.getText() == null ? "" : input.getText().toString().trim();
-                    if (!t.isEmpty()) renderGlobalResults(t);
+                    if (!t.isEmpty()) renderGlobalResults(t, activeTab);
                 } else submitToAiChat();
             });
             inputRow.addView(aiSendBtn, new LinearLayout.LayoutParams(
@@ -719,7 +718,7 @@ public final class SlotPanels {
         private void submitCommand() {
             String text = input.getText() == null ? "" : input.getText().toString().trim();
             if (text.isEmpty()) return;
-            if (activeTab == 1) { renderGlobalResults(text); return; }
+            if (activeTab == 1 || activeTab == 2) { renderGlobalResults(text, activeTab); return; }
             input.setText("");
             suppressShortcutRender = true;
             try { host.submitAppQuery(""); } catch (Throwable ignored) {}
@@ -1967,15 +1966,16 @@ public final class SlotPanels {
                 renderedChatSignatures.clear();
                 renderShortcuts();
                 refreshChat();
-            } else if (idx == 1) {
-                // v7.25: Quick Search 统一检索（应用模糊匹配 / 文件 / 计算器 / 单位换算 / 网页）
+            } else if (idx == 1 || idx == 2) {
+                // v7.25: Quick Search 统一检索；v7.28: 文件检索独立到「文件」tab
                 shortcutScroll.setVisibility(View.GONE);
                 chatWrap.setVisibility(View.VISIBLE);
-                if (chatStatus != null) chatStatus.setText("●  Quick Search · 全局检索");
+                if (chatStatus != null) chatStatus.setText(idx == 1
+                        ? "●  Quick Search · 全局检索" : "●  Quick Search · 文件检索");
                 if (globalClearBtn != null) globalClearBtn.setText("语法");
                 renderedChatSignatures.clear();
                 String q = input.getText() == null ? "" : input.getText().toString().trim();
-                renderGlobalResults(q);
+                renderGlobalResults(q, idx);
             } else {
                 shortcutScroll.setVisibility(View.GONE);
                 chatList.removeAllViews();
@@ -1992,19 +1992,32 @@ public final class SlotPanels {
         /** v7.25: 120ms 防抖，后台线程执行 Quick Search 模糊检索，不阻塞 UI/IME。 */
         private void scheduleGlobalQuery(String q) {
             if (globalQueryTask != null) globalHandler.removeCallbacks(globalQueryTask);
+            final int tab = activeTab;
             globalQueryTask = () -> {
                 globalQueryTask = null;
-                if (activeTab == 1) renderGlobalResults(q);
+                if (activeTab == tab) renderGlobalResults(q, tab);
             };
             globalHandler.postDelayed(globalQueryTask, 120L);
         }
 
-        /** v7.25: 渲染「全局」tab 检索结果；行点击直接执行，长按弹窗复制。 */
-        private void renderGlobalResults(String q) {
-            if (chatList == null || activeTab != 1) return;
+        /** 按 Quick Search 原项目的结果分区顺序与默认可见条数（ExpandableResultsCard 语义）。 */
+        private static final String[] SECTION_KINDS = {
+                "TOOL", "APP", "SHORTCUT", "SETTING", "CONTACT", "FILE", "WEB"
+        };
+        private static final String[] SECTION_TITLES = {
+                "即时工具", "应用", "应用快捷方式", "系统设置", "联系人", "文件", "网页搜索"
+        };
+        private static final int[] SECTION_COLLAPSED_LIMIT = {2, 3, 3, 3, 3, 6, 2};
+
+        /** v7.28: 渲染「全局」/「文件」tab 检索结果，按类型分组并支持折叠/展开。 */
+        private void renderGlobalResults(String q, int tab) {
+            if (chatList == null || (tab != 1 && tab != 2)) return;
             if (q == null || q.trim().isEmpty()) {
                 chatList.removeAllViews();
-                TextView hint = label(c, "Quick Search 统一检索\n应用 · 文件 · 计算器 · 单位换算 · 网页",
+                lastResultRows.clear();
+                TextView hint = label(c, tab == 1
+                                ? "Quick Search 统一检索\n应用 · 快捷 · 设置 · 联系人 · 工具 · 网页\n文件请切到「文件」标签"
+                                : "Quick Search 文件检索\n输入文件名关键词，或 ext:pdf 按扩展名过滤",
                         13, C_SUB);
                 hint.setGravity(Gravity.CENTER);
                 hint.setPadding(dp(c, 12), dp(c, 36), dp(c, 12), dp(c, 36));
@@ -2021,31 +2034,79 @@ public final class SlotPanels {
             new Thread(() -> {
                 final java.util.List<com.tk.quicksearch.QuickSearchBridge.Row> rows;
                 try {
-                    rows = com.tk.quicksearch.QuickSearchBridge.query(c, query, 24);
+                    rows = tab == 2
+                            ? com.tk.quicksearch.QuickSearchBridge.queryFiles(c, query, 40)
+                            : com.tk.quicksearch.QuickSearchBridge.query(c, query, 24);
                 } catch (Throwable t) {
                     uiPost(() -> {
-                        if (activeTab != 1 || !query.equals(lastGlobalQuery)) return;
+                        if (activeTab != tab || !query.equals(lastGlobalQuery)) return;
                         chatList.removeAllViews();
                         chatList.addView(label(c, "检索失败：" + t.getMessage(), 12, C_SUB));
                     });
                     return;
                 }
                 uiPost(() -> {
-                    if (activeTab != 1 || !query.equals(lastGlobalQuery)) return;
-                    chatList.removeAllViews();
+                    if (activeTab != tab || !query.equals(lastGlobalQuery)) return;
+                    lastResultRows.clear();
+                    lastResultRows.addAll(rows);
+                    lastResultTab = tab;
                     if (chatStatus != null) chatStatus.setText("●  Quick Search · " + rows.size() + " 条结果");
-                    if (rows.isEmpty()) {
-                        TextView none = label(c, "无匹配结果", 13, C_SUB);
-                        none.setGravity(Gravity.CENTER);
-                        none.setPadding(dp(c, 12), dp(c, 36), dp(c, 12), dp(c, 36));
-                        chatList.addView(none);
-                        return;
-                    }
-                    for (com.tk.quicksearch.QuickSearchBridge.Row r : rows) {
-                        chatList.addView(buildGlobalRow(r));
-                    }
+                    renderGroupedRows();
                 });
             }, "qs-global-search").start();
+        }
+
+        /** v7.28: 仿 Quick Search 分区 + 折叠：分组标题可点，超默认条数显示「展开更多」。 */
+        private void renderGroupedRows() {
+            if (chatList == null) return;
+            chatList.removeAllViews();
+            if (lastResultRows.isEmpty()) {
+                TextView none = label(c, "无匹配结果", 13, C_SUB);
+                none.setGravity(Gravity.CENTER);
+                none.setPadding(dp(c, 12), dp(c, 36), dp(c, 12), dp(c, 36));
+                chatList.addView(none);
+                return;
+            }
+            for (int s = 0; s < SECTION_KINDS.length; s++) {
+                final String kind = SECTION_KINDS[s];
+                final java.util.List<com.tk.quicksearch.QuickSearchBridge.Row> group =
+                        new java.util.ArrayList<>();
+                for (com.tk.quicksearch.QuickSearchBridge.Row r : lastResultRows) {
+                    if (kind.equals(r.getKind())) group.add(r);
+                }
+                if (group.isEmpty()) continue;
+                final boolean collapsed = collapsedSections.contains(kind);
+                final int limit = collapsed ? SECTION_COLLAPSED_LIMIT[s] : group.size();
+                TextView header = label(c, (collapsed ? "▸  " : "▾  ")
+                        + SECTION_TITLES[s] + " · " + group.size(), 11, C_SUB);
+                header.setPadding(dp(c, 10), dp(c, 7), dp(c, 10), dp(c, 3));
+                header.setOnClickListener(v -> {
+                    if (collapsed) collapsedSections.remove(kind);
+                    else collapsedSections.add(kind);
+                    renderGroupedRows();
+                });
+                chatList.addView(header);
+                for (int i = 0; i < Math.min(limit, group.size()); i++) {
+                    chatList.addView(buildGlobalRow(group.get(i)));
+                }
+                if (group.size() > limit) {
+                    TextView more = label(c, "展开更多（还有 " + (group.size() - limit) + " 条） ▾", 11, C_SUB);
+                    more.setPadding(dp(c, 14), dp(c, 5), dp(c, 10), dp(c, 5));
+                    more.setOnClickListener(v -> {
+                        collapsedSections.remove(kind);
+                        renderGroupedRows();
+                    });
+                    chatList.addView(more);
+                } else if (!collapsed && group.size() > SECTION_COLLAPSED_LIMIT[s]) {
+                    TextView less = label(c, "收起 ▴", 11, C_SUB);
+                    less.setPadding(dp(c, 14), dp(c, 5), dp(c, 10), dp(c, 5));
+                    less.setOnClickListener(v -> {
+                        collapsedSections.add(kind);
+                        renderGroupedRows();
+                    });
+                    chatList.addView(less);
+                }
+            }
         }
 
         private View buildGlobalRow(com.tk.quicksearch.QuickSearchBridge.Row r) {
@@ -2084,6 +2145,15 @@ public final class SlotPanels {
             row.addView(text, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             row.setOnClickListener(v -> {
+                // v7.28: 即时工具结果（计算/换算）点击直接复制，不收浮层
+                if (r.getAction().startsWith("copy:")) {
+                    String val = r.getAction().substring(5);
+                    android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                            c.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("QuickSearch", val));
+                    ru.queuejw.lumetro.utils.FloatToast.show(c, "已复制：" + val, Toast.LENGTH_SHORT);
+                    return;
+                }
                 // v7.27: 跳转外部应用/设置/网页前先收起 AI 浮层（2038），
                 // 否则新开的界面会被常驻浮层盖住；与快捷键点击行为一致。
                 try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
@@ -2135,13 +2205,17 @@ public final class SlotPanels {
 
         private void showGlobalSyntaxDialog() {
             showMenuDialog(new android.app.AlertDialog.Builder(c)
-                    .setTitle("Quick Search 语法")
-                    .setMessage("统一检索：应用/快捷/设置/联系人/文件/工具/网页\n"
+                    .setTitle(activeTab == 2 ? "文件检索语法" : "Quick Search 语法")
+                    .setMessage(activeTab == 2
+                            ? "文件单独在「文件」标签检索：\n"
+                            + "文件名关键词：合同 / IMG_2026\n"
+                            + "扩展名过滤：ext:pdf / ext:jpg 合同\n"
+                            + "点结果打开文件，长按复制路径；点分类标题可折叠/展开"
+                            : "全局检索：应用/快捷/设置/联系人/工具/网页\n"
                             + "应用缩写：yt → YouTube；引擎别名：g 天气 / ddg / bing / bd / yt\n"
-                            + "计算器：100*25+30 / 20% off 80\n"
-                            + "单位换算：100 USD to EUR / 10 km to mi\n"
-                            + "文件扩展名：ext:pdf 或 .jpg 合同\n"
-                            + "回车或 ➤ 立即检索；点结果打开，长按复制/拨号/短信")
+                            + "中文计算：100乘25加30 / 80的20% / 80打8折\n"
+                            + "中文换算：10公里换算英里 / 100摄氏度转华氏度\n"
+                            + "文件请切到「文件」标签；点分类标题可折叠/展开")
                     .setPositiveButton("知道了", null));
         }
 

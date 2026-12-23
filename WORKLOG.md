@@ -1,5 +1,17 @@
 # 工作日志
 
+## 2026-12-23 13:13 · v7.28-file-tab-grouped-zh-tools（指示块颜色修正 + 文件独立 tab + 分类折叠 + 中文工具）
+
+**用户反馈（v7.27 实机）**：① 指示块修复导致字体颜色与背景颜色都被字体颜色设置；② 文件搜索应单独迁移到「文件」标签；③ 优化/移植原项目对不同类型搜索结果的分类折叠逻辑；④ 计算器和单位换算尽量转为中文习惯。
+
+**改动（纯原生，零红线改动）**：
+1. **指示块颜色修正**：`SlotPanels.refreshTabColors()` 回退 v7.27 的 `LayerDrawable`（其第二层默认铺满 bounds，把选中底色整块涂成了「选中文字颜色」），恢复纯色 `activeBg`；选中态错位仍由 `PREF_SEARCH_TAB` 持久化 + `restoreTab()` 同步解决。
+2. **文件搜索独立到「文件」tab**：`QuickSearchBridge.queryFiles(context, raw, limit)` 拆出 MediaStore 候选 + `FileSearchAlgorithm` 排序；`query()` 不再混入 FILE 行；`SlotPanels.onTab(2)` 从占位改为文件检索结果区，复用 `chatWrap` / 输入栏 / 120ms 防抖，顶栏状态与「语法」弹窗按 tab 区分（`ext:pdf`、文件名关键词）。
+3. **分类折叠（移植原项目交互语义）**：`SlotPanels` 按 Quick Search 原项目 `ExpandableResultsCard` / `SectionRenderingState` 的分区顺序与默认可见条数实现原生分组折叠：即时工具(2) / 应用(3) / 应用快捷方式(3) / 系统设置(3) / 联系人(3) / 文件(6) / 网页搜索(2)；每区标题显示 `▾/▸` 与条数可点击折叠，超出显示「展开更多（还有 N 条）」与「收起」。
+4. **中文计算与换算**：`QuickSearchBridge` 新增 `zhMathToAscii`（中文运算符/全角括号/「80的20%」/「80打8折」）与 `zhUnitQueryToEnglish`（中文单位别名按长度降序映射 + 中文分隔词「换算成/转/等于」）+ `localizeUnitResult`（英文单位名转中文，保留国际符号）；工具行显示「计算结果：…」「≈ …」并支持点击复制（`copy:` 分支，不收浮层）。
+
+**验证**：versionCode 266 / `7.28-file-tab-grouped-zh-tools`；190,304,778 字节；MD5 `c19980a89f1d5de3d5581afbf6d3b730`；签名 SHA-256 前缀 `d1bb29c2`；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`（包内=源码，零 cache miss）；dex 复核 `queryFiles`/`zhUnitQueryToEnglish`/`zhMathToAscii`/`localizeUnitResult` 及「即时工具/应用快捷方式/展开更多/文件检索」均入包。用已编译 class 经 jshell 实测：`100乘25加30 → 2530`、`80的20% → 16`、`80打8折 → 64`、`（10+5）乘2 → 30`、`10公里换算英里 → 6.21 英里 (mi)`、`5公斤换算磅 → 11.02 磅 (lbs)`、`2小时换算分钟 → 120 分钟 (min)`、`100摄氏度转华氏度 → 212 °F`。`/workspace` 只留 v7.28，v7.27 已归档。分享卡三次 `-32001 Request timed out`，待用户要求重推。
+
 ## 2026-12-23 12:44 · v7.27-quick-search-fixes（全局 tab 四项实机问题修复）
 
 **用户反馈（v7.26 实机）**：① 切到全局/文件/新闻 tab 后隐藏再打开 AI 窗，选中指示块错位；② 滑动或点击搜索结果页空白区域，结果与输入内容被清空；③ 点击搜索结果跳转被 AI 窗遮挡；④ 部分功能不可用，如搜索到的快捷方式提示无法打开。
