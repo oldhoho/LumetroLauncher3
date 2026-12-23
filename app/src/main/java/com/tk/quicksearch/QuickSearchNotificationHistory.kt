@@ -33,14 +33,19 @@ object QuickSearchNotificationHistory {
         val postTime: Long,
     )
 
+    /** v7.35: Secure/Global 双读取 + ComponentName 精确解析，避免手工拼串漏判。 */
     @JvmStatic
     fun isEnabled(context: Context): Boolean {
-        val raw = runCatching {
-            Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners")
-        }.getOrNull() ?: return false
-        val flat = raw.replace(":", ";")
-        return flat.split(";").any { entry ->
-            entry.startsWith(context.packageName) && entry.contains(QuickSearchNotifListener::class.java.simpleName)
+        val suffix = QuickSearchNotifListener::class.java.simpleName
+        val raws = listOfNotNull(
+            runCatching { Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners") }.getOrNull(),
+            runCatching { Settings.Global.getString(context.contentResolver, "enabled_notification_listeners") }.getOrNull(),
+        )
+        return raws.any { raw ->
+            raw.replace(":", ";").split(";").any { token ->
+                val cn = runCatching { android.content.ComponentName.unflattenFromString(token.trim()) }.getOrNull()
+                cn != null && cn.packageName == context.packageName && cn.className.endsWith(suffix)
+            }
         }
     }
 
@@ -68,16 +73,18 @@ object QuickSearchNotificationHistory {
                 .setData(Uri.parse("package:" + context.packageName)) to
                 "请在「通知 → 通知使用权」中开启 Lumetro",
         )
+        var firstErr: String? = null
         for ((intent, hint) in steps) {
             try {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(intent)
                 lastOpenHint = hint
                 return true
-            } catch (ignored: Throwable) {
+            } catch (t: Throwable) {
+                if (firstErr == null) firstErr = t.javaClass.simpleName + ": " + (t.message?.take(60).orEmpty())
             }
         }
-        lastOpenError = "系统未找到通知授权页，请手动到设置 → 应用 → Lumetro → 通知"
+        lastOpenError = "系统未找到通知授权页（$firstErr），请在设置 → 应用 → Lumetro → 通知使用权中开启"
         return false
     }
 

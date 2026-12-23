@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 272
-        versionName = "7.34-notif-perm-fallback-toolbar-fix"
+        versionCode = 273
+        versionName = "7.35-notif-perm-activation-fix"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

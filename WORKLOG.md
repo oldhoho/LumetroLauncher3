@@ -1,5 +1,24 @@
 # 工作日志
 
+## 2026-12-23 19:45 · v7.35-notif-perm-activation-fix（通知使用权判定与激活链路修复）
+
+**用户反馈**：「通知权限我手动给了，但还是出现授权提示条，并且点击依旧提示无法打开」
+
+**根因（两处同源的激活链路 bug）**：
+1. `QuickSearchBridge.execute()` 开头强制 `action.indexOf(':') > 0`，而 PERM 行动作 `notifperm` 与清理动作 `notifclear` 均无冒号，解析阶段即返回 false（`lastError="动作格式无效"`），v7.34 加的四级回退从未执行。
+2. `QuickSearchNotificationHistory.isEnabled()` 用 `Settings.Secure` 手工 `startsWith(pkg) && contains(simpleName)` 判定，且不覆盖 `Settings.Global` 与 `ComponentName` 规范格式，容易漏判或误判；用户所授「通知权限」也可能只是 POST_NOTIFICATIONS，而非 NotificationListenerService 的「通知使用权」。
+
+**修复**：
+- `execute()` 允许无冒号独立动作：`kind = if (idx > 0) substring(0, idx) else action`，`payload = ""`；`notifperm` / `notifclear` 分支真正可达，失败时回写 `lastError`。
+- `isEnabled()` 改为 `Settings.Secure` + `Settings.Global` 双读取，并用 `ComponentName.unflattenFromString` 精确解析包名与类名后缀，R8 mapping 确认 `QuickSearchNotifListener` 未被改名。
+- `openSettings()` 全失败时把首个异常类型/消息写入 `lastOpenError`，便于定位；PERM 行标题改「开启通知使用权（通知历史检索）」，副标题明确「系统设置 → 通知使用权 → Lumetro，非普通通知权限」。
+
+**红线/缓存**：`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 源码与包内一致；零模型 token。
+
+**验证**：BUILD SUCCESSFUL；`aapt versionCode=273 / versionName=7.35-notif-perm-activation-fix`；签名 SHA-256 前缀 `d1bb29c2`；整包 190,370,466 字节 / MD5 `bb366360b4d8a9c298ce3ee4b7df46f6`。
+**版本号**：272→273。
+**交付**：`/workspace/Lumetro-v7.35-notif-perm-activation-fix.apk`；旧 v7.34 已清理。
+
 ## 2026-12-23 19:25 · v7.34-notif-perm-fallback-toolbar-fix（通知授权跳转修复 + 建议区工具条行高统一）
 
 **用户反馈**：「无法打开：通知历史检索...。另外+书签那一行图标高度异常」

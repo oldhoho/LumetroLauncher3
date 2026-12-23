@@ -203,7 +203,7 @@ object QuickSearchBridge {
                 out.add(Row("REMINDER", r.title, QuickSearchReminders.formatSubtitle(r), "reminder:${r.id}", 0))
             }
             if (!QuickSearchNotificationHistory.isEnabled(context)) {
-                out.add(Row("PERM", "开启通知历史检索", "点此授予通知使用权", "notifperm", 0))
+                out.add(Row("PERM", "开启通知使用权（通知历史检索）", "系统设置 → 通知使用权 → Lumetro，非普通通知权限", "notifperm", 0))
             }
         }
         return out
@@ -526,12 +526,9 @@ object QuickSearchBridge {
     fun execute(context: Context, action: String): Boolean {
         lastError = null
         val idx = action.indexOf(':')
-        if (idx <= 0) {
-            lastError = "动作格式无效"
-            return false
-        }
-        val kind = action.substring(0, idx)
-        val payload = action.substring(idx + 1)
+        // v7.35: notifperm / notifclear 为无冒号独立动作，不能在此被当成格式无效拦截
+        val kind = if (idx > 0) action.substring(0, idx) else action
+        val payload = if (idx > 0) action.substring(idx + 1) else ""
         return runCatching {
             when (kind) {
                 "app" -> {
