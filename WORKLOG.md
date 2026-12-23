@@ -1,5 +1,19 @@
 # 工作日志
 
+## 2026-12-23 20:58 · v7.36-silent-notif-error-only-log（去除通知授权误报 + 外部日志仅留崩溃/错误）
+
+**用户反馈**：「权限全给了，还是提示通知授权。另外，输出到外部的日志如果不重要就关闭吧，只保留崩溃或错误日志就好」
+
+**修复**：
+1. **通知授权提示条彻底移除**：`QuickSearchBridge.querySuggestions()` 不再按 `QuickSearchNotificationHistory.isEnabled()` 生成 PERM 授权行（该机 ROM 的 `enabled_notification_listeners` 读数与系统授权状态不一致，继续修正判定成本高于收益）；`SlotPanels.buildSuggestionsHeader()` 第二行第 4 项「通知授权」改为「清通知史」（调用 `notifclear` 并刷新建议区），帮助文案同步更新。通知监听服务与通知历史检索静默保留，正常授权后照常记录与检索，不再误报打扰。
+2. **外部日志仅保留崩溃/错误**：`ExternalLogger.log()` 新增 `force` 参数与 `isCritical(tag, msg)` 过滤——普通诊断只进 logcat（`Log.i`），不再写 `lumetro_debug.log`；仅当 tag 命中 `FATAL/crash/error/exception/emergency` 或正文含 `error/exception/fatal/crash/failed/failure/失败/错误/异常/崩溃` 时落盘。崩溃 handler 与 `flushCrash()` 用 `force=true` 强制落盘；`@JvmOverloads` 保证 Java 侧两参调用不变。所有调用点无需改动。
+
+**红线/缓存**：`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 源码与包内一致；零模型 token。
+
+**验证**：BUILD SUCCESSFUL；`aapt versionCode=274 / versionName=7.36-silent-notif-error-only-log`；签名 SHA-256 前缀 `d1bb29c2`；整包 190,371,026 字节 / MD5 `8b03128b8e0b02275079bcef3c7f426a`。
+**版本号**：273→274。
+**交付**：`/workspace/Lumetro-v7.36-silent-notif-error-only-log.apk`；旧 v7.35 已清理。
+
 ## 2026-12-23 19:45 · v7.35-notif-perm-activation-fix（通知使用权判定与激活链路修复）
 
 **用户反馈**：「通知权限我手动给了，但还是出现授权提示条，并且点击依旧提示无法打开」

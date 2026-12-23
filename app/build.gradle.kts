@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 273
-        versionName = "7.35-notif-perm-activation-fix"
+        versionCode = 274
+        versionName = "7.36-silent-notif-error-only-log"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

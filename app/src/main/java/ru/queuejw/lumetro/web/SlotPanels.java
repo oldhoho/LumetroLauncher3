@@ -2552,7 +2552,7 @@ public final class SlotPanels {
             // v7.33: 扩展为两行 8 项，新增提醒 / 别名触发器 / 通知授权
             String[][] actionRows = {
                     {"＋书签", "＋笔记", "＋提醒", "导入HTML"},
-                    {"导出HTML", "清空历史", "别名/触发", "通知授权"}
+                    {"导出HTML", "清空历史", "别名/触发", "清通知史"}
             };
             for (int row = 0; row < actionRows.length; row++) {
                 LinearLayout line = new LinearLayout(c);
@@ -2582,16 +2582,9 @@ public final class SlotPanels {
                             ru.queuejw.lumetro.utils.FloatToast.show(c, "已清空搜索历史", Toast.LENGTH_SHORT);
                         } else if (idx == 6) showCustomizationDialog();
                         else {
-                            if (com.tk.quicksearch.QuickSearchNotificationHistory.isEnabled(c)) {
-                                ru.queuejw.lumetro.utils.FloatToast.show(c, "通知使用权已开启", Toast.LENGTH_SHORT);
-                            } else {
-                                try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
-                                boolean ok = com.tk.quicksearch.QuickSearchNotificationHistory.openSettings(c);
-                                String msg = ok
-                                        ? com.tk.quicksearch.QuickSearchNotificationHistory.getLastOpenHint()
-                                        : "无法打开通知授权：" + com.tk.quicksearch.QuickSearchNotificationHistory.getLastOpenError();
-                                if (msg != null) ru.queuejw.lumetro.utils.FloatToast.show(c, msg, Toast.LENGTH_SHORT);
-                            }
+                            com.tk.quicksearch.QuickSearchBridge.execute(c, "notifclear");
+                            renderGlobalResults("", activeTab);
+                            ru.queuejw.lumetro.utils.FloatToast.show(c, "已清空通知历史", Toast.LENGTH_SHORT);
                         }
                     });
                     line.addView(btn, new LinearLayout.LayoutParams(0,
@@ -2841,7 +2834,7 @@ public final class SlotPanels {
                             + "自然语言提醒：明天下午3点 开会 / 洗衣 2小时后 / 每周五 18:30 交周报\n"
                             + "通知历史：授权后搜已收通知正文；长按联系人可用 WhatsApp/Telegram/Signal/Meet\n"
                             + "别名与触发词：前缀 app/note/remind，空输入工具条管理；长按任意结果设触发词\n"
-                            + "空输入工具条：＋书签 / ＋笔记 / ＋提醒 / 导入导出HTML / 清空历史 / 别名触发 / 通知授权\n"
+                            + "空输入工具条：＋书签 / ＋笔记 / ＋提醒 / 导入导出HTML / 清空历史 / 别名触发 / 清通知史\n"
                             + "文件请切到「文件」标签；点分类标题可折叠/展开")
                     .setPositiveButton("知道了", null));
         }

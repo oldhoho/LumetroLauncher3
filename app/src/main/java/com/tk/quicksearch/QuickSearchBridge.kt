@@ -202,9 +202,7 @@ object QuickSearchBridge {
             for (r in QuickSearchReminders.suggestions(context, 4)) {
                 out.add(Row("REMINDER", r.title, QuickSearchReminders.formatSubtitle(r), "reminder:${r.id}", 0))
             }
-            if (!QuickSearchNotificationHistory.isEnabled(context)) {
-                out.add(Row("PERM", "开启通知使用权（通知历史检索）", "系统设置 → 通知使用权 → Lumetro，非普通通知权限", "notifperm", 0))
-            }
+            // v7.36: 不再因通知使用权判定差异弹授权提示条；监听服务静默工作，用户可自行在系统设置开启。
         }
         return out
     }

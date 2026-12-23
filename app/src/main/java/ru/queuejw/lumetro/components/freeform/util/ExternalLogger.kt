@@ -74,7 +74,7 @@ object ExternalLogger {
                     val pw = PrintWriter(sw)
                     throwable.printStackTrace(pw)
                     pw.flush()
-                    log("FATAL", "uncaught on '${thread.name}':\n${sw}")
+                    log("FATAL", "uncaught on '${thread.name}':\n${sw}", force = true)
                 } catch (e: Exception) {
                     Log.e(TAG, "write crash failed", e)
                 }
@@ -85,21 +85,28 @@ object ExternalLogger {
     }
 
     /** 单条追加日志。线程安全，任何异常都吞掉，绝不影响业务。 */
-    // v6.9.4: 关闭外部日志落盘——用户反馈日志太乱，反馈包改为直接导出 .cxweb 的
-    // 完整往返记录（含前缀/token/本地标注），不再依赖 lumetro_debug.log。
-    // 所有 log() 调用点无需改动（都包在 try-catch、且 log 本不影响业务）；
-    // 需要恢复时把此开关改回 true 即可。logcat 仍保留一行，便于 adb 实时调试。
-    // v6.81: 临时恢复落盘以诊断 AI 按钮发送链路（有 2MB 自动轮转上限；反馈包不导出此日志，
-    // 不污染用户反馈）。AIbtn 标签行可用于精确定位发送断点。修好后可再关回 false。
+    // v7.36: 外部存储只保留崩溃与错误日志，普通诊断不再落盘（logcat 仍完整保留）。
+    // 所有 log() 调用点无需改动；崩溃 handler 通过 force=true 强制落盘。
     private const val ENABLED = true
 
-    fun log(tag: String, msg: String) {
-        if (!ENABLED) {
-            try { Log.i(TAG, "[$tag] ${msg.take(300)}") } catch (_: Exception) {}
-            return
-        }
+    private val errorMarkers = listOf(
+        "error", "exception", "fatal", "crash", "failed", "failure",
+        "失败", "错误", "异常", "崩溃",
+    )
+
+    private fun isCritical(tag: String, msg: String): Boolean {
+        val t = tag.lowercase(Locale.ROOT)
+        val m = msg.lowercase(Locale.ROOT)
+        if (t == "fatal" || t.contains("crash") || t.contains("error") ||
+            t.contains("exception") || t.contains("emergency")) return true
+        return errorMarkers.any { m.contains(it) }
+    }
+
+    @JvmOverloads
+    fun log(tag: String, msg: String, force: Boolean = false) {
         val line = "[${fmt.format(Date())}][$tag] $msg"
         try { Log.i(TAG, line) } catch (_: Exception) {}
+        if (!ENABLED || (!force && !isCritical(tag, msg))) return
         val ctx = appContext ?: return
         val text = line + "\n"
         // 保底：应用外部私有目录（无需权限，一定可写）
@@ -230,7 +237,7 @@ object ExternalLogger {
 
     /** 崩溃落盘后调用：写一个明确的结束标记，方便定位最后一条日志。 */
     private fun flushCrash() {
-        log("ExternalLogger", "===== CRASH FLUSHED =====")
+        log("ExternalLogger", "===== CRASH FLUSHED =====", force = true)
     }
 
     /** 供 UI 主动导出：返回日志文件绝对路径（保底路径），可能为 null。 */
