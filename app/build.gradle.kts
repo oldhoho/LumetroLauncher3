@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 261
-        versionName = "7.23-slot-own-web-bg"
+        versionCode = 263
+        versionName = "7.25-quick-search-global-tab"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

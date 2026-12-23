@@ -21,3 +21,9 @@
 #-renamesourcefileattribute SourceFile
 # PP-OCRv5 JNI looks these classes and native methods up by name.
 -keep class me.fleey.ppocrv5.ocr.** { *; }
+# v7.25: Quick Search (MIT) core algorithms + native bridge called from Java SlotPanels
+-keep class com.tk.quicksearch.QuickSearchBridge { *; }
+-keep class com.tk.quicksearch.QuickSearchBridge$Row { *; }
+-keep class com.tk.quicksearch.search.** { *; }
+-keep class com.tk.quicksearch.tools.calculator.CalculatorUtils { *; }
+-keep class com.tk.quicksearch.tools.unitConverter.UnitConverterUtils { *; }

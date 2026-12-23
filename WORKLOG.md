@@ -1,5 +1,22 @@
 # 工作日志
 
+## 2026-12-23 11:45 · v7.25-quick-search-global-tab（回退 v7.24 Pinpoint，改移植 Quick Search 到「全局」tab）
+
+**用户诉求**：回退到 v7.23，改移植 `https://github.com/teja2495/quick-search.git`（认为更契合）。
+
+**回退**：`git revert --no-edit 59e2aab` 生成 `98e48d1`，工作树与 v7.23 `72b8bc3` 逐字节一致；v7.24 Pinpoint 的 29 文件全部移除，v7.24 APK 归档，v7.23 APK 临时恢复。红线未动。
+
+**Quick Search 评估**：1,112 文件 / 234,844 行，Kotlin + Compose + Material 3，MIT 协议（Copyright © 2025 Teja Karlapudi），minSdk 24 / target 37，与 Lumetro 许可与最低 SDK 兼容；核心算法层几乎纯 Kotlin，不依赖 Compose/Room/Glance。
+
+**改动（纯原生，零 Compose 引入，零后端/前端红线改动）**：
+1. 移植 38 文件 / 5,398 行核心算法到 `com.tk.quicksearch`：`FuzzyMatcher` / `SearchTextNormalizer` / `SearchMatcher` / `SearchRankingUtils` / `FuzzySearchPolicy` / `AppSearchAlgorithm` / `FuzzyAppSearchStrategy` / `AppNameSubsequence` / `AppNameAbbreviation` / `FileSearchAlgorithm` / `FileSearchPolicy` / `FileExtensionQuery` / `CalculatorUtils` / `UnitConverterUtils` 等；保留原 MIT 版权头。最小桩 `SearchSection.kt`、`RecentSearchEntry.kt`；`FuzzySearchPerformanceLogger` 改引 Lumetro `BuildConfig`。`app/proguard-rules.pro` 补 keep。
+2. 新增 `QuickSearchBridge.kt` 唯一桥接：`query(Context, raw, limit)` 汇总即时工具（计算器/单位换算）、已安装应用模糊匹配（缩写/首字母/容错）、MediaStore 文件候选 + `FileSearchAlgorithm` 排序（支持 `ext:pdf` / `.jpg`）、Google/Bing/百度/YouTube 网页入口；`execute(Context, action)` 启动应用/打开文件/打开网页。应用目录缓存 5 分钟，文件查询限 2000 候选，后台线程执行。
+3. `SlotPanels.SearchPanel.onTab(1)` 从占位改为 Quick Search 结果区：复用 `chatWrap` 与 DIY 外观，120ms 防抖实时检索，回车/➤ 立即检索，点击结果执行、长按弹窗（走 `showMenuDialog` → `showFloatingDialog` 提层）复制标题/路径；顶栏状态改「Quick Search · 全局检索」，右侧按钮改「语法」弹速查；未动 `aiFloatLp` 与键盘避让逻辑。
+
+**验证**：versionCode 263 / `7.25-quick-search-global-tab`；190,288,826 字节；MD5 `5b76a92bc03b51e58851f2fb5e68801b`；签名 SHA-256 前缀 `d1bb29c2`（与 v7.23 同签名可直接覆盖）；`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c`（包内=源码，零 cache miss）；dex 复核 `QuickSearchBridge` / `AppSearchAlgorithm` / `FileSearchAlgorithm` / `FuzzyMatcher` / `CalculatorUtils` / `UnitConverterUtils` 全部保留。`/workspace` 只留 v7.25，v7.23 已归档。
+
+**版权与后续**：本版包含 Quick Search（MIT，Copyright © 2025 Teja Karlapudi）衍生代码，须保留 MIT 版权与来源标注；联系人/日历/笔记/书签/设置/通知历史/31 搜索引擎与工具面板留待后续按实机反馈扩展。
+
 ## 2026-12-23 08:26 · GitHub 推送完成（v7.02–v7.23）
 
 用户提供有 repo 写权限的经典 PAT（`ghp_`），通过 `git -c http.extraheader` 临时传入不落盘，`git push origin main` 一次成功：`61911a9..c4557d2 main -> main`。`9e88ac4`（v7.02–v7.23 共 45 文件）+ `c4557d2`（推送受阻补记）全部入库，`git ls-remote origin refs/heads/main` 确认远端 `c4557d2`。同步更新 HANDOFF.md §9 推送状态；代码与 APK 未变，缓存红线（codexd.py `a5680a0d` / index.html `5c02b901`）未动。
