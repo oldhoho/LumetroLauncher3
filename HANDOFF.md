@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-23 15:07**，当前版本 **v7.29-file-search-fix-grid-results / versionCode 267**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.29；**GitHub 远端停在 `72b8bc3`（v7.23）**，v7.25–v7.29 本地已提交待推送。
+> 最后更新：**2026-12-23 16:12**，当前版本 **v7.30-datetime-alarm-tools / versionCode 268**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.30；**GitHub 远端停在 `72b8bc3`（v7.23）**，v7.25–v7.30 本地已提交待推送。
 
 ---
 
@@ -11,18 +11,23 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.29，已构建）
+### 当前交付状态（v7.30，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.29-file-search-fix-grid-results.apk` |
-| 大小 / MD5 | 190,307,126 字节 / `7893f6a3b2237c64ebdb3f36c8afec35` |
-| 版本 | versionCode 267 / `7.29-file-search-fix-grid-results` |
+| APK | `/workspace/Lumetro-v7.30-datetime-alarm-tools.apk` |
+| 大小 / MD5 | 190,319,314 字节 / `e7b061f99a2a0f0ba82d0d4147893684` |
+| 版本 | versionCode 268 / `7.30-datetime-alarm-tools` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | v7.29 分享卡 15:33 已推送成功（v7.28 14:59 已重推） |
-| 旧包 | v7.28 及更早 `/workspace/*.apk` 已归档清理，只留 v7.29 |
-| WORKLOG | 已记录到 v7.29 |
+| 分享卡 | v7.29 分享卡 15:33 已推送成功；v7.30 尚未推分享卡 |
+| 旧包 | v7.29 及更早 `/workspace/*.apk` 已归档清理，只留 v7.30 |
+| WORKLOG | 已记录到 v7.30 |
+
+### v7.30 关键实现要点
+- **移植规模**：50 文件 / 7,660 行（原仓 `com.tk.quicksearch` 1,112 文件 / 234,849 行，约 3.3%）。
+- **日期/时间 + 闹钟/计时器**：移植上游 `shared/time/RelativeTime.kt`、`LocalizedDurationUnits.kt`、`tools/dateCalculator/DateCalculatorUtils.kt`、`tools/setAlarm/SetAlarmHandler.kt`（剥离 reminder 重载）、`StartTimerHandler.kt` 共 5 文件 825 行；新增 `QuickSearchDateTimeTools.kt` 做中文表达转换、结果中文化与 24h 归一，接入 `QuickSearchBridge.query()` 的 TOOL 分区；`execute()` 新增 `alarm:`/`timer:` 走 `AlarmClock` intent（先 `collapseFloat()`）。TOOL 默认折叠上限改为 3。
+- **刻意不移植**：`tools/quickAnswer` 的 LLM provider（额外模型请求，违反缓存红线与 DeepSeek 直连架构）、原仓设置页/widget/引导页（与 Lumetro DIY 体系重复）、Compose/Room。
 
 ### v7.29 关键实现要点
 - **文件检索修复**：`ContentResolver.query` 的 `sortOrder` 严禁带 `LIMIT`（抛 `Invalid token LIMIT`）；`QuickSearchBridge.loadFileCandidates` 与 `QuickSearchSources.searchContacts` 均已移除，上限改在游标循环内控制。LIKE 输入转义 `%/_/\` + `ESCAPE '\'`；补 `RELATIVE_PATH` 列。`queryFiles` 对单字符（如 `1`）与仅 `ext:pdf` 走本地时间排序分支，绕过 Quick Search 原算法 `>=2` 字符门槛。

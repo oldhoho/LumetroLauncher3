@@ -73,6 +73,8 @@ object QuickSearchBridge {
             val localized = localizeUnitResult(res)
             out.add(Row("TOOL", "≈ $localized", "换算：$q", "copy:$localized", 9990))
         }
+        // v7.30: 中文日期/时间计算 + 系统闹钟/计时器（纯本地，零 token）
+        runCatching { out.addAll(QuickSearchDateTimeTools.query(q)) }
 
         // 2) 已安装应用（Quick Search 模糊匹配：缩写/首字母/容错）
         runCatching {
@@ -466,6 +468,23 @@ object QuickSearchBridge {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     context.startActivity(intent)
+                    true
+                }
+                "alarm" -> {
+                    val time = QuickSearchDateTimeTools.parseAlarmTime(payload)
+                    if (time == null || !com.tk.quicksearch.tools.setAlarm.SetAlarmHandler.launchSetAlarm(context, time)) {
+                        lastError = "无可用时钟应用"
+                        return false
+                    }
+                    true
+                }
+                "timer" -> {
+                    val seconds = payload.toIntOrNull()
+                    if (seconds == null || seconds <= 0 ||
+                        !com.tk.quicksearch.tools.setAlarm.StartTimerHandler.launchStartTimer(context, seconds)) {
+                        lastError = "无可用时钟应用"
+                        return false
+                    }
                     true
                 }
                 else -> {

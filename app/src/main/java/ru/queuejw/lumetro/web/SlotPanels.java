@@ -2010,7 +2010,7 @@ public final class SlotPanels {
         private static final String[] SECTION_TITLES = {
                 "即时工具", "应用", "应用快捷方式", "系统设置", "联系人", "文件", "网页搜索"
         };
-        private static final int[] SECTION_COLLAPSED_LIMIT = {2, 8, 3, 3, 3, 6, 2};
+        private static final int[] SECTION_COLLAPSED_LIMIT = {3, 8, 3, 3, 3, 6, 2};
 
         /** v7.28: 渲染「全局」/「文件」tab 检索结果，按类型分组并支持折叠/展开。 */
         private void renderGlobalResults(String q, int tab) {
@@ -2350,6 +2350,8 @@ public final class SlotPanels {
                             + "引擎别名：g 天气 / ddg / bing / bd / yt\n"
                             + "中文计算：100乘25加30 / 80的20% / 80打8折\n"
                             + "中文换算：10公里换算英里 / 100摄氏度转华氏度\n"
+                            + "日期时间：3天前 / 2025年3月2日到2026年1月1日 / 9点到17点30\n"
+                            + "闹钟计时：7:30 / 25分钟（点按打开系统时钟）\n"
                             + "文件请切到「文件」标签；点分类标题可折叠/展开")
                     .setPositiveButton("知道了", null));
         }

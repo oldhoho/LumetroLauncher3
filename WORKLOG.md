@@ -1,5 +1,18 @@
 # 工作日志
 
+## 2026-12-23 16:12 · v7.30-datetime-alarm-tools（移植日期计算 + 闹钟/计时器，中文习惯适配）
+
+**用户诉求**：「继续推进」——按 v7.29 盘点建议的第 2 步，补纯本地、零 Compose/Room、零 token 的即时工具。
+
+**改动（纯原生，零红线改动）**：
+1. **移植上游 5 文件 / 825 行**（MIT，`com.tk.quicksearch`）：`shared/time/RelativeTime.kt`（`RelativeTimeUnit` + `EnglishRelativeTimeStrings`）、`shared/time/LocalizedDurationUnits.kt`（含中文小时/分钟词）、`tools/dateCalculator/DateCalculatorUtils.kt`（相对日期/日期差/时间算术/时间差/绝对时间倒计时）、`tools/setAlarm/SetAlarmHandler.kt`（剥离 `ReminderNaturalLanguageParser` 内部重载，保留 `detectAlarmTime`/`launchSetAlarm`）、`tools/setAlarm/StartTimerHandler.kt`（`detectTimerSeconds`/`launchStartTimer`）。
+2. **新增 `QuickSearchDateTimeTools.kt`**：中文→英文表达转换 + 结果中文化 + 24 小时制归一（`normalizeClock24h`）。支持：相对日期（`3天前`/`2周后`）、日期差（`2025年3月2日到2026年1月1日`）、绝对日期星期、时间差（`9点到17点30`）、相对时间推算（`3小时后`/`1小时30分钟前`）、时间点倒计时（`下午3点`）、设闹钟（`7:30`/`下午3点` → `alarm:HH:MM`）、启动计时器（`25分钟` → `timer:秒`）。纯时长不带前后缀不生成「此时」行，避免与计时器重复；不触碰计算/换算分支。
+3. **桥接与 UI**：`QuickSearchBridge.query()` 在计算器/换算后接入 `QuickSearchDateTimeTools.query(q)`（TOOL 行 score 9930–9985）；`execute()` 新增 `alarm:` / `timer:` 分支，走 `AlarmClock.ACTION_SET_ALARM` / `ACTION_SET_TIMER`（点击前先 `collapseFloat()`，闹钟保留系统时钟确认界面）；`SlotPanels` TOOL 默认折叠上限 2→3，语法弹窗补充日期/闹钟示例。
+
+**验证**：用 release 编译类 + jshell 实测 10 条中文用例全部通过——`3天前 → 日期：2026年12月20日 周六`、`2025年3月2日到2026年1月1日 → 相距：9个月30天`、`9点到17点30 → 时长：8小时30分钟`、`3小时后 → 此时：19:10`、`7:30 → 设置闹钟 07:30 + 距 07:30 还有 15小时20分钟（明天·上次…）`、`25分钟 → 启动计时器 25分钟 (timer:1500)`、`下午3点 → alarm:15:00`、`2周后 → 2027年1月6日 周二`、`1小时30分钟前 → 14:40`；`10公里换算英里`/`100乘25加30` 不误触日期工具。versionCode 268 / `7.30-datetime-alarm-tools`；190,319,314 字节；MD5 `e7b061f99a2a0f0ba82d0d4147893684`；签名 SHA-256 前缀 `d1bb29c2`；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`（包内=源码，零 cache miss）；dex 复核「设置闹钟/启动计时器/相距：/时长：/日期时间：/闹钟计时：」均入包；`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore）。移植规模现为 50 文件 / 7,660 行（原仓 `com.tk.quicksearch` 1,112 文件 / 234,849 行，约 3.3%）。v7.29 已归档，`/workspace` 只留 v7.30。分享卡尚未推。
+
+**待实机验收**：①「全局」tab 输入上述中文日期/时间/闹钟/计时器用例，工具行显示与点击复制正常；②点「设置闹钟」先收 AI 浮层并打开系统时钟确认；③点「启动计时器」先收浮层并启动计时；④既有计算/换算/文件/应用网格无回归；⑤后端红线零 cache miss。
+
 ## 2026-12-23 15:07 · v7.29-file-search-fix-grid-results（修复文件检索 Invalid token LIMIT + 全局结果按类型定制布局）
 
 **用户反馈（v7.28 实机，附截图）**：①「文件」tab 输入 `1` 报 `检索失败：Invalid token LIMIT`；② 全局搜索不必全用列表排列，应用之类用网格更合理，其余自行设计。

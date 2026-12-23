@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 267
-        versionName = "7.29-file-search-fix-grid-results"
+        versionCode = 268
+        versionName = "7.30-datetime-alarm-tools"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
