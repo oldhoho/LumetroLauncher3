@@ -14,6 +14,7 @@
 **验证**：BUILD SUCCESSFUL；`aapt versionCode=275 / versionName=7.37-toolbar-history-toast-fix`；签名 SHA-256 前缀 `d1bb29c2`；整包 190,370,690 字节 / MD5 `faec8ab175ce8e5a67bb5b34c881a2bb`。
 **版本号**：274→275。
 **交付**：`/workspace/Lumetro-v7.37-toolbar-history-toast-fix.apk`；旧 v7.36 已清理。
+**分享卡**：2026-12-23 21:05 已推送成功（`shared to user-selected app`）。
 
 ## 2026-12-23 20:58 · v7.36-silent-notif-error-only-log（去除通知授权误报 + 外部日志仅留崩溃/错误）
 
