@@ -478,5 +478,5 @@ class MessageActionSheet(
         runCatching { ctx.startActivity(intent) }.onFailure { toast("没有可用的浏览器") }
     }
 
-    private fun toast(msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+    private fun toast(msg: String) = ru.queuejw.lumetro.utils.FloatToast.show(ctx, msg, Toast.LENGTH_SHORT)
 }

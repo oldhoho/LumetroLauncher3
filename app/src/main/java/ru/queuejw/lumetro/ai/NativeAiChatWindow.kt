@@ -464,7 +464,7 @@ class NativeAiChatWindow(
             setOnClickListener {
                 closeDrawer()
                 AiConsoleClient.newSession { _, msg ->
-                    Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(ctx, msg, Toast.LENGTH_SHORT)
                     forceScrollNext = true; render(); refreshSessionList()
                 }
             }
@@ -523,7 +523,7 @@ class NativeAiChatWindow(
         val order = listOf("light", "dark", "auto")
         themeMode = order[(order.indexOf(themeMode) + 1) % order.size]
         val name = when (themeMode) { "dark" -> "深色"; "auto" -> "跟随系统"; else -> "浅色" }
-        Toast.makeText(ctx, "主题：$name", Toast.LENGTH_SHORT).show()
+        ru.queuejw.lumetro.utils.FloatToast.show(ctx, "主题：$name", Toast.LENGTH_SHORT)
         closeDrawer()
         rebuildForTheme()
     }
@@ -758,7 +758,7 @@ class NativeAiChatWindow(
             setOnClickListener {
                 dismissKeyboard()
                 if (onPickFile != null) onPickFile.invoke()
-                else Toast.makeText(ctx, "请在会话页使用添加文件", Toast.LENGTH_SHORT).show()
+                else ru.queuejw.lumetro.utils.FloatToast.show(ctx, "请在会话页使用添加文件", Toast.LENGTH_SHORT)
             }
         }
         row.addView(attachBtn)
@@ -789,7 +789,7 @@ class NativeAiChatWindow(
             setOnClickListener {
                 isEnabled = false
                 AiConsoleClient.stopJob { _, msg ->
-                    Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(ctx, msg, Toast.LENGTH_SHORT)
                     isEnabled = true
                     render()
                 }
@@ -982,7 +982,7 @@ class NativeAiChatWindow(
         val text = inputBox.text?.toString()?.trim().orEmpty()
         if (text.isEmpty()) return
         if (AiConsoleClient.running) {
-            Toast.makeText(ctx, "正在运行，先点停止", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(ctx, "正在运行，先点停止", Toast.LENGTH_SHORT)
             return
         }
         inputBox.setText("")
@@ -990,7 +990,7 @@ class NativeAiChatWindow(
         dismissKeyboard()
         forceScrollNext = true
         AiConsoleClient.sendTask(text, false) { ok, msg ->
-            if (!ok) Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+            if (!ok) ru.queuejw.lumetro.utils.FloatToast.show(ctx, msg, Toast.LENGTH_LONG)
             render()
         }
         render()
@@ -1010,7 +1010,7 @@ class NativeAiChatWindow(
     private fun toggleQuick(kind: String) {
         dismissKeyboard()
         AiConsoleClient.toggleQuick(kind) { _, msg ->
-            Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(ctx, msg, Toast.LENGTH_SHORT)
             refreshToggles()
         }
         refreshToggles()
@@ -1058,7 +1058,7 @@ class NativeAiChatWindow(
                         setOnClickListener {
                             dismissKeyboard()
                             AiConsoleClient.switchSession(s.id) { _, msg ->
-                                Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                                ru.queuejw.lumetro.utils.FloatToast.show(ctx, msg, Toast.LENGTH_SHORT)
                                 forceScrollNext = true
                                 render()
                                 refreshSessionList()
@@ -1188,7 +1188,7 @@ class NativeAiChatWindow(
                                         popup?.dismiss()
                                         dismissKeyboard()
                                         AiConsoleClient.switchSession(sid) { _, msg ->
-                                            Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                                            ru.queuejw.lumetro.utils.FloatToast.show(ctx, msg, Toast.LENGTH_SHORT)
                                             forceScrollNext = true
                                             render()
                                             refreshSessionList()
@@ -1247,7 +1247,7 @@ class NativeAiChatWindow(
                         popup?.dismiss()
                         dismissKeyboard()
                         AiConsoleClient.switchSession(s.id) { _, msg ->
-                            Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                            ru.queuejw.lumetro.utils.FloatToast.show(ctx, msg, Toast.LENGTH_SHORT)
                             forceScrollNext = true
                             render()
                             refreshSessionList()
@@ -1263,7 +1263,7 @@ class NativeAiChatWindow(
                         AiConsoleClient.api("POST", "/api/sessions/delete",
                             JSONObject().apply { put("id", s.id) }.toString()) { _ ->
                             handler.post {
-                                Toast.makeText(ctx, "已删除：${s.title}", Toast.LENGTH_SHORT).show()
+                                ru.queuejw.lumetro.utils.FloatToast.show(ctx, "已删除：${s.title}", Toast.LENGTH_SHORT)
                                 showSessionManager()
                                 refreshSessionList()
                                 render()
@@ -1310,7 +1310,7 @@ class NativeAiChatWindow(
         }
         item("＋ 新建会话") {
             AiConsoleClient.newSession { _, msg ->
-                Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(ctx, msg, Toast.LENGTH_SHORT)
                 forceScrollNext = true
                 render()
             }
@@ -1329,7 +1329,7 @@ class NativeAiChatWindow(
                 recent.forEach { s ->
                     item(s.title.ifBlank { s.id.take(8) }) {
                         AiConsoleClient.switchSession(s.id) { _, msg ->
-                            Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                            ru.queuejw.lumetro.utils.FloatToast.show(ctx, msg, Toast.LENGTH_SHORT)
                             forceScrollNext = true
                             render()
                         }
@@ -1370,7 +1370,7 @@ class NativeAiChatWindow(
                 setOnClickListener {
                     popup?.dismiss()
                     AiConsoleClient.setMode(keys[i]) { _, msg ->
-                        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(ctx, msg, Toast.LENGTH_SHORT)
                         render()
                     }
                 }
@@ -1396,7 +1396,7 @@ class NativeAiChatWindow(
         val intent = Intent(ctx, cls).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (extraConsole) intent.putExtra(WebConsoleActivity.EXTRA_OPEN_CONSOLE, true)
         runCatching { ctx.startActivity(intent) }
-            .onFailure { Toast.makeText(ctx, "无法打开：${it.message}", Toast.LENGTH_SHORT).show() }
+            .onFailure { ru.queuejw.lumetro.utils.FloatToast.show(ctx, "无法打开：${it.message}", Toast.LENGTH_SHORT) }
     }
 
     /**
@@ -1406,6 +1406,7 @@ class NativeAiChatWindow(
      */
     private fun hideAllOverlays() {
         runCatching { hide() }
+        runCatching { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat() }  // v7.13: 让出设置页层级
         runCatching { WorkbenchManager.suspendWorkbenchForActivity() }
         runCatching { ru.queuejw.lumetro.components.core.ai.AiLogOverlay.hideActive() }
     }

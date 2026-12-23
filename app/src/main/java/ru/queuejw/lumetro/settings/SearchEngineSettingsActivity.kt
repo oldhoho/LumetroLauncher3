@@ -179,7 +179,7 @@ class SearchEngineSettingsActivity : AppCompatActivity() {
                 val link = linkInput.text.toString().trim()
                 val icon = iconInput.text.toString().trim()
                 if (name.isEmpty() || link.isEmpty()) {
-                    Toast.makeText(this, "名称和链接不能为空", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(this, "名称和链接不能为空", Toast.LENGTH_SHORT)
                     return@setPositiveButton
                 }
                 val engine = existing ?: SearchEngine()

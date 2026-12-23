@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 239
-        versionName = "7.01-ime-insets-root-fix"
+        versionCode = 261
+        versionName = "7.23-slot-own-web-bg"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

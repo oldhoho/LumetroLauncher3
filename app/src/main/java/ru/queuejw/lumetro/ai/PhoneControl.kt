@@ -137,6 +137,11 @@ object PhoneControl {
      * 返回与 CodexWeb PhoneControlBridge.execute 相同结构：ok/cmd/exit/out/err。
      */
     suspend fun execute(action: String, arg: String): JSONObject = withContext(Dispatchers.IO) {
+        // v7.06: 只在「启动/切换新应用」类动作执行前主动收浮层——避免 AI 窗遮挡
+        // 新应用窗口并进入随后的屏幕识别；识屏/点击/滑动类动作不收，浮层保持可用。
+        if (action == "openapp" || action == "chat" || action == "appsearch") {
+            try { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloatIfShown() } catch (e: Exception) {}
+        }
         val o = JSONObject()
         // v141: 识屏不走 Shizuku shell，而是无障碍截屏 + 内置 OCR。
         // 结果以纯文本回传 AI；"重要信息"的筛选/格式化集中在 formatOcrText，

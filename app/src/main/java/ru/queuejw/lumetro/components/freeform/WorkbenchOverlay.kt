@@ -254,6 +254,12 @@ private val dimPrefs by lazy {
 
     fun isLockShowing(): Boolean = isLockOverlayShowing
 
+    /** v7.15: 老版九键「隐藏/锁定」键长按触发的锁定图层入口（供快捷绑定调用）。 */
+    fun showLockLayer() = showLockOverlay()
+
+    /** v7.15: 老版九键「控制/省电」键长按触发的省电暗幕图层入口（供快捷绑定调用）。 */
+    fun showPowerSaveLayer() = showDimOverlay()
+
     private fun handleLockTouch(event: MotionEvent) {
         val density = context.resources.displayMetrics.density
         val unlockThreshold = 500f * density
@@ -979,10 +985,11 @@ cachedAppsHash = apps.hashCode()
         try {
             val intent = Intent(context, WorkbenchSettingsActivity::class.java)
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            hideFloatForOutsideAction()   // v7.13: 设置页层级低于 AI 浮层，主动让出
             context.startActivity(intent)
             hideTransientOverlays()
         } catch (e: Exception) {
-            Toast.makeText(context, "无法打开设置", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "无法打开设置", Toast.LENGTH_SHORT)
         }
     },
     onShowFreezeDialog = {},
@@ -1371,14 +1378,24 @@ return if (snapshot.isNotEmpty()) snapshot else apps
     // ========== 应用列表面板 ==========
     private var isLoadingApps = false    // ← 新增字段
 
-fun showAppsList() {
+fun showAppsList(keepFloat: Boolean = false, filterOverride: String = "") {
+    // v7.19: 「已冻结 / 未冻结 / 全部列表」快捷属于悬浮窗内动作，不收起 AI 悬浮窗，
+    // 也不走 portraitAiMode 启动 Activity，而是直接把过滤结果刷到工作台图标列表。
+    val filterSp = context.getSharedPreferences("ninekey_special", android.content.Context.MODE_PRIVATE)
+    val pendingFilter = filterOverride.ifEmpty { filterSp.getString("pending_filter", "") ?: "" }
+    if (pendingFilter.isNotEmpty()) filterSp.edit().putString("pending_filter", "").apply()
+    val listShortcut = keepFloat || pendingFilter.isNotEmpty()
+    if (!listShortcut) {
+        // v7.02: 应用列表/AI 窗属于悬浮窗之外的动作，先收起悬浮窗。
+        hideFloatForOutsideAction()
+    }
     animateSlotsOnNextRefresh = true
-    perfLog("showAppsList START")
+    perfLog("showAppsList START listShortcut=$listShortcut filter=$pendingFilter")
 
     // v3.2.30: 竖屏 AI 栏启动全屏 Web 对话 Activity（Activity 窗口天然有 IME token，
     // 键盘回避交给系统 adjustResize）。工作台是 TYPE_ACCESSIBILITY_OVERLAY 底部一条，
     // 与 Activity 不冲突 —— 保持常驻，用作拼音字母的实时 T9 应用匹配显示。
-    if (portraitAiMode) {
+    if (portraitAiMode && !listShortcut) {
         ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
             "BenchPerf", "showAppsList AI branch: launch WebConsoleActivity")
         // v6.7.4: 复用常驻注册方法（init 块已注册，此处幂等再确认），
@@ -1397,9 +1414,10 @@ fun showAppsList() {
         return
     }
 
+    // v7.20: 列表快捷绝不显示全屏旧九键图层；若此前已残留则先移除，避免全透明层阻断触摸
     if (isAppsPanelShowing) {
         hideAppsList()
-        return
+        if (!listShortcut) return
     }
 
     if (!isShowing) {
@@ -1426,7 +1444,20 @@ fun showAppsList() {
         perfLog("showAppsList: synced cachedApps from manager (${managerApps.size})")
     }
     val allApps = managerApps.ifEmpty { cachedApps }
-    for (app in allApps.take(MAX_APPS)) {
+    // v7.19: 列表快捷按冻结状态过滤，直接刷到工作台图标列表
+    val displayApps = if (pendingFilter.isEmpty()) allApps else {
+        val hidden = ru.queuejw.lumetro.components.freeze.FreezeManager.getHiddenList(context).toSet()
+        allApps.filter { app ->
+            val pkg = app.mPackage ?: return@filter false
+            if (pkg in hidden) return@filter false
+            when (pendingFilter) {
+                "frozen" -> ru.queuejw.lumetro.components.freeze.FreezeManager.isFrozen(context, pkg)
+                "unfrozen" -> !ru.queuejw.lumetro.components.freeze.FreezeManager.isFrozen(context, pkg)
+                else -> true
+            }
+        }.sortedBy { it.mName }
+    }
+    for (app in displayApps.take(MAX_APPS)) {
         val pkg = app.mPackage ?: continue
         searchAppSlots.add(pkg to app.mName)
     }
@@ -1434,6 +1465,27 @@ fun showAppsList() {
     mergeSlots()
     currentPage = 1
     refreshAppSlots()
+    updatePageIndicator()
+
+    if (listShortcut) {
+        // v7.20: 列表快捷只把过滤结果刷到底部工作台图标，完全跳过
+        // showPreCreatedAppList / showAppsListFallback —— 它们会 addView 全屏
+        // TYPE_ACCESSIBILITY_OVERLAY 旧九键图层（dimAlpha=0 时全透明且阻断触摸）。
+        if (allApps.isEmpty()) {
+            isLoadingApps = true
+            coroutineScope.launch(Dispatchers.IO) {
+                val apps = manager.getCachedApps()
+                withContext(Dispatchers.Main) {
+                    cachedApps = apps.toMutableList()
+                    cachedAppsHash = apps.hashCode()
+                    isLoadingApps = false
+                    if (apps.isNotEmpty()) showAppsList(true, pendingFilter)
+                }
+            }
+        }
+        perfLog("showAppsList: list shortcut done, full-screen app list skipped")
+        return
+    }
 
     if (cachedApps.isEmpty()) {
         perfLog("showAppsList: cachedApps is empty, loading from manager")
@@ -1446,10 +1498,10 @@ fun showAppsList() {
                 isLoadingApps = false
                 // ★ 只有加载到非空数据才重试
                 if (apps.isNotEmpty()) {
-                    showAppsList()
+                    showAppsList(keepFloat, pendingFilter)
                 } else {
                     perfLog("showAppsList: manager also returned empty, abort")
-                    Toast.makeText(context, "无法加载应用列表", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "无法加载应用列表", Toast.LENGTH_SHORT)
                 }
             }
         }
@@ -1457,12 +1509,12 @@ fun showAppsList() {
     }
 
     if (isAppListReady && preCreatedView != null && preCreatedAppListPanel != null) {
-        showPreCreatedAppList()
+        showPreCreatedAppList(pendingFilter, displayApps)
         return
     }
 
     perfLog("showAppsList: pre-created not ready, using fallback")
-    showAppsListFallback()
+    showAppsListFallback(pendingFilter, displayApps)
 }
 
     private fun getOverlayWindowType(): Int {
@@ -1498,7 +1550,7 @@ fun showAppsList() {
         return android.graphics.Rect(left, top, left + appsWidth, top + appsHeight)
     }
 
-    private fun showPreCreatedAppList() {
+    private fun showPreCreatedAppList(pendingFilter: String = "", displayApps: List<App> = emptyList()) {
         val startTime = System.currentTimeMillis()
         perfLog("showPreCreatedAppList START")
 
@@ -1608,6 +1660,8 @@ fun showAppsList() {
             rootContainer.post {
                 rootContainer.requestFocus()
                 preCreatedAppListPanel?.refresh(manager.getCachedApps())
+                // v7.19: refresh 会按全量应用重刷图标列表，列表快捷需在其后重新施加过滤结果
+                if (pendingFilter.isNotEmpty()) updateSearchSlots(displayApps)
             }
 
             val elapsed = System.currentTimeMillis() - startTime
@@ -1621,7 +1675,7 @@ fun showAppsList() {
         }
     }
 
-    private fun showAppsListFallback() {
+    private fun showAppsListFallback(pendingFilter: String = "", displayApps: List<App> = emptyList()) {
         val startTime = System.currentTimeMillis()
         perfLog("showAppsListFallback START")
 
@@ -1634,7 +1688,7 @@ if (snapFB.isEmpty()) {
     cachedAppsHash = apps.hashCode()
     if (apps.isEmpty()) {
         perfLog("showAppsListFallback: no apps loaded!")
-        Toast.makeText(context, "无法加载应用列表", Toast.LENGTH_SHORT).show()
+        ru.queuejw.lumetro.utils.FloatToast.show(context, "无法加载应用列表", Toast.LENGTH_SHORT)
         return
     }
 }
@@ -1716,10 +1770,11 @@ if (snapFB.isEmpty()) {
         try {
             val intent = Intent(context, WorkbenchSettingsActivity::class.java)
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            hideFloatForOutsideAction()   // v7.13: 设置页层级低于 AI 浮层，主动让出
             context.startActivity(intent)
             hideTransientOverlays()
         } catch (e: Exception) {
-            Toast.makeText(context, "无法打开设置", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "无法打开设置", Toast.LENGTH_SHORT)
         }
     },
     onShowFreezeDialog = {},
@@ -1825,6 +1880,8 @@ if (snapFB.isEmpty()) {
             rootContainer.post {
                 rootContainer.requestFocus()
                 preCreatedAppListPanel?.refresh(manager.getCachedApps())
+                // v7.19: refresh 会按全量应用重刷图标列表，列表快捷需在其后重新施加过滤结果
+                if (pendingFilter.isNotEmpty()) updateSearchSlots(displayApps)
             }
 
             val elapsed = System.currentTimeMillis() - startTime
@@ -1834,7 +1891,7 @@ if (snapFB.isEmpty()) {
         } catch (e: Exception) {
             perfLog("showAppsListFallback FAILED: ${e.message}")
             Log.e(TAG, "showAppsListFallback failed", e)
-            Toast.makeText(context, "无法打开应用列表", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "无法打开应用列表", Toast.LENGTH_SHORT)
         }
     }
 
@@ -1851,6 +1908,15 @@ if (snapFB.isEmpty()) {
 
     fun hideAppsList() {
         perfLog("hideAppsList")
+        // v7.14: 锁定模式开启时九键面板不自动收起，再次点「锁定模式」解锁
+        val locked = try {
+            context.getSharedPreferences("ninekey_special", android.content.Context.MODE_PRIVATE)
+                .getBoolean("lock_mode", false)
+        } catch (e: Exception) { false }
+        if (locked) {
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "锁定模式已开启，再次点「锁定模式」解锁", Toast.LENGTH_SHORT)
+            return
+        }
         if (!isAppsPanelShowing) return
         preCreatedAppListPanel?.clearSearch()
 
@@ -1886,6 +1952,8 @@ if (snapFB.isEmpty()) {
     }
 
     fun toggleAppsList() {
+        // v7.02: 应用列表/AI 窗属于悬浮窗外动作，先收起悬浮窗。
+        hideFloatForOutsideAction()
         // v3.2.18: 竖屏——九键面板已被原生 AI 窗取代，toggle AI 窗；横屏仍走九键面板。
         if (portraitAiMode) {
             val panel = preCreatedAppListPanel
@@ -1928,14 +1996,28 @@ if (snapFB.isEmpty()) {
         keycapStates.clear()
 
         val container = GestureContainer(context,
-            // v6.96: 上滑（phase2）改为呼出悬浮窗（本地搜索槽0），不再回主页。
-            // 回主页保留给系统 HOME 键；工作台两个入口（左侧搜索键 + 上滑）统一只呼出浮层。
-            onHomeGesture = { resetToLocalSearch() },
-            onPrevPage = { previousPage() },
-            onNextPage = { nextPage() },
-            onRecentGesture = { performRecent() },
+            // v7.02: phase2「上滑不松手接下滑」= HOME 键，回只有壁纸和手势区的空白主页。
+            onHomeGesture = {
+                hideFloatForOutsideAction()
+                performHome()
+            },
+            // 以下手势均在悬浮窗之外完成 → 先收起悬浮窗再执行原动作。
+            onPrevPage = {
+                // v7.14: 左右滑动工作台图标可能是在 T9 映射选择应用，不收起悬浮窗
+                previousPage()
+            },
+            onNextPage = {
+                // v7.14: 同上，保持悬浮窗常驻
+                nextPage()
+            },
+            onRecentGesture = {
+                hideFloatForOutsideAction()
+                performRecent()
+            },
+            // v7.02: phase1「上滑松手」与左侧搜索键功能一致——悬浮窗开关
+            // （不存在则呼出+复位搜索页+聚焦弹键盘；已存在则隐藏）。
             onOpenKeyboard = {
-                showAppsList()
+                toggleSearchFloat()
             }
         ).apply {
             background = StyleImageStore.background(
@@ -2187,14 +2269,14 @@ private inner class GestureContainer(
                     when (gesturePhase) {
                         1 -> {
                             gestureCompleted = true
-                            TouchLogger.log("TE -> onOpenKeyboard")
+                            TouchLogger.log("TE -> onOpenKeyboard (v7.02: toggleSearchFloat)")
                             onOpenKeyboard()
                             resetState()
                             return true
                         }
                         2 -> {
                             gestureCompleted = true
-                            TouchLogger.log("TE -> onHomeGesture (v6.96: summon float, not home)")
+                            TouchLogger.log("TE -> onHomeGesture (v7.02: HOME home screen)")
                             onHomeGesture()
                             resetState()
                             return true
@@ -2257,6 +2339,7 @@ private inner class GestureContainer(
 
     // ========== 分页功能 ==========
     private fun previousPage() {
+        // v7.14: 去掉 hideFloatForOutsideAction——左右滑图标可能是 T9 映射选应用
         val filtered = getFilteredApps()
         val totalPages = ((filtered.size + ITEMS_PER_PAGE - 1) / ITEMS_PER_PAGE).coerceAtLeast(1)
         currentPage = (currentPage - 1 + totalPages) % totalPages
@@ -2266,6 +2349,7 @@ private inner class GestureContainer(
     }
 
     private fun nextPage() {
+        // v7.14: 同上，翻页不收悬浮窗
         val filtered = getFilteredApps()
         val totalPages = ((filtered.size + ITEMS_PER_PAGE - 1) / ITEMS_PER_PAGE).coerceAtLeast(1)
         currentPage = (currentPage + 1) % totalPages
@@ -2559,9 +2643,9 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
                         }
                         saveSlots()
                         refreshAppSlots()
-                        Toast.makeText(context, "已屏蔽 $appName", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "已屏蔽 $appName", Toast.LENGTH_SHORT)
                     } else if (blacklist.contains(packageName)) {
-                        Toast.makeText(context, "$appName 已在黑名单中", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "$appName 已在黑名单中", Toast.LENGTH_SHORT)
                     }
                 }
                 Mode.REMOVE -> {
@@ -2569,7 +2653,7 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
                         blacklist.remove(packageName)
                         saveBlacklist()
                         refreshAppSlots()
-                        Toast.makeText(context, "已移除 $appName", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "已移除 $appName", Toast.LENGTH_SHORT)
                     }
                 }
             }
@@ -2599,7 +2683,7 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
                                 }
 
                                 val actionText = if (isFrozen) "上滑解冻" else "上滑冻结"
-                                Toast.makeText(context, "$actionText $appName", Toast.LENGTH_SHORT).show()
+                                ru.queuejw.lumetro.utils.FloatToast.show(context, "$actionText $appName", Toast.LENGTH_SHORT)
                                 view.background = keycapBg(0x44FFAA00)
                             }
                         }
@@ -2771,19 +2855,21 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
             setOnClickListener {
                 when (currentMode) {
                     Mode.NORMAL -> {
-                        // v6.96: 左侧搜索键 + 上滑（phase2）两个入口统一呼出悬浮窗（本地搜索槽0）。
-                        // 回主页只由系统 HOME 键承担，工作台不再触发 performHome。
-                        resetToLocalSearch()
+                        // v7.02: 搜索键与工作台上滑（phase1）功能一致——悬浮窗开关：
+                        // 悬浮窗不存在时呼出并复位搜索页+聚焦弹键盘；已存在时隐藏悬浮窗。
+                        toggleSearchFloat()
                     }
                     Mode.ADD -> {
+                        hideFloatForOutsideAction()
                         currentMode = Mode.NORMAL
                         refreshAppSlots()
-                        Toast.makeText(context, "退出添加模式", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "退出添加模式", Toast.LENGTH_SHORT)
                     }
                     Mode.REMOVE -> {
+                        hideFloatForOutsideAction()
                         currentMode = Mode.NORMAL
                         refreshAppSlots()
-                        Toast.makeText(context, "退出移除模式", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "退出移除模式", Toast.LENGTH_SHORT)
                     }
                 }
             }
@@ -2791,15 +2877,17 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
             setOnLongClickListener {
                 when (currentMode) {
                     Mode.NORMAL -> {
+                        hideFloatForOutsideAction()
                         currentMode = Mode.ADD
                         refreshAppSlots()
-                        Toast.makeText(context, "添加模式（点击应用加入黑名单）", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "添加模式（点击应用加入黑名单）", Toast.LENGTH_SHORT)
                         true
                     }
                     Mode.ADD -> {
+                        hideFloatForOutsideAction()
                         currentMode = Mode.REMOVE
                         refreshAppSlots()
-                        Toast.makeText(context, "移除模式（点击移除黑名单）", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "移除模式（点击移除黑名单）", Toast.LENGTH_SHORT)
                         true
                     }
                     else -> false
@@ -2984,11 +3072,20 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
             selectShortcutBtn.layoutParams = shortcutLp
             contentLayout.addView(selectShortcutBtn)
 
+            // v7.15: 严格按 GitHub 历史中老版九键键盘的特殊键/长按动作
+            val B = KeyboardKeyBindings.BuiltinAction
             val builtinActions = listOf(
-                KeyboardKeyBindings.BuiltinAction.SCREEN_CONTENT to "屏幕取字",
-                KeyboardKeyBindings.BuiltinAction.CLIPBOARD_CONTENT to "剪贴板取字",
-                KeyboardKeyBindings.BuiltinAction.PIN_POOL to "📌 Pin 池"
+                B.SCREEN_CONTENT to "屏幕取字",
+                B.CLIPBOARD_CONTENT to "剪贴板取字",
+                B.PIN_POOL to "📌 Pin 池",
+                B.FROZEN_LIST to "❄ 已冻结列表（「已冻结」键短按）",
+                B.UNFROZEN_LIST to "✓ 未冻结列表（「未冻结」键短按）",
+                B.ALL_LIST to "📋 全部列表（「全部」键短按）",
+                B.ONE_KEY_FREEZE to "⚡ 一键冻结（「已冻结」键长按）",
+                B.POWER_SAVE to "🌙 省电图层（「控制/省电」键长按）",
+                B.LOCK_MODE to "🔒 隐藏并锁定（「隐藏/锁定」键长按）"
             )
+            val builtinBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
             for ((action, actionLabel) in builtinActions) {
                 val builtinBtn = TextView(context).apply {
                     text = actionLabel
@@ -3002,7 +3099,7 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
                             value = action,
                             label = actionLabel
                         ))
-                        Toast.makeText(context, "$digit 键已绑定：$actionLabel", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "$digit 键已绑定：$actionLabel", Toast.LENGTH_SHORT)
                         dismissKeyBindingDialog()
                         refreshAppList()
                     }
@@ -3014,8 +3111,10 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
                     topMargin = 8.dpToPx()
                 }
                 builtinBtn.layoutParams = builtinLp
-                contentLayout.addView(builtinBtn)
+                builtinBox.addView(builtinBtn)
             }
+            contentLayout.addView(android.widget.ScrollView(context).apply { addView(builtinBox) },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
             val currentBinding = keyBindings.getBinding(digit)
             if (currentBinding.type != KeyboardKeyBindings.BindingType.NONE) {
@@ -3027,7 +3126,7 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
                     setBackgroundColor(Color.parseColor("#FF2A2A2A"))
                     setOnClickListener {
                         keyBindings.clearBinding(digit)
-                        Toast.makeText(context, "$digit 键绑定已清除", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "$digit 键绑定已清除", Toast.LENGTH_SHORT)
                         dismissKeyBindingDialog()
                         refreshAppList()
                     }
@@ -3166,7 +3265,7 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
                             value = app.packageName,
                             label = label
                         ))
-                        Toast.makeText(context, "$digit 键已绑定到 $label", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "$digit 键已绑定到 $label", Toast.LENGTH_SHORT)
                         dismissAppPicker()
                         refreshAppList()
                     }
@@ -3301,7 +3400,7 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
                             value = intentUri,
                             label = label
                         ))
-                        Toast.makeText(context, "$digit 键已绑定到 $label", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "$digit 键已绑定到 $label", Toast.LENGTH_SHORT)
                         dismissShortcutPicker()
                         refreshAppList()
                     }
@@ -3422,14 +3521,14 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
 
     // 图标显示与实际冻结状态不一致时，先解冻再启动，避免点击无反应
     if (isAppActuallyFrozen(packageName)) {
-        Toast.makeText(context, "$appName 已冻结，正在解冻…", Toast.LENGTH_SHORT).show()
+        ru.queuejw.lumetro.utils.FloatToast.show(context, "$appName 已冻结，正在解冻…", Toast.LENGTH_SHORT)
         manager.unfreezeApp(packageName) { ok ->
             if (ok) {
                 refreshAppSlots()
                 // 解冻后系统状态更新有延迟，稍等再拉启
                 handler.postDelayed({ launchAppByIntent(packageName, appName) }, 300)
             } else {
-                Toast.makeText(context, "解冻失败，无法启动 $appName", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "解冻失败，无法启动 $appName", Toast.LENGTH_SHORT)
             }
         }
         return
@@ -3451,7 +3550,7 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
 
         withContext(Dispatchers.Main) {
             if (restored) {
-                Toast.makeText(context, appName, Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, appName, Toast.LENGTH_SHORT)
             } else {
                 launchAppByIntent(packageName, appName)
             }
@@ -3498,13 +3597,13 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
             if (launchIntent != null) {
                 launchIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(launchIntent)
-                Toast.makeText(context, appName, Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, appName, Toast.LENGTH_SHORT)
             } else {
-                Toast.makeText(context, "无法启动 $appName", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "无法启动 $appName", Toast.LENGTH_SHORT)
             }
         } catch (e: Exception) {
             Log.e(TAG, "switchToApp failed", e)
-            Toast.makeText(context, "启动失败", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "启动失败", Toast.LENGTH_SHORT)
         }
     }
 
@@ -3559,6 +3658,8 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
     }
 
     private fun performHome() {
+        // v7.02: HOME 属于悬浮窗外动作，先收浮层再回只有壁纸和手势区的空白主页。
+        hideFloatForOutsideAction()
         try {
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
         } catch (e: Exception) {
@@ -3576,10 +3677,28 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
     }
 
     /**
+     * v7.02: 搜索键 / 工作台上滑（phase1）的统一开关。
+     * - 悬浮窗不存在：呼出 AI 悬浮窗 + 复位到槽0搜索页 + 聚焦光标弹键盘；
+     * - 悬浮窗已存在：直接隐藏悬浮窗（只 removeView，不动 task / 前台应用）。
+     */
+    private fun toggleSearchFloat() {
+        val shown = try {
+            ru.queuejw.lumetro.web.WebConsoleActivity.isFloatShown()
+        } catch (e: Exception) { false }
+        if (shown) {
+            hideFloatForOutsideAction()
+            resetWorkbench()
+            Log.d(TAG, "toggleSearchFloat -> collapse float")
+        } else {
+            Log.d(TAG, "toggleSearchFloat -> summon float + reset search")
+            resetToLocalSearch()
+        }
+    }
+
+    /**
      * 呼出 WebConsole 悬浮窗并复位到「本机搜索」页（槽0）。
-     * v6.96: 这是工作台两个入口（左侧搜索键 + 上滑）的统一动作——只呼出浮层，绝不回主页。
-     * WebConsoleActivity 已在栈中则 onNewIntent→ensureAiFloatShown 重挂浮层 + handleIntent
-     * 处理 EXTRA_GOTO_SLOT 切槽0清空搜索；不在则冷启动走 onCreate，同样挂浮层。
+     * v7.02: 这是搜索键与工作台上滑（phase1）在浮层不存在时的统一动作——
+     * 只呼出浮层，绝不回主页；冷启动时走 EXTRA_GOTO_SLOT 同样复位+聚焦弹键盘。
      */
     private fun resetToLocalSearch() {
         // v6.97: 优先就地重挂浮层（不启动 Activity、不 moveTaskToBack）——前台应用保持不动，
@@ -3621,6 +3740,8 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
     }
 
     private fun performRecent() {
+        // v7.02: 最近任务属于悬浮窗外动作，先收起悬浮窗。
+        hideFloatForOutsideAction()
         try {
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
         } catch (e: Exception) {
@@ -3632,7 +3753,7 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
                 context.startActivity(intent)
             } catch (e2: Exception) {
                 Log.e(TAG, "performRecent via intent failed", e2)
-                Toast.makeText(context, "无法打开最近任务", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "无法打开最近任务", Toast.LENGTH_SHORT)
             }
         }
         resetWorkbench()

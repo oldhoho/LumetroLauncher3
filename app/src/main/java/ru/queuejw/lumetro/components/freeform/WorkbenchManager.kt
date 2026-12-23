@@ -163,11 +163,11 @@ private fun checkAppListPermission() {
             // 在主线程弹提示 + 跳设置
             Handler(Looper.getMainLooper()).post {
                 try {
-                    Toast.makeText(
+                    ru.queuejw.lumetro.utils.FloatToast.show(
                         context,
                         "请授予「读取应用列表」权限，否则无法显示应用",
                         Toast.LENGTH_LONG
-                    ).show()
+                    )
 
                     // 跳转应用详情页（用户手动开权限）
                     val intent = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
@@ -613,8 +613,9 @@ while (isLoadingApps && retryCount < 10) {
         workbenchOverlayRef?.get()?.showDigitBindingDialog(digit)
     }
 
-    fun showAppsList() {
-        workbenchOverlayRef?.get()?.showAppsList()
+    /** v7.19: keepFloat=true 时列表快捷不收起 AI 悬浮窗。 */
+    fun showAppsList(keepFloat: Boolean = false, filterOverride: String = "") {
+        workbenchOverlayRef?.get()?.showAppsList(keepFloat = keepFloat, filterOverride = filterOverride)
     }
 
     fun hideAppsList() {
@@ -674,10 +675,10 @@ while (isLoadingApps && retryCount < 10) {
             onItemClick = { pkg, name, isInList ->
                 if (isInList) {
                     removeFromFreezeList(pkg)
-                    Toast.makeText(context, "已从冻结列表移除: $name", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "已从冻结列表移除: $name", Toast.LENGTH_SHORT)
                 } else {
                     addToFreezeList(pkg)
-                    Toast.makeText(context, "已添加到冻结列表: $name", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "已添加到冻结列表: $name", Toast.LENGTH_SHORT)
                 }
                 // 使用 adapter 引用
                 adapter?.updateFreezeList(getFreezeList())
@@ -686,16 +687,17 @@ while (isLoadingApps && retryCount < 10) {
         
         recyclerView.adapter = adapter
 
-        android.app.AlertDialog.Builder(activity)
-            .setTitle("冻结列表管理\n(点击 切换)")
-            .setView(recyclerView)
-            .setNegativeButton("关闭") { _, _ -> currentActivityRef = null }
-            .setOnDismissListener { currentActivityRef = null }
-            .show()
+        ru.queuejw.lumetro.web.WebConsoleActivity.showFloatingDialog(
+            android.app.AlertDialog.Builder(activity)
+                .setTitle("冻结列表管理\n(点击 切换)")
+                .setView(recyclerView)
+                .setNegativeButton("关闭") { _, _ -> currentActivityRef = null }
+                .setOnDismissListener { currentActivityRef = null }
+        )
 
     } catch (e: Exception) {
         Log.e(TAG, "showFreezeManagementDialog error", e)
-        Toast.makeText(context, "打开失败: ${e.message}", Toast.LENGTH_SHORT).show()
+        ru.queuejw.lumetro.utils.FloatToast.show(context, "打开失败: ${e.message}", Toast.LENGTH_SHORT)
     }
 }
 
@@ -719,26 +721,27 @@ while (isLoadingApps && retryCount < 10) {
                 "${if (isHidden) "✕ " else "  "}$name"
             }.toTypedArray()
             
-            android.app.AlertDialog.Builder(activity)
-                .setTitle("隐藏列表管理\n(点击切换)")
-                .setItems(items) { _, which ->
-                    try {
-                        val (pkg, name) = appList[which]
-                        toggleHidden(pkg)
-                        Toast.makeText(context, if (hiddenList.contains(pkg)) "已隐藏: $name" else "已取消隐藏: $name", Toast.LENGTH_SHORT).show()
-                        showHiddenManagementDialog(activity)
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Hidden management item click error", e)
-                        Toast.makeText(context, "操作失败: ${e.message}", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.web.WebConsoleActivity.showFloatingDialog(
+                android.app.AlertDialog.Builder(activity)
+                    .setTitle("隐藏列表管理\n(点击切换)")
+                    .setItems(items) { _, which ->
+                        try {
+                            val (pkg, name) = appList[which]
+                            toggleHidden(pkg)
+                            ru.queuejw.lumetro.utils.FloatToast.show(context, if (hiddenList.contains(pkg)) "已隐藏: $name" else "已取消隐藏: $name", Toast.LENGTH_SHORT)
+                            showHiddenManagementDialog(activity)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Hidden management item click error", e)
+                            ru.queuejw.lumetro.utils.FloatToast.show(context, "操作失败: ${e.message}", Toast.LENGTH_SHORT)
+                        }
                     }
-                }
-                .setNegativeButton("关闭") { _, _ -> currentActivityRef = null }
-                .setOnDismissListener { currentActivityRef = null }
-                .show()
+                    .setNegativeButton("关闭") { _, _ -> currentActivityRef = null }
+                    .setOnDismissListener { currentActivityRef = null }
+            )
                 
         } catch (e: Exception) {
             Log.e(TAG, "showHiddenManagementDialog error", e)
-            Toast.makeText(context, "打开失败: ${e.message}", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "打开失败: ${e.message}", Toast.LENGTH_SHORT)
         }
     }
 
@@ -789,7 +792,7 @@ while (isLoadingApps && retryCount < 10) {
     fun freezeApp(pkg: String, callback: ((Boolean) -> Unit)? = null) {
         val sh = ShizukuHelper.getInstance()
         if (!sh.isReady()) {
-            Toast.makeText(context, "Shizuku 未就绪，无法冻结", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "Shizuku 未就绪，无法冻结", Toast.LENGTH_SHORT)
             callback?.invoke(false)
             return
         }
@@ -800,16 +803,16 @@ while (isLoadingApps && retryCount < 10) {
                 withContext(Dispatchers.Main) {
                     if (success) {
                         FreezeManager.setFrozen(context, pkg, true)
-                        Toast.makeText(context, "已冻结", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "已冻结", Toast.LENGTH_SHORT)
                     } else {
-                        Toast.makeText(context, "冻结失败", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "冻结失败", Toast.LENGTH_SHORT)
                     }
                     callback?.invoke(success)
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     Log.e(TAG, "freezeApp error", e)
-                    Toast.makeText(context, "冻结失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "冻结失败: ${e.message}", Toast.LENGTH_SHORT)
                     callback?.invoke(false)
                 }
             }
@@ -819,7 +822,7 @@ while (isLoadingApps && retryCount < 10) {
     fun unfreezeApp(pkg: String, callback: ((Boolean) -> Unit)? = null) {
         val sh = ShizukuHelper.getInstance()
         if (!sh.isReady()) {
-            Toast.makeText(context, "Shizuku 未就绪，无法解冻", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "Shizuku 未就绪，无法解冻", Toast.LENGTH_SHORT)
             callback?.invoke(false)
             return
         }
@@ -830,16 +833,16 @@ while (isLoadingApps && retryCount < 10) {
                 withContext(Dispatchers.Main) {
                     if (success) {
                         FreezeManager.setFrozen(context, pkg, false)
-                        Toast.makeText(context, "已解冻", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "已解冻", Toast.LENGTH_SHORT)
                     } else {
-                        Toast.makeText(context, "解冻失败", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "解冻失败", Toast.LENGTH_SHORT)
                     }
                     callback?.invoke(success)
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     Log.e(TAG, "unfreezeApp error", e)
-                    Toast.makeText(context, "解冻失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "解冻失败: ${e.message}", Toast.LENGTH_SHORT)
                     callback?.invoke(false)
                 }
             }
@@ -854,16 +857,26 @@ while (isLoadingApps && retryCount < 10) {
         }
     }
 
+    /** v7.15: 老版九键「隐藏/锁定」长按 = 隐藏面板 + 显示锁定图层。 */
+    fun triggerLockLayer() {
+        workbenchOverlayRef?.get()?.showLockLayer()
+    }
+
+    /** v7.15: 老版九键「控制/省电」长按 = 隐藏面板 + 显示省电暗幕图层。 */
+    fun triggerPowerSaveLayer() {
+        workbenchOverlayRef?.get()?.showPowerSaveLayer()
+    }
+
     fun performOneKeyFreeze() {
         val sh = ShizukuHelper.getInstance()
         if (!sh.isReady()) {
-            Toast.makeText(context, "Shizuku 未就绪", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "Shizuku 未就绪", Toast.LENGTH_SHORT)
             return
         }
 
         val list = FreezeManager.getList(context)
         if (list.isEmpty()) {
-            Toast.makeText(context, "冻结列表为空", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "冻结列表为空", Toast.LENGTH_SHORT)
             return
         }
 
@@ -878,7 +891,7 @@ while (isLoadingApps && retryCount < 10) {
                 }
             }
             withContext(Dispatchers.Main) {
-                Toast.makeText(context, "已冻结 $count 个应用", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "已冻结 $count 个应用", Toast.LENGTH_SHORT)
                 refreshApps()
             }
         }
@@ -887,13 +900,13 @@ while (isLoadingApps && retryCount < 10) {
     fun performOneKeyUnfreeze() {
         val sh = ShizukuHelper.getInstance()
         if (!sh.isReady()) {
-            Toast.makeText(context, "Shizuku 未就绪", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "Shizuku 未就绪", Toast.LENGTH_SHORT)
             return
         }
 
         val list = FreezeManager.getList(context)
         if (list.isEmpty()) {
-            Toast.makeText(context, "冻结列表为空", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "冻结列表为空", Toast.LENGTH_SHORT)
             return
         }
 
@@ -907,7 +920,7 @@ while (isLoadingApps && retryCount < 10) {
                 }
             }
             withContext(Dispatchers.Main) {
-                Toast.makeText(context, "已解冻 $count 个应用", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "已解冻 $count 个应用", Toast.LENGTH_SHORT)
                 refreshApps()
             }
         }
@@ -1002,32 +1015,33 @@ while (isLoadingApps && retryCount < 10) {
             Log.d(TAG, "找到图标包数量: ${iconPacks.size}")
 
             if (iconPacks.isEmpty()) {
-                Toast.makeText(context, "未找到图标包\n\n请安装第三方图标包后重试", Toast.LENGTH_LONG).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "未找到图标包\n\n请安装第三方图标包后重试", Toast.LENGTH_LONG)
                 return
             }
 
             val names = iconPacks.map { it.second }.toTypedArray()
-            android.app.AlertDialog.Builder(activity)
-                .setTitle("选择图标包")
-                .setItems(names) { _, which ->
-                    try {
-                        val (pkg, name) = iconPacks[which]
-                        setIconPackPackage(pkg)
-                        Toast.makeText(context, "已应用: $name", Toast.LENGTH_SHORT).show()
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Apply icon pack error", e)
-                        Toast.makeText(context, "应用失败: ${e.message}", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.web.WebConsoleActivity.showFloatingDialog(
+                android.app.AlertDialog.Builder(activity)
+                    .setTitle("选择图标包")
+                    .setItems(names) { _, which ->
+                        try {
+                            val (pkg, name) = iconPacks[which]
+                            setIconPackPackage(pkg)
+                            ru.queuejw.lumetro.utils.FloatToast.show(context, "已应用: $name", Toast.LENGTH_SHORT)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Apply icon pack error", e)
+                            ru.queuejw.lumetro.utils.FloatToast.show(context, "应用失败: ${e.message}", Toast.LENGTH_SHORT)
+                        }
                     }
-                }
-                .setNegativeButton("取消") { _, _ -> currentActivityRef = null }
-                .setOnDismissListener { currentActivityRef = null }
-                .show()
+                    .setNegativeButton("取消") { _, _ -> currentActivityRef = null }
+                    .setOnDismissListener { currentActivityRef = null }
+            )
 
             Log.d(TAG, "=== 图标包加载完成 ===")
 
         } catch (e: Exception) {
             Log.e(TAG, "showIconPackPicker error", e)
-            Toast.makeText(context, "加载图标包失败: ${e.message}", Toast.LENGTH_LONG).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "加载图标包失败: ${e.message}", Toast.LENGTH_LONG)
         }
     }
 
@@ -1069,7 +1083,7 @@ while (isLoadingApps && retryCount < 10) {
             context.startActivity(intent)
         } catch (e: Exception) {
             Log.e(TAG, "openAccessibilitySettings error", e)
-            Toast.makeText(context, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "无法打开无障碍设置", Toast.LENGTH_SHORT)
         }
     }
 
@@ -1082,7 +1096,7 @@ while (isLoadingApps && retryCount < 10) {
             }
         } catch (e: Exception) {
             Log.e(TAG, "openOverlaySettings error", e)
-            Toast.makeText(context, "无法打开悬浮窗设置", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "无法打开悬浮窗设置", Toast.LENGTH_SHORT)
         }
     }
 
@@ -1162,7 +1176,7 @@ while (isLoadingApps && retryCount < 10) {
         try {
             ShizukuHelper.getInstance().checkStatus()
             if (!ShizukuHelper.getInstance().isReady()) {
-                Toast.makeText(context, "请先启动 Shizuku 并授权", Toast.LENGTH_LONG).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "请先启动 Shizuku 并授权", Toast.LENGTH_LONG)
                 try {
                     val intent = context.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
                     if (intent != null) {
@@ -1171,12 +1185,12 @@ while (isLoadingApps && retryCount < 10) {
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "requestShizukuPermission error", e)
-                    Toast.makeText(context, "请手动打开 Shizuku 应用", Toast.LENGTH_LONG).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "请手动打开 Shizuku 应用", Toast.LENGTH_LONG)
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "requestShizukuPermission error", e)
-            Toast.makeText(context, "Shizuku 未启动", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "Shizuku 未启动", Toast.LENGTH_SHORT)
         }
     }
 

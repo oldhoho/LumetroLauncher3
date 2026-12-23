@@ -88,6 +88,21 @@ class WorkbenchStyle(context: Context) {
         get() = prefs.getInt("keycap_depth", 3)
         set(value) = prefs.edit().putInt("keycap_depth", value.coerceIn(0, 8)).apply()
 
+    /** v7.16: 快捷栏键位尺寸（正方形边长 dp），保留供旧值兼容。 */
+    var shortcutKeySizeDp: Int
+        get() = prefs.getInt("shortcut_key_size", 48)
+        set(value) = prefs.edit().putInt("shortcut_key_size", value.coerceIn(32, 120)).apply()
+
+    /** v7.17: 快捷栏键位宽度（dp），与高度独立可调；首次读取沿用旧的正方形尺寸。 */
+    var shortcutKeyWidthDp: Int
+        get() = prefs.getInt("shortcut_key_width", shortcutKeySizeDp).coerceIn(32, 120)
+        set(value) = prefs.edit().putInt("shortcut_key_width", value.coerceIn(32, 120)).apply()
+
+    /** v7.17: 快捷栏键位高度（dp），与宽度独立可调。 */
+    var shortcutKeyHeightDp: Int
+        get() = prefs.getInt("shortcut_key_height", shortcutKeySizeDp).coerceIn(32, 120)
+        set(value) = prefs.edit().putInt("shortcut_key_height", value.coerceIn(32, 120)).apply()
+
     var keyGapDp: Int
         get() = prefs.getInt("key_gap", 2)
         set(value) = prefs.edit().putInt("key_gap", value.coerceIn(0, 10)).apply()
@@ -155,6 +170,166 @@ class WorkbenchStyle(context: Context) {
         get() = prefs.getString("ai_bar_text_color", "#CCE8E8E8")!!
         set(value) = prefs.edit().putString("ai_bar_text_color", value).apply()
 
+    // ========== v7.18: AI 窗顶部标签栏（tabRow） ==========
+    var topBarVisible: Boolean
+        get() = prefs.getBoolean("ai_top_bar_visible", true)
+        set(value) = prefs.edit().putBoolean("ai_top_bar_visible", value).apply()
+
+    /** 0 = 自适应内容高度 */
+    var topBarHeightDp: Int
+        get() = prefs.getInt("ai_top_bar_height", 0)
+        set(value) = prefs.edit().putInt("ai_top_bar_height", value.coerceIn(0, 64)).apply()
+
+    var topBarColor: String
+        get() = prefs.getString("ai_top_bar_color", "#17171A")!!
+        set(value) = prefs.edit().putString("ai_top_bar_color", value).apply()
+
+    var topBarAlpha: Int
+        get() = prefs.getInt("ai_top_bar_alpha", 100)
+        set(value) = prefs.edit().putInt("ai_top_bar_alpha", value.coerceIn(0, 100)).apply()
+
+    var topBarTextColor: String
+        get() = prefs.getString("ai_top_bar_text_color", "#92929B")!!
+        set(value) = prefs.edit().putString("ai_top_bar_text_color", value).apply()
+
+    var topBarActiveColor: String
+        get() = prefs.getString("ai_top_bar_active_color", "#FFFFFF")!!
+        set(value) = prefs.edit().putString("ai_top_bar_active_color", value).apply()
+
+    var topBarActiveBgColor: String
+        get() = prefs.getString("ai_top_bar_active_bg", "#5573E8")!!
+        set(value) = prefs.edit().putString("ai_top_bar_active_bg", value).apply()
+
+    var topBarTextSizeSp: Int
+        get() = prefs.getInt("ai_top_bar_text_size", 12)
+        set(value) = prefs.edit().putInt("ai_top_bar_text_size", value.coerceIn(8, 22)).apply()
+
+    var topBarCornerDp: Int
+        get() = prefs.getInt("ai_top_bar_corner", 0)
+        set(value) = prefs.edit().putInt("ai_top_bar_corner", value.coerceIn(0, 24)).apply()
+
+    // ========== v7.18: AI 窗顶部状态栏（chatHeader） ==========
+    var chatHeaderVisible: Boolean
+        get() = prefs.getBoolean("ai_chat_header_visible", true)
+        set(value) = prefs.edit().putBoolean("ai_chat_header_visible", value).apply()
+
+    var chatHeaderColor: String
+        get() = prefs.getString("ai_chat_header_color", "#1E2023")!!
+        set(value) = prefs.edit().putString("ai_chat_header_color", value).apply()
+
+    var chatHeaderTextColor: String
+        get() = prefs.getString("ai_chat_header_text_color", "#92929B")!!
+        set(value) = prefs.edit().putString("ai_chat_header_text_color", value).apply()
+
+    var chatHeaderTextSizeSp: Int
+        get() = prefs.getInt("ai_chat_header_text_size", 12)
+        set(value) = prefs.edit().putInt("ai_chat_header_text_size", value.coerceIn(8, 20)).apply()
+
+    // ========== v7.18: AI 窗底部输入栏与发送按钮 ==========
+    var inputBarVisible: Boolean
+        get() = prefs.getBoolean("ai_input_bar_visible", true)
+        set(value) = prefs.edit().putBoolean("ai_input_bar_visible", value).apply()
+
+    /** 0 = 自适应内容高度 */
+    var inputBarHeightDp: Int
+        get() = prefs.getInt("ai_input_bar_height", 0)
+        set(value) = prefs.edit().putInt("ai_input_bar_height", value.coerceIn(0, 96)).apply()
+
+    var inputBarColor: String
+        get() = prefs.getString("ai_input_bar_color", "#1E2023")!!
+        set(value) = prefs.edit().putString("ai_input_bar_color", value).apply()
+
+    var inputBarAlpha: Int
+        get() = prefs.getInt("ai_input_bar_alpha", 100)
+        set(value) = prefs.edit().putInt("ai_input_bar_alpha", value.coerceIn(0, 100)).apply()
+
+    var inputBarTextColor: String
+        get() = prefs.getString("ai_input_bar_text_color", "#ECECF0")!!
+        set(value) = prefs.edit().putString("ai_input_bar_text_color", value).apply()
+
+    var inputBarHintColor: String
+        get() = prefs.getString("ai_input_bar_hint_color", "#92929B")!!
+        set(value) = prefs.edit().putString("ai_input_bar_hint_color", value).apply()
+
+    var inputBarHint: String
+        get() = prefs.getString("ai_input_bar_hint", "输入应用名 / 九键拼音…") ?: "输入应用名 / 九键拼音…"
+        set(value) = prefs.edit().putString("ai_input_bar_hint", value).apply()
+
+    var inputBarTextSizeSp: Int
+        get() = prefs.getInt("ai_input_bar_text_size", 14)
+        set(value) = prefs.edit().putInt("ai_input_bar_text_size", value.coerceIn(9, 24)).apply()
+
+    var inputBarCornerDp: Int
+        get() = prefs.getInt("ai_input_bar_corner", 0)
+        set(value) = prefs.edit().putInt("ai_input_bar_corner", value.coerceIn(0, 24)).apply()
+
+    var sendBtnVisible: Boolean
+        get() = prefs.getBoolean("ai_send_btn_visible", true)
+        set(value) = prefs.edit().putBoolean("ai_send_btn_visible", value).apply()
+
+    var sendBtnColor: String
+        get() = prefs.getString("ai_send_btn_color", "#5573E8")!!
+        set(value) = prefs.edit().putString("ai_send_btn_color", value).apply()
+
+    var sendBtnTextColor: String
+        get() = prefs.getString("ai_send_btn_text_color", "#FFFFFF")!!
+        set(value) = prefs.edit().putString("ai_send_btn_text_color", value).apply()
+
+    var sendBtnText: String
+        get() = prefs.getString("ai_send_btn_text", "➤") ?: "➤"
+        set(value) = prefs.edit().putString("ai_send_btn_text", value).apply()
+
+    var sendBtnTextSizeSp: Int
+        get() = prefs.getInt("ai_send_btn_text_size", 18)
+        set(value) = prefs.edit().putInt("ai_send_btn_text_size", value.coerceIn(9, 24)).apply()
+
+    /** v7.19: 发送键形状 0=圆角方形 1=圆形 2=胶囊 3=菱形 4=无底板 */
+    var sendBtnShape: Int
+        get() = prefs.getInt("ai_send_btn_shape", 0)
+        set(value) = prefs.edit().putInt("ai_send_btn_shape", value.coerceIn(0, 4)).apply()
+
+    // ========== v7.19: 输入框下方的底部槽切换栏（slotBar） ==========
+    var slotBarVisible: Boolean
+        get() = prefs.getBoolean("ai_slot_bar_visible", true)
+        set(value) = prefs.edit().putBoolean("ai_slot_bar_visible", value).apply()
+
+    /** 0 = 自适应内容高度 */
+    var slotBarHeightDp: Int
+        get() = prefs.getInt("ai_slot_bar_height", 0)
+        set(value) = prefs.edit().putInt("ai_slot_bar_height", value.coerceIn(0, 64)).apply()
+
+    var slotBarColor: String
+        get() = prefs.getString("ai_slot_bar_color", "#1E1E20")!!
+        set(value) = prefs.edit().putString("ai_slot_bar_color", value).apply()
+
+    var slotBarAlpha: Int
+        get() = prefs.getInt("ai_slot_bar_alpha", 100)
+        set(value) = prefs.edit().putInt("ai_slot_bar_alpha", value.coerceIn(0, 100)).apply()
+
+    var slotBarCornerDp: Int
+        get() = prefs.getInt("ai_slot_bar_corner", 0)
+        set(value) = prefs.edit().putInt("ai_slot_bar_corner", value.coerceIn(0, 24)).apply()
+
+    var slotBarTextColor: String
+        get() = prefs.getString("ai_slot_bar_text_color", "#B8B8BE")!!
+        set(value) = prefs.edit().putString("ai_slot_bar_text_color", value).apply()
+
+    var slotBarActiveColor: String
+        get() = prefs.getString("ai_slot_bar_active_color", "#FFFFFF")!!
+        set(value) = prefs.edit().putString("ai_slot_bar_active_color", value).apply()
+
+    var slotBarActiveBgColor: String
+        get() = prefs.getString("ai_slot_bar_active_bg", "#4A7DFF")!!
+        set(value) = prefs.edit().putString("ai_slot_bar_active_bg", value).apply()
+
+    var slotBarInactiveBgColor: String
+        get() = prefs.getString("ai_slot_bar_inactive_bg", "#2A2A2E")!!
+        set(value) = prefs.edit().putString("ai_slot_bar_inactive_bg", value).apply()
+
+    var slotBarTextSizeSp: Int
+        get() = prefs.getInt("ai_slot_bar_text_size", 12)
+        set(value) = prefs.edit().putInt("ai_slot_bar_text_size", value.coerceIn(8, 20)).apply()
+
     // ========== 工作条 ==========
     var workbenchColor: String
         get() = prefs.getString("workbench_color", "#1A1A1A")!!
@@ -202,6 +377,12 @@ class WorkbenchStyle(context: Context) {
     }
 
     companion object {
+
+        /** v7.19: 发送键可选图标（同时作为自定义文字的默认值） */
+        val SEND_ICON_OPTIONS = arrayOf("➤", "➔", "➜", "↵", "↑", "⇧", "↗", "✈", "✓", "★", "⚡")
+
+        /** v7.19: 发送键可选形状 */
+        val SEND_SHAPE_OPTIONS = arrayOf("圆角方形", "圆形", "胶囊", "菱形", "无底板")
 
         fun colorOf(hex: String): Int = try {
             Color.parseColor(hex)

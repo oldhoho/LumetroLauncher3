@@ -37,7 +37,7 @@ class IconSettingsFragment : Fragment() {
             prefs.iconPackPackage = null
             requireContext().sendBroadcast(Intent("ru.queuejw.lumetro.RELOAD_ICONS"))
             refreshCurrentPackInfo()
-            Toast.makeText(requireContext(), "已清除图标包", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(requireContext(), "已清除图标包", Toast.LENGTH_SHORT)
         })
 
         iconPackListView = LinearLayout(requireContext()).apply {
@@ -109,7 +109,7 @@ class IconSettingsFragment : Fragment() {
                             prefs.iconPackPackage = pack.packageName
                             requireContext().sendBroadcast(Intent("ru.queuejw.lumetro.RELOAD_ICONS"))
                             refreshCurrentPackInfo()
-                            Toast.makeText(requireContext(), "已选择: ${pack.name}", Toast.LENGTH_SHORT).show()
+                            ru.queuejw.lumetro.utils.FloatToast.show(requireContext(), "已选择: ${pack.name}", Toast.LENGTH_SHORT)
                         })
                     }
                 }

@@ -331,7 +331,7 @@ object GestureRecorder {
     private fun toast(msg: String) {
         main.post {
             try {
-                android.widget.Toast.makeText(service?.applicationContext ?: return@post, msg, android.widget.Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(service?.applicationContext ?: return@post, msg, android.widget.Toast.LENGTH_SHORT)
             } catch (t: Throwable) {}
         }
     }

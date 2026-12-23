@@ -64,11 +64,25 @@ class WorkbenchSettings(context: Context) {
             prefs.edit().putFloat("app_list_dim_alpha", value.coerceIn(0.0f, 0.9f)).apply()
         }
 
-    // v6.88: AI 窗自身透明度（窗口 alpha，越小越透，可透视桌面壁纸）
+    // v6.88: AI 窗自身透明度（v7.08 起只作用于底板背景色，文字/图标保持不透明）
     var appListPanelAlpha: Float
         get() = prefs.getFloat("app_list_panel_alpha", 1.0f)
         set(value) {
             prefs.edit().putFloat("app_list_panel_alpha", value.coerceIn(0.3f, 1.0f)).apply()
+        }
+
+    // v7.11: 窗内次级菜单/弹窗图层透明度——独立于主底板，解决各图层透明度不可分别调
+    var aiPanelMenuAlpha: Float
+        get() = prefs.getFloat("ai_panel_menu_alpha", 1.0f)
+        set(value) {
+            prefs.edit().putFloat("ai_panel_menu_alpha", value.coerceIn(0.3f, 1.0f)).apply()
+        }
+
+    // v7.08: AI 窗底板背景虚化（Android 12+ 独立模糊窗口，仅虚化面板矩形）
+    var aiPanelBackgroundBlur: Boolean
+        get() = prefs.getBoolean("ai_panel_background_blur", false)
+        set(value) {
+            prefs.edit().putBoolean("ai_panel_background_blur", value).apply()
         }
 
     // v6.88: 点 AI 窗外部自动收起（回空白桌面）

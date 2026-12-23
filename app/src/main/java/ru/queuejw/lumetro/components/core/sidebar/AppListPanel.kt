@@ -384,7 +384,7 @@ class AppListPanel(
                             buildSearchIndex(visible)
                             filterAppsByT9(input)
                         } else {
-                            Toast.makeText(context, "无法加载应用列表", Toast.LENGTH_SHORT).show()
+                            ru.queuejw.lumetro.utils.FloatToast.show(context, "无法加载应用列表", Toast.LENGTH_SHORT)
                         }
                     }
                 } catch (e: Exception) {
@@ -634,6 +634,8 @@ class AppListPanel(
     container.addView(row4)
 
     keyboardContainerRef = WeakReference(container)
+    // v7.21: 列表快捷已改由 WorkbenchOverlay.showAppsList(keepFloat=false, filterOverride)
+    // 直接刷工作台图标，不再通过 pending_filter 触发旧九键全屏图层。
     return container
 }
 
@@ -697,7 +699,7 @@ class AppListPanel(
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         context.startActivity(intent)
                     } catch (e2: Exception) {
-                        Toast.makeText(context, "无法打开设置", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "无法打开设置", Toast.LENGTH_SHORT)
                     }
                 }
             }
@@ -767,7 +769,7 @@ class AppListPanel(
 
         } catch (e: Exception) {
             Log.e("AppListPanel", "showManageBindingsDialog failed", e)
-            Toast.makeText(context, "打开绑定管理失败: ${e.message}", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "打开绑定管理失败: ${e.message}", Toast.LENGTH_SHORT)
         }
     }
 
@@ -1164,11 +1166,20 @@ class AppListPanel(
         }
         contentLayout.addView(titleView)
 
+        // v7.15: 严格按 GitHub 历史中老版九键键盘的特殊键/长按动作
+        val B = KeyboardKeyBindings.BuiltinAction
         val actions = listOf(
-            KeyboardKeyBindings.BuiltinAction.SCREEN_CONTENT to "屏幕取字",
-            KeyboardKeyBindings.BuiltinAction.CLIPBOARD_CONTENT to "剪贴板取字",
-            KeyboardKeyBindings.BuiltinAction.PIN_POOL to "📌 Pin 池"
+            B.SCREEN_CONTENT to "屏幕取字",
+            B.CLIPBOARD_CONTENT to "剪贴板取字",
+            B.PIN_POOL to "📌 Pin 池",
+            B.FROZEN_LIST to "❄ 已冻结列表（「已冻结」键短按）",
+            B.UNFROZEN_LIST to "✓ 未冻结列表（「未冻结」键短按）",
+            B.ALL_LIST to "📋 全部列表（「全部」键短按）",
+            B.ONE_KEY_FREEZE to "⚡ 一键冻结（「已冻结」键长按）",
+            B.POWER_SAVE to "🌙 省电图层（「控制/省电」键长按）",
+            B.LOCK_MODE to "🔒 隐藏并锁定（「隐藏/锁定」键长按）"
         )
+        val listBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         for ((action, label) in actions) {
             val itemView = TextView(context).apply {
                 text = label
@@ -1185,8 +1196,10 @@ class AppListPanel(
                     showDigitPickerForBuiltin(holder, action, label)
                 }
             }
-            contentLayout.addView(itemView)
+            listBox.addView(itemView)
         }
+        contentLayout.addView(android.widget.ScrollView(context).apply { addView(listBox) },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val hintView = TextView(context).apply {
             text = "绑定后长按对应数字键触发"
@@ -1281,7 +1294,7 @@ class AppListPanel(
                             label = label
                         )
                     )
-                    Toast.makeText(context, "$digitStr 键已绑定：$label", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "$digitStr 键已绑定：$label", Toast.LENGTH_SHORT)
                     bindingsListSnapshot = keyBindings.getAllBindings()
                     showBindingsListView(holder, bindingsListSnapshot)
                 }
@@ -1590,12 +1603,12 @@ class AppListPanel(
                 val cat = catInput.text.toString().trim()
 
                 if (name.isEmpty()) {
-                    Toast.makeText(context, "请填写显示名称", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "请填写显示名称", Toast.LENGTH_SHORT)
                     return@setOnClickListener
                 }
 
                 if (action.isEmpty() && data.isEmpty() && pkg.isEmpty()) {
-                    Toast.makeText(context, "至少填写 Action / Data / Package 之一", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "至少填写 Action / Data / Package 之一", Toast.LENGTH_SHORT)
                     return@setOnClickListener
                 }
 
@@ -1615,7 +1628,7 @@ class AppListPanel(
                     )
                 )
 
-                Toast.makeText(context, "$digit 键已绑定：$name", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "$digit 键已绑定：$name", Toast.LENGTH_SHORT)
 
                 val updated = keyBindings.getAllBindings()
                 bindingsListSnapshot = updated
@@ -1703,7 +1716,7 @@ class AppListPanel(
             setOnClickListener {
                 try {
                     keyBindings.clearBinding(digit)
-                    Toast.makeText(context, "$digit 键绑定已清除", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "$digit 键绑定已清除", Toast.LENGTH_SHORT)
 
                     val remaining = keyBindings.getAllBindings()
                     bindingsListSnapshot = remaining
@@ -1796,7 +1809,7 @@ class AppListPanel(
                     for (digit in 0..9) {
                         keyBindings.clearBinding(digit.toString())
                     }
-                    Toast.makeText(context, "已清除全部绑定", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "已清除全部绑定", Toast.LENGTH_SHORT)
                     dismissBindingsDialog()
                 } catch (e: Exception) {
                     Log.e("AppListPanel", "clearAll failed", e)
@@ -1876,7 +1889,7 @@ class AppListPanel(
             setOnLongClickListener {
                 onHidePanel()
                 onLockRequested?.invoke()
-                Toast.makeText(context, "已隐藏并锁定", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "已隐藏并锁定", Toast.LENGTH_SHORT)
                 true
             }
         }
@@ -1935,7 +1948,7 @@ class AppListPanel(
             setOnLongClickListener {
                 onHidePanel()
                 onPowerSaveRequested?.invoke()
-                Toast.makeText(context, "已进入省电图层", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "已进入省电图层", Toast.LENGTH_SHORT)
                 true
             }
         }
@@ -2054,8 +2067,7 @@ class AppListPanel(
     }
 
     private fun launchBinding(binding: KeyboardKeyBindings.Binding) {
-        // v6.99: 运行快捷/任务流/启动应用属「窗口外操作」——先隐藏 AI 悬浮窗，
-        // 露出下方内容。只收浮层、不动 task；浮层未创建时静默跳过。
+        // v7.21: 点击任何快捷键先收起 AI 悬浮窗，再执行绑定（只收浮层、不动 task）
         try { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat() } catch (e: Exception) {}
         when (binding.type) {
             KeyboardKeyBindings.BindingType.APP -> {
@@ -2068,10 +2080,10 @@ class AppListPanel(
                         context.startActivity(intent)
                         onHidePanel()
                     } else {
-                        Toast.makeText(context, "应用未安装", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "应用未安装", Toast.LENGTH_SHORT)
                     }
                 } catch (e: Exception) {
-                    Toast.makeText(context, "启动失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "启动失败: ${e.message}", Toast.LENGTH_SHORT)
                 }
             }
 
@@ -2094,7 +2106,7 @@ class AppListPanel(
                     context.startActivity(intent)
                     onHidePanel()
                 } catch (e: Exception) {
-                    Toast.makeText(context, "启动快捷方式失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "启动快捷方式失败: ${e.message}", Toast.LENGTH_SHORT)
                 }
             }
 
@@ -2119,54 +2131,26 @@ class AppListPanel(
                     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
                     if (intent.action == null && intent.data == null && custom.packageName.isEmpty()) {
-                        Toast.makeText(context, "自定义 Intent 缺少 action/data/package", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "自定义 Intent 缺少 action/data/package", Toast.LENGTH_SHORT)
                         return
                     }
 
                     context.startActivity(intent)
                     onHidePanel()
                 } catch (e: Exception) {
-                    Toast.makeText(context, "启动自定义 Intent 失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "启动自定义 Intent 失败: ${e.message}", Toast.LENGTH_SHORT)
                 }
             }
 
             KeyboardKeyBindings.BindingType.AI_TASK -> {
                 // 常用任务已下线，AI 改为会话输入
-                Toast.makeText(context, "AI 任务已改为会话输入，请点上方输入条使用", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "AI 任务已改为会话输入，请点上方输入条使用", Toast.LENGTH_SHORT)
             }
 
             KeyboardKeyBindings.BindingType.BUILTIN -> {
                 onHidePanel()
                 Handler(Looper.getMainLooper()).postDelayed({
-                    when (binding.value) {
-                        KeyboardKeyBindings.BuiltinAction.SCREEN_CONTENT -> {
-                            if (!SidebarAccessibilityService.startScreenContent()) {
-                                Toast.makeText(context, "请先开启 Lumetro 无障碍服务", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-
-                        KeyboardKeyBindings.BuiltinAction.CLIPBOARD_CONTENT -> {
-                            try {
-                                context.startActivity(
-                                    Intent(context, ClipboardContentActivity::class.java)
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                                )
-                            } catch (e: Exception) {
-                                Toast.makeText(context, "启动失败: ${e.message}", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-
-                        KeyboardKeyBindings.BuiltinAction.PIN_POOL -> {
-                            try {
-                                PinPoolFloating.start(
-                                    context.applicationContext,
-                                    side = TriggerSide.peek(),
-                                )
-                            } catch (e: Exception) {
-                                Toast.makeText(context, "启动失败: ${e.message}", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
+                    executeBuiltin(context, binding.value)   // v7.14: 统一内置动作执行入口
                 }, 200L)
             }
 
@@ -2467,7 +2451,7 @@ class AppListPanel(
             app.mPackage?.let { FreezeManager.isFrozen(context, it) } ?: false
         }
         if (frozenApps.isEmpty()) {
-            Toast.makeText(context, "没有已冻结的应用", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "没有已冻结的应用", Toast.LENGTH_SHORT)
             return
         }
         onAppsChanged(frozenApps.sortedBy { it.mName })
@@ -2479,7 +2463,7 @@ class AppListPanel(
             app.mPackage?.let { !FreezeManager.isFrozen(context, it) } ?: true
         }
         if (unfrozenApps.isEmpty()) {
-            Toast.makeText(context, "没有未冻结的应用", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "没有未冻结的应用", Toast.LENGTH_SHORT)
             return
         }
         onAppsChanged(unfrozenApps.sortedBy { it.mName })
@@ -2489,12 +2473,12 @@ class AppListPanel(
     val sh = ShizukuHelper.getInstance()
     ShizukuHelper.getInstance().checkStatus()
     if (!sh.isReady()) {
-        Toast.makeText(context, "Shizuku 未就绪", Toast.LENGTH_SHORT).show()
+        ru.queuejw.lumetro.utils.FloatToast.show(context, "Shizuku 未就绪", Toast.LENGTH_SHORT)
         return
     }
     val list = FreezeManager.getList(context)
     if (list.isEmpty()) {
-        Toast.makeText(context, "冻结列表为空", Toast.LENGTH_SHORT).show()
+        ru.queuejw.lumetro.utils.FloatToast.show(context, "冻结列表为空", Toast.LENGTH_SHORT)
         return
     }
 
@@ -2520,7 +2504,7 @@ class AppListPanel(
             }
         }
         withContext(Dispatchers.Main) {
-            Toast.makeText(context, "已冻结 $count 个应用", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "已冻结 $count 个应用", Toast.LENGTH_SHORT)
             onRefreshTiles()
             onRefreshApps()
         }
@@ -2607,6 +2591,8 @@ class AppListPanel(
          */
         @JvmStatic
         fun executeBindingForShortcut(ctx: android.content.Context, binding: KeyboardKeyBindings.Binding) {
+            // v7.21: 点击任何快捷键先收起 AI 悬浮窗，再执行绑定动作
+            try { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat() } catch (e: Exception) {}
             when (binding.type) {
                 KeyboardKeyBindings.BindingType.APP -> {
                     try {
@@ -2617,10 +2603,10 @@ class AppListPanel(
                             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             ctx.startActivity(intent)
                         } else {
-                            Toast.makeText(ctx, "应用未安装", Toast.LENGTH_SHORT).show()
+                            ru.queuejw.lumetro.utils.FloatToast.show(ctx, "应用未安装", Toast.LENGTH_SHORT)
                         }
                     } catch (e: Exception) {
-                        Toast.makeText(ctx, "启动失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(ctx, "启动失败: ${e.message}", Toast.LENGTH_SHORT)
                     }
                 }
                 KeyboardKeyBindings.BindingType.SHORTCUT -> {
@@ -2635,7 +2621,7 @@ class AppListPanel(
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         ctx.startActivity(intent)
                     } catch (e: Exception) {
-                        Toast.makeText(ctx, "启动快捷方式失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(ctx, "启动快捷方式失败: ${e.message}", Toast.LENGTH_SHORT)
                     }
                 }
                 KeyboardKeyBindings.BindingType.CUSTOM -> {
@@ -2648,46 +2634,92 @@ class AppListPanel(
                         if (custom.category.isNotEmpty()) intent.addCategory(custom.category)
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         if (intent.action == null && intent.data == null && custom.packageName.isEmpty()) {
-                            Toast.makeText(ctx, "自定义 Intent 缺少 action/data/package", Toast.LENGTH_SHORT).show()
+                            ru.queuejw.lumetro.utils.FloatToast.show(ctx, "自定义 Intent 缺少 action/data/package", Toast.LENGTH_SHORT)
                             return
                         }
                         ctx.startActivity(intent)
                     } catch (e: Exception) {
-                        Toast.makeText(ctx, "启动自定义 Intent 失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(ctx, "启动自定义 Intent 失败: ${e.message}", Toast.LENGTH_SHORT)
                     }
                 }
                 KeyboardKeyBindings.BindingType.BUILTIN -> {
                     Handler(Looper.getMainLooper()).postDelayed({
-                        when (binding.value) {
-                            KeyboardKeyBindings.BuiltinAction.SCREEN_CONTENT -> {
-                                if (!SidebarAccessibilityService.startScreenContent()) {
-                                    Toast.makeText(ctx, "请先开启 Lumetro 无障碍服务", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                            KeyboardKeyBindings.BuiltinAction.CLIPBOARD_CONTENT -> {
-                                try {
-                                    ctx.startActivity(
-                                        Intent(ctx, ClipboardContentActivity::class.java)
-                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                                    )
-                                } catch (e: Exception) {
-                                    Toast.makeText(ctx, "启动失败: ${e.message}", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                            KeyboardKeyBindings.BuiltinAction.PIN_POOL -> {
-                                try {
-                                    ru.queuejw.lumetro.pin.PinPoolFloating.start(
-                                        ctx.applicationContext,
-                                        side = ru.queuejw.lumetro.gesture.TriggerSide.peek()
-                                    )
-                                } catch (e: Exception) {
-                                    Toast.makeText(ctx, "启动失败: ${e.message}", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        }
+                        executeBuiltin(ctx, binding.value)
                     }, 200L)
                 }
                 else -> {}
+            }
+        }
+
+        /** v7.14: 内置动作 / 老版九键快捷项 / 常用系统快捷的统一执行入口。 */
+        @JvmStatic
+        fun executeBuiltin(ctx: android.content.Context, action: String) {
+            val B = KeyboardKeyBindings.BuiltinAction
+            when (action) {
+                B.SCREEN_CONTENT -> {
+                    if (!SidebarAccessibilityService.startScreenContent()) {
+                        ru.queuejw.lumetro.utils.FloatToast.show(ctx, "请先开启 Lumetro 无障碍服务", Toast.LENGTH_SHORT)
+                    }
+                }
+                B.CLIPBOARD_CONTENT -> {
+                    try {
+                        ctx.startActivity(
+                            Intent(ctx, ClipboardContentActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        )
+                    } catch (e: Exception) {
+                        ru.queuejw.lumetro.utils.FloatToast.show(ctx, "启动失败: ${e.message}", Toast.LENGTH_SHORT)
+                    }
+                }
+                B.PIN_POOL -> {
+                    try {
+                        ru.queuejw.lumetro.pin.PinPoolFloating.start(
+                            ctx.applicationContext, side = ru.queuejw.lumetro.gesture.TriggerSide.peek()
+                        )
+                    } catch (e: Exception) {
+                        ru.queuejw.lumetro.utils.FloatToast.show(ctx, "启动失败: ${e.message}", Toast.LENGTH_SHORT)
+                    }
+                }
+                B.FROZEN_LIST, B.UNFROZEN_LIST, B.ALL_LIST -> {
+                    val filter = when (action) {
+                        B.FROZEN_LIST -> "frozen"
+                        B.UNFROZEN_LIST -> "unfrozen"
+                        else -> "all"
+                    }
+                    try {
+                        // v7.21: 浮层已在入口收起；直接传过滤参数刷工作台图标，不出全屏旧九键图层
+                        ru.queuejw.lumetro.components.freeform.WorkbenchManager.getInstance()
+                            ?.showAppsList(keepFloat = false, filterOverride = filter)
+                    } catch (e: Exception) {
+                        ru.queuejw.lumetro.utils.FloatToast.show(ctx, "请先打开工作台", Toast.LENGTH_SHORT)
+                    }
+                }
+                B.ONE_KEY_FREEZE -> {
+                    // 老版「已冻结」键长按：Shizuku 一键冻结冻结列表中的所有未冻结应用
+                    ru.queuejw.lumetro.components.freeform.WorkbenchManager.getInstance()
+                        ?.performOneKeyFreeze()
+                        ?: ru.queuejw.lumetro.utils.FloatToast.show(ctx, "请先打开工作台", Toast.LENGTH_SHORT)
+                }
+                B.POWER_SAVE -> {
+                    // 老版「控制」键（小字"省电"）长按：隐藏面板 + 显示省电暗幕图层
+                    val mgr = ru.queuejw.lumetro.components.freeform.WorkbenchManager.getInstance()
+                    if (mgr != null) {
+                        mgr.hideAppsList()
+                        mgr.triggerPowerSaveLayer()
+                    } else {
+                        ru.queuejw.lumetro.utils.FloatToast.show(ctx, "请先打开工作台", Toast.LENGTH_SHORT)
+                    }
+                }
+                B.LOCK_MODE -> {
+                    // 老版「隐藏」键（小字"锁定"）长按：隐藏面板 + 显示锁定图层
+                    val mgr = ru.queuejw.lumetro.components.freeform.WorkbenchManager.getInstance()
+                    if (mgr != null) {
+                        mgr.hideAppsList()
+                        mgr.triggerLockLayer()
+                    } else {
+                        ru.queuejw.lumetro.utils.FloatToast.show(ctx, "请先打开工作台", Toast.LENGTH_SHORT)
+                    }
+                }
             }
         }
     }

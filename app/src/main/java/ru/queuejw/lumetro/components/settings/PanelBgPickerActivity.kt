@@ -56,10 +56,10 @@ class PanelBgPickerActivity : Activity() {
                             sendBroadcast(Intent("ru.queuejw.lumetro.UPDATE_PANEL_BG"))
                         }
                     }
-                    Toast.makeText(this, "背景已设置", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(this, "背景已设置", Toast.LENGTH_SHORT)
                 }
             } catch (e: Exception) {
-                Toast.makeText(this, "设置失败", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(this, "设置失败", Toast.LENGTH_SHORT)
             }
         }
         finish()

@@ -491,11 +491,11 @@ class InspireFloating(private val context: SidebarAccessibilityService) :
         } catch (error: Exception) {
             Log.e("InspireFloating", "Opening image editor failed", error)
             recoverInspireState()
-            Toast.makeText(
+            ru.queuejw.lumetro.utils.FloatToast.show(
                 context,
                 context.getString(R.string.inspire_image_edit_load_failed),
                 Toast.LENGTH_SHORT
-            ).show()
+            )
         }
     }
 
@@ -618,11 +618,11 @@ class InspireFloating(private val context: SidebarAccessibilityService) :
                 val img = screenshotHandle.cropByRect(dragSelectRect)
                 if (img == null) {
                     withContext(Dispatchers.Main) {
-                        Toast.makeText(
+                        ru.queuejw.lumetro.utils.FloatToast.show(
                             context,
                             context.getString(R.string.inspire_screenshot_failed),
                             Toast.LENGTH_SHORT
-                        ).show()
+                        )
                     }
                     return@launch
                 }
@@ -632,11 +632,11 @@ class InspireFloating(private val context: SidebarAccessibilityService) :
                     img.close()
                 }
             } ?: withContext(Dispatchers.Main) {
-                Toast.makeText(
+                ru.queuejw.lumetro.utils.FloatToast.show(
                     context,
                     context.getString(R.string.inspire_screenshot_failed),
                     Toast.LENGTH_SHORT
-                ).show()
+                )
             }
         }
     }

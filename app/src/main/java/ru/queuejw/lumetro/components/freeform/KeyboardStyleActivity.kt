@@ -31,7 +31,7 @@ import ru.queuejw.lumetro.components.ui.dialog.ColorDialog
 import ru.queuejw.lumetro.components.ui.keycap.IconWindowDrawable
 import ru.queuejw.lumetro.components.ui.keycap.KeycapDrawable
 
-/** 九键面板与工作台外观。视觉统一到 AI 窗的 CodexUi 卡片风格。 */
+/** 工作台外观（工作条、应用图标、工作台键帽）。其余外观已迁至 AI悬浮窗汉堡侧边栏。 */
 class KeyboardStyleActivity : AppCompatActivity() {
 
     private lateinit var style: WorkbenchStyle
@@ -42,6 +42,7 @@ class KeyboardStyleActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ru.queuejw.lumetro.web.WebConsoleActivity.applyFloatCompat(this)
         style = WorkbenchStyle(this)
 
         supportFragmentManager.setFragmentResultListener("color", this) { _, bundle ->
@@ -51,7 +52,7 @@ class KeyboardStyleActivity : AppCompatActivity() {
 
         setContentView(CodexUi.root(this) {
             content = this
-            title("九键与工作台", "所有改动实时同步，返回后自动应用")
+            title("工作台外观", "工作条、应用图标与工作台键帽，改动实时同步")
             buildRows()
         })
     }
@@ -79,11 +80,11 @@ class KeyboardStyleActivity : AppCompatActivity() {
         ioScope.launch {
             val ok = StyleImageStore.import(this@KeyboardStyleActivity, key, uri, maxEdge)
             withContext(Dispatchers.Main) {
-                Toast.makeText(
+                ru.queuejw.lumetro.utils.FloatToast.show(
                     this@KeyboardStyleActivity,
                     if (ok) "图片已应用" else "图片导入失败（尺寸过大或格式不支持）",
                     Toast.LENGTH_SHORT
-                ).show()
+                )
                 if (ok) buildRows()
             }
         }
@@ -108,38 +109,8 @@ class KeyboardStyleActivity : AppCompatActivity() {
     private fun buildRows() {
         content.removeAllViews()
 
-        // ===== 九键面板 =====
-        content.settingsGroup("九键面板", "键盘本体、键帽与文字")
-        content.section("键盘本体") {
-            settingsSlider("键盘高度", 140, 320, style.keyboardHeightDp, "dp") { style.keyboardHeightDp = it }
-            colorRow("键盘底色", { style.keyboardPanelColor }) { style.keyboardPanelColor = it }
-            settingsSlider("键盘不透明度", 0, 100, style.keyboardPanelAlpha, "%") { style.keyboardPanelAlpha = it }
-            imageRow("面板背景图片", StyleImageStore.KEYBOARD_PANEL)
-        }
-        content.section("键帽") {
-            valueRow(
-                "键帽风格", KeycapDrawable.STYLE_NAMES.getOrNull(style.keycapStyle).orEmpty(),
-                KeycapDrawable.STYLE_NAMES.toList()
-            ) { style.keycapStyle = it }
-            settingsSlider("键帽圆角", 0, 20, style.keycapCornerDp, "dp") { style.keycapCornerDp = it }
-            settingsSlider("键帽厚度", 0, 8, style.keycapDepthDp, "dp") { style.keycapDepthDp = it }
-            settingsSlider("键间距", 0, 10, style.keyGapDp, "dp") { style.keyGapDp = it }
-            colorRow("按键顶部色", { style.keyTopColor }) { style.keyTopColor = it }
-            colorRow("按键底部色", { style.keyBottomColor }) { style.keyBottomColor = it }
-            colorRow("按下顶部色", { style.keyPressedTopColor }) { style.keyPressedTopColor = it }
-            colorRow("按下底部色", { style.keyPressedBottomColor }) { style.keyPressedBottomColor = it }
-            settingsSwitch("金属边框贴图", style.keycapFrameEnabled) { style.keycapFrameEnabled = it }
-            settingsSlider("边框不透明度", 0, 100, style.keycapFrameAlpha, "%") { style.keycapFrameAlpha = it }
-            imageRow("边框图片", StyleImageStore.KEYCAP_FRAME)
-            imageRow("键帽贴图", StyleImageStore.KEYCAP)
-        }
-        content.section("文字") {
-            settingsSlider("数字键字号", 10, 24, style.digitTextSizeSp, "sp") { style.digitTextSizeSp = it }
-            settingsSlider("功能键字号", 8, 20, style.functionTextSizeSp, "sp") { style.functionTextSizeSp = it }
-            settingsSlider("副文字字号", 6, 14, style.subTextSizeSp, "sp") { style.subTextSizeSp = it }
-            colorRow("主文字颜色", { style.primaryTextColor }) { style.primaryTextColor = it }
-            colorRow("副文字颜色", { style.subTextColor }) { style.subTextColor = it }
-        }
+        // v7.17: 原「九键面板」（键盘本体/键帽/文字）与「AI 栏」已全部迁出到
+        // AI悬浮窗汉堡侧边栏 → AiFloatStyleActivity，按「快捷栏 / 上方对话框」分区管理。
 
         // ===== 工作台 =====
         content.settingsGroup("工作台", "底部工作条、图标与键帽")
@@ -186,16 +157,7 @@ class KeyboardStyleActivity : AppCompatActivity() {
             settingsSlider("边框不透明度", 0, 100, style.workbenchKeycapFrameAlpha, "%") {
                 style.workbenchKeycapFrameAlpha = it
             }
-            hint("边框与键帽贴图复用九键面板的图片；样式改动返回后应用")
-        }
-
-        // ===== AI 栏 =====
-        content.settingsGroup("AI 栏", "桌面顶部的会话入口")
-        content.section("显示与配色") {
-            settingsSwitch("显示 AI 栏", style.aiBarVisible) { style.aiBarVisible = it }
-            colorRow("AI 栏底色", { style.aiBarColor }) { style.aiBarColor = it }
-            colorRow("AI 栏文字色", { style.aiBarTextColor }) { style.aiBarTextColor = it }
-            imageRow("AI 栏背景图片", StyleImageStore.AI_BAR)
+            hint("边框与键帽贴图复用 AI悬浮窗快捷栏的图片；样式改动返回后应用")
         }
 
         // ===== 全局 =====
@@ -217,15 +179,16 @@ class KeyboardStyleActivity : AppCompatActivity() {
 
     private fun LinearLayout.valueRow(title: String, value: String, options: List<String>, onSelect: (Int) -> Unit) {
         settingsValueRow(title, value) {
-            AlertDialog.Builder(this@KeyboardStyleActivity)
-                .setTitle(title)
-                .setSingleChoiceItems(options.toTypedArray(), options.indexOf(value).coerceAtLeast(0)) { d, which ->
-                    onSelect(which)
-                    d.dismiss()
-                    buildRows()
-                }
-                .setNegativeButton("取消", null)
-                .show()
+            ru.queuejw.lumetro.web.WebConsoleActivity.showFloatingDialog(
+                AlertDialog.Builder(this@KeyboardStyleActivity)
+                    .setTitle(title)
+                    .setSingleChoiceItems(options.toTypedArray(), options.indexOf(value).coerceAtLeast(0)) { d, which ->
+                        onSelect(which)
+                        d.dismiss()
+                        buildRows()
+                    }
+                    .setNegativeButton("取消", null)
+            )
         }
     }
 

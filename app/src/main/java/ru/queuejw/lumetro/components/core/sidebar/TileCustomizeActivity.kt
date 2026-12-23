@@ -69,7 +69,7 @@ class TileCustomizeActivity : AppCompatActivity() {
             setupListeners()
             loadCurrentIcon()
         } catch (e: Exception) {
-            Toast.makeText(this, "初始化失败: ${e.message}", Toast.LENGTH_LONG).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(this, "初始化失败: ${e.message}", Toast.LENGTH_LONG)
             finish()
         }
     }
@@ -115,7 +115,7 @@ class TileCustomizeActivity : AppCompatActivity() {
             }
             startActivityForResult(intent, REQUEST_PICK_IMAGE)
         } catch (e: Exception) {
-            Toast.makeText(this, "无法打开图片选择器", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(this, "无法打开图片选择器", Toast.LENGTH_SHORT)
         }
     }
     
@@ -159,7 +159,7 @@ class TileCustomizeActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@TileCustomizeActivity, "加载图片失败", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(this@TileCustomizeActivity, "加载图片失败", Toast.LENGTH_SHORT)
                 }
             }
         }
@@ -169,7 +169,7 @@ class TileCustomizeActivity : AppCompatActivity() {
         customIconBitmap = null
         getSharedPreferences("tile_custom_icons", MODE_PRIVATE).edit().remove("bg_" + tilePackage).apply()
         loadCurrentIcon()
-        Toast.makeText(this, "已重置为默认图标", Toast.LENGTH_SHORT).show()
+        ru.queuejw.lumetro.utils.FloatToast.show(this, "已重置为默认图标", Toast.LENGTH_SHORT)
     }
     
     private fun toggleLabelEditor() {
@@ -188,7 +188,7 @@ class TileCustomizeActivity : AppCompatActivity() {
             tileLabel = newLabel
             binding.appLabel.text = newLabel
             binding.changeLabelLayout.visibility = View.GONE
-            Toast.makeText(this, "标签已更新", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(this, "标签已更新", Toast.LENGTH_SHORT)
         }
     }
     
@@ -200,7 +200,7 @@ class TileCustomizeActivity : AppCompatActivity() {
                 bundle.getString("color_value")?.let { tileColor = it }
             }
         } catch (e: Exception) {
-            Toast.makeText(this, "无法打开颜色选择器", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(this, "无法打开颜色选择器", Toast.LENGTH_SHORT)
         }
     }
     
@@ -224,12 +224,12 @@ class TileCustomizeActivity : AppCompatActivity() {
                     sendBroadcast(Intent("ru.queuejw.lumetro.UPDATE_TILES").apply { setPackage(packageName) })
                     delay(300)
                     sendBroadcast(Intent("ru.queuejw.lumetro.UPDATE_TILES").apply { setPackage(packageName) })
-                    Toast.makeText(this@TileCustomizeActivity, "保存成功", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(this@TileCustomizeActivity, "保存成功", Toast.LENGTH_SHORT)
                     finish()
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@TileCustomizeActivity, "保存失败: ${e.message}", Toast.LENGTH_LONG).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(this@TileCustomizeActivity, "保存失败: ${e.message}", Toast.LENGTH_LONG)
                 }
             }
         }

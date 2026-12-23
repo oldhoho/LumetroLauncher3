@@ -126,7 +126,7 @@ class CodexHubActivity : AppCompatActivity() {
         select(current)
     }
 
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    private fun toast(msg: String) = ru.queuejw.lumetro.utils.FloatToast.show(this, msg, Toast.LENGTH_SHORT)
 
     private fun updateSessionLabel() {
         val sid = AiConsoleClient.currentSessionId()

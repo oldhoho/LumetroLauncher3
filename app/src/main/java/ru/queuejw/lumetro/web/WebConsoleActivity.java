@@ -57,6 +57,33 @@ import java.util.Collections;
 import java.util.Set;
 
 public class WebConsoleActivity extends Activity {
+    /**
+     * v7.03: API 配置等密码框（HTML type=password）会被 WebView 上报为
+     * TYPE_TEXT_VARIATION_WEB_PASSWORD，国产输入法据此切「安全键盘」并禁剪贴板粘贴。
+     * 这里只把上报给 IME 的 inputType 变体改成普通文本（保留 TYPE_CLASS_TEXT），
+     * HTML 层仍是 password 掩码显示、不回显明文；不动前端/后端/缓存红线。
+     */
+    public static class PasteFriendlyWebView extends WebView {
+        public PasteFriendlyWebView(Context context) {
+            super(context);
+        }
+
+        @Override
+        public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {
+            android.view.inputmethod.InputConnection ic = super.onCreateInputConnection(outAttrs);
+            if (outAttrs != null) {
+                int variation = outAttrs.inputType & android.text.InputType.TYPE_MASK_VARIATION;
+                if (variation == android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        || variation == android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                        || variation == android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD) {
+                    outAttrs.inputType = (outAttrs.inputType & ~android.text.InputType.TYPE_MASK_VARIATION)
+                            | android.text.InputType.TYPE_TEXT_VARIATION_NORMAL;
+                }
+            }
+            return ic;
+        }
+    }
+
     // v131: origins the page has explicitly registered for the embedded box
     // console iframe. Only these (plus our own backend) may navigate in-frame.
     private final Set<String> boxOrigins = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
@@ -82,6 +109,15 @@ public class WebConsoleActivity extends Activity {
     private static final String KEY_CONSOLE_FLOATING = "console_floating_enabled";
     private static final String KEY_TAP_OUTSIDE_HIDE = "console_tap_outside_hide";
     private View consoleRootView;   // buildUi 返回的根 frame，用于圆角裁剪与背景
+    private View aiPanelContent;    // v7.08: buildUi 的 content/stage/bar，底板 alpha 统一作用点
+    private View aiPanelStage;
+    private float aiPanelAlpha = 1.0f;
+    private float aiPanelMenuAlpha = 1.0f;           // v7.11: 窗内次级菜单/弹窗图层独立透明度
+    // v7.15: 九键面板设置（底色/不透明度）统一作用于 AI 窗底板与 WebView 背景
+    private int aiPanelRgb = 0x151517;
+    private float aiPanelEffectiveAlpha = 1.0f;
+    private int aiPanelRadius = 24;
+    private boolean aiPanelBlurEnabled = false;
     private boolean consoleFloatingApplied = false;
     private boolean consoleTapOutsideHide = true;   // v6.88: 点窗外自动收起
 
@@ -92,12 +128,26 @@ public class WebConsoleActivity extends Activity {
     private android.view.WindowManager aiWm;                 // 系统 WindowManager
     private android.widget.FrameLayout aiFloatRoot;          // 全屏透明根容器（承接点外收起）
     private android.widget.FrameLayout aiFloatPanel;         // 面板卡片容器（圆角/尺寸/位置作用于此）
+    private View floatToastView;                             // v7.19: 浮层内顶层提示条（替代被遮挡的系统 Toast）
     private android.view.WindowManager.LayoutParams aiFloatLp;
+    private android.view.View aiBlurView;                    // v7.08: 独立面板矩形背景模糊窗口
+    private android.view.WindowManager.LayoutParams aiBlurLp;
+    private boolean aiBlurListenerInstalled = false;         // v7.09: 跨窗口模糊运行时开关监听
+    private java.util.function.Consumer<Boolean> aiBlurEnabledListener;
+    private boolean aiBlurUnsupportedNotified = false;       // v7.09: 不支持时只提示一次
+    private final java.util.IdentityHashMap<android.graphics.drawable.Drawable, Integer> nativeBgOrigColors =
+            new java.util.IdentityHashMap<>();               // v7.09: 原生背景色原值缓存，防重复缩放 alpha
+    private final java.util.IdentityHashMap<android.graphics.drawable.Drawable, Integer> nativeMenuOrigColors =
+            new java.util.IdentityHashMap<>();               // v7.13: 次级菜单/控制台背景原值缓存
     private boolean aiFloatShown = false;                    // 浮层是否已 addView
     private static final String TAG_AI_FLOAT = "AiFloat";
     // v6.97: 同进程静态弱引用——工作台（无障碍服务）据此只重挂/收起浮层，
     // 不再靠 startActivity 拉起 Activity 到前台（那会 moveTaskToBack 露出主页）。
     private static WeakReference<WebConsoleActivity> sInstance = new WeakReference<>(null);
+    private static volatile long sLastFloatTouchAt = 0L;   // v7.10: 浮层内最近触摸时刻，辅助识别附属菜单
+    private static volatile long sLastFloatBackAt = 0L;
+
+    public static long lastFloatTouchAt() { return sLastFloatTouchAt; }
 
     // ===== v4.2 原生专用面板 =====
     private SlotPanels.SearchPanel searchPanel;      // 槽0 本机搜索
@@ -109,9 +159,9 @@ public class WebConsoleActivity extends Activity {
                 try {
                     Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
                     if (i != null) { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(i); }
-                    else Toast.makeText(WebConsoleActivity.this, "无法启动 " + name, Toast.LENGTH_SHORT).show();
+                    else ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "无法启动 " + name, Toast.LENGTH_SHORT);
                 } catch (Throwable t) {
-                    Toast.makeText(WebConsoleActivity.this, "启动失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "启动失败：" + t.getMessage(), Toast.LENGTH_SHORT);
                 }
             });
         }
@@ -143,13 +193,15 @@ public class WebConsoleActivity extends Activity {
         @Override public void sendDeviceCommand(String text) {
             ui.post(() -> {
                 try {
+                    // v7.05: 不在此处收浮层——隐藏时机改为「启动/切换新应用」或新浮窗出现
+                    // 时由无障碍窗口事件统一触发，避免识屏类指令误把 AI 窗提前收掉。
                     // 关键：原生 sendTask 走 HTTP，必须带与 WebView 相同的实时凭证。
                     // launch_key 每次后端重启会轮换，故每次发送都从 state.json 现读现用。
                     BackendService.readState(BackendService.stateFile(WebConsoleActivity.this), state -> {
                         String credUrl = BackendService.buildUrl(state);
                         if (credUrl == null) {
-                            Toast.makeText(WebConsoleActivity.this,
-                                    "后端尚未就绪，请稍候再发", Toast.LENGTH_SHORT).show();
+                            ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this,
+                                    "后端尚未就绪，请稍候再发", Toast.LENGTH_SHORT);
                             return;
                         }
                         AiConsoleClient.INSTANCE.syncLocalCredential(credUrl);
@@ -161,15 +213,15 @@ public class WebConsoleActivity extends Activity {
                                 // 旧版只 logD，静默丢弃 → 用户以为没发出去、反复重发。
                                 final String hint = msg;
                                 if (!ok && hint != null && !hint.isEmpty()) {
-                                    ui.post(() -> Toast.makeText(WebConsoleActivity.this, hint,
-                                            Toast.LENGTH_SHORT).show());
+                                    ui.post(() -> ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, hint,
+                                            Toast.LENGTH_SHORT));
                                 }
                                 return kotlin.Unit.INSTANCE;
                             }
                         });
                     });
                 } catch (Throwable t) {
-                    Toast.makeText(WebConsoleActivity.this, "发送失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "发送失败：" + t.getMessage(), Toast.LENGTH_SHORT);
                 }
             });
         }
@@ -190,7 +242,7 @@ public class WebConsoleActivity extends Activity {
                     logD("WebConsole", "AIbtn v6.84 bridge send len=" + sendText.length());
                     WebView w = slotWebs[1];
                     if (w == null) {
-                        Toast.makeText(WebConsoleActivity.this, "对话页尚未就绪，请稍候再发", Toast.LENGTH_SHORT).show();
+                        ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "对话页尚未就绪，请稍候再发", Toast.LENGTH_SHORT);
                         return;
                     }
                     // 调用闭包内桥接函数（内部等 boot 就绪、等 busy 结束、newSession 新建会话、填字、send）。
@@ -213,8 +265,8 @@ public class WebConsoleActivity extends Activity {
                     });
                 } catch (Throwable t) {
                     logD("WebConsole", "AIbtn outer exception: " + t.getMessage());
-                    Toast.makeText(WebConsoleActivity.this, "发送失败：" + t.getMessage(),
-                            Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "发送失败：" + t.getMessage(),
+                            Toast.LENGTH_SHORT);
                 }
             });
         }
@@ -273,7 +325,7 @@ public class WebConsoleActivity extends Activity {
                                 "(function(){try{if(typeof openHistoryPanel==='function')openHistoryPanel();}catch(e){}})()", null);
                     }, 500);
                 } catch (Throwable t) {
-                    Toast.makeText(WebConsoleActivity.this, "打开历史失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "打开历史失败：" + t.getMessage(), Toast.LENGTH_SHORT);
                 }
             });
         }
@@ -282,9 +334,9 @@ public class WebConsoleActivity extends Activity {
             ui.post(() -> {
                 try {
                     ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService.startGestureRecord("手动编程");
-                    Toast.makeText(WebConsoleActivity.this, "已开始录制：正常操作手机，点悬浮球结束", Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已开始录制：正常操作手机，点悬浮球结束", Toast.LENGTH_SHORT);
                 } catch (Throwable t) {
-                    Toast.makeText(WebConsoleActivity.this, "无法开始录制：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "无法开始录制：" + t.getMessage(), Toast.LENGTH_SHORT);
                 }
             });
         }
@@ -296,11 +348,12 @@ public class WebConsoleActivity extends Activity {
         @Override public void openLauncherSettings() {
             ui.post(() -> {
                 try {
+                    collapseFloat();   // v7.13: 设置页层级低于 AI 浮层，主动让出
                     startActivity(new Intent(WebConsoleActivity.this,
                             ru.queuejw.lumetro.components.freeform.WorkbenchSettingsActivity.class));
                 } catch (Throwable t) {
-                    Toast.makeText(WebConsoleActivity.this, "无法打开设置：" + t.getMessage(),
-                            Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "无法打开设置：" + t.getMessage(),
+                            Toast.LENGTH_SHORT);
                 }
             });
         }
@@ -332,6 +385,22 @@ public class WebConsoleActivity extends Activity {
         }
         @Override public String getSearchExpJson() { return new NativeBridge().getSearchExp(); }
         @Override public boolean clearSearchExpData() { return new NativeBridge().clearSearchExp(); }
+        /** v7.18: AI窗外观 DIY 背景图（在浮层内直接选择，无需跳转 Activity） */
+        @Override public void pickStyleImage(String key) {
+            pendingStyleImageKey = key;
+            try {
+                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"), REQ_STYLE_IMAGE);
+            } catch (Throwable ignored) {}
+        }
+        @Override public boolean hasStyleImage(String key) {
+            return ru.queuejw.lumetro.components.freeform.StyleImageStore.INSTANCE
+                    .has(WebConsoleActivity.this, key);
+        }
+        @Override public void clearStyleImage(String key) {
+            ru.queuejw.lumetro.components.freeform.StyleImageStore.INSTANCE
+                    .clear(WebConsoleActivity.this, key);
+        }
         /** v5.1: 当前本地搜索筛选 token（收藏回写后保留快捷栏排序）。 */
         private String pendingFilter() {
             try { return searchPanel == null ? "" : searchPanel.currentFilter(); } catch (Throwable e) { return ""; }
@@ -378,7 +447,7 @@ public class WebConsoleActivity extends Activity {
                 try {
                     ru.queuejw.lumetro.web.TaskReplayStore.getInstance(WebConsoleActivity.this).rename(id, newTitle);
                     if (searchPanel != null) searchPanel.renderShortcuts(pendingFilter());
-                    Toast.makeText(WebConsoleActivity.this, "已重命名", Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已重命名", Toast.LENGTH_SHORT);
                 } catch (Throwable t) { logD("WebConsole", "renameTask failed: " + t.getMessage()); }
             });
         }
@@ -402,7 +471,7 @@ public class WebConsoleActivity extends Activity {
                                 b.getType(), b.getValue(), newTitle, b.getId()));
                     }
                     if (searchPanel != null) searchPanel.renderShortcuts(pendingFilter());
-                    Toast.makeText(WebConsoleActivity.this, "已重命名", Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已重命名", Toast.LENGTH_SHORT);
                 } catch (Throwable t) { logD("WebConsole", "renameShortcut failed: " + t.getMessage()); }
             });
         }
@@ -475,6 +544,8 @@ public class WebConsoleActivity extends Activity {
     // the page in base64 chunks via CXFileBridge. This works on Android 7+
     // without READ_EXTERNAL_STORAGE and avoids content:// fetch failures.
     private static final int REQ_PICK_FILE = 1001;
+    private static final int REQ_STYLE_IMAGE = 4102;
+    private String pendingStyleImageKey = null;
     private ValueCallback<Uri[]> filePathCallback;
     private final Map<String, File> pendingUploads = new ConcurrentHashMap<>();
 
@@ -532,11 +603,24 @@ public class WebConsoleActivity extends Activity {
             View ui = buildUi();
             if (openConsole) {
                 setContentView(ui);   // 控制台：UI 留在 Activity 窗口
+                applyConsoleAlphaFromPrefs();   // v7.14: 全屏控制台也受透明度滑块控制
                 logD("WebConsole", "setContentView(ui) for console");
             } else if (setupAiFloat(ui)) {
                 // v6.93: 浮层挂载成功——UI 在系统浮层，Activity 窗口做透明空壳
                 // （保留 IME token / 生命周期 / 桥接 / 后端）。
+                // v7.16: 空壳窗口彻底不触摸、不拦截手势，避免被系统带回前台时
+                // 呈现「和空白主页一样、却吃不到主页上滑/下滑手势」的多余页面。
                 setContentView(new android.view.View(this));
+                try {
+                    android.view.Window shell = getWindow();
+                    if (shell != null) {
+                        shell.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+                        shell.addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+                        android.view.WindowManager.LayoutParams slp = shell.getAttributes();
+                        slp.dimAmount = 0f;
+                        shell.setAttributes(slp);
+                    }
+                } catch (Throwable ignored) {}
                 logD("WebConsole", "setContentView(transparent) + setupAiFloat done");
                 applyFloatingWindow();   // 作用于系统浮层面板容器
             } else {
@@ -858,14 +942,38 @@ public class WebConsoleActivity extends Activity {
                 return false;
             }
 
-            // 全屏透明根容器：承接面板外点击（收起），面板外不画任何东西 → 透出前台应用
-            aiFloatRoot = new android.widget.FrameLayout(this);
+            // v7.07: 回退 v7.06 的「AI 窗矩形化 + 改 aiFloatLp.y/height 避让」——
+            // 国产 ROM 在 updateViewLayout 改窗口矩形时会把整个浮层重算下移。
+            // 恢复 v7.01/v7.05 已验证方案：全屏 MATCH_PARENT 根窗恒定，
+            // 只改内部 aiFloatPanel 的 height 缩短 + bottomMargin 加大（顶边固定、底边上抬）。
+            // 弹窗/新浮窗的层级让出由 SidebarAccessibilityService 的窗口快照差集负责。
+            // v7.03: 返回键在根容器直接拦截（浮层窗口独立，返回键不到 onBackPressed）。
+            aiFloatRoot = new android.widget.FrameLayout(this) {
+                @Override
+                public boolean dispatchKeyEvent(android.view.KeyEvent ev) {
+                    if (aiFloatShown && ev.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) {
+                        // v7.10: 长按菜单开着时放行返回键，让菜单自身关闭，不连浮层一起收
+                        if (isFloatAttachedMenuActive()) return super.dispatchKeyEvent(ev);
+                        // v7.11: 返回键走「窗内次级层 → WebView 历史 → 收浮层」逐级消费链
+                        if (ev.getAction() == android.view.KeyEvent.ACTION_DOWN) handleFloatBack();
+                        return true;
+                    }
+                    return super.dispatchKeyEvent(ev);
+                }
+            };
             aiFloatRoot.setBackgroundColor(android.graphics.Color.TRANSPARENT);
             aiFloatRoot.setOnTouchListener((v, ev) -> {
+                if (ev.getAction() == android.view.MotionEvent.ACTION_DOWN) {
+                    sLastFloatTouchAt = System.currentTimeMillis();
+                }
                 // v6.98: 除「面板本身」与「键盘」外，任何触摸都收起浮层。
                 // 用几何坐标精确判定：DOWN 落在面板矩形之外才算窗外。
-                // 面板内空白区即使子 View 没消费，也不会误收起。
                 if (consoleTapOutsideHide && ev.getAction() == android.view.MotionEvent.ACTION_DOWN) {
+                    // v7.10: 附属菜单弹出期间豁免点窗外收起（点击菜单项/菜单外先关菜单）
+                    if (isFloatAttachedMenuActive()) {
+                        logD(TAG_AI_FLOAT, "outside tap suppressed (attached menu active)");
+                        return false;
+                    }
                     boolean insidePanel = false;
                     if (aiFloatPanel != null) {
                         float x = ev.getX();
@@ -905,13 +1013,14 @@ public class WebConsoleActivity extends Activity {
                     android.graphics.PixelFormat.TRANSLUCENT);
             aiFloatLp.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
             aiFloatLp.x = 0; aiFloatLp.y = 0;
-            // v6.98: 改 ADJUST_NOTHING——浮层高度保持恒定，键盘避让完全由 installImeAwarePanel
+            // v6.98: ADJUST_NOTHING——浮层高度保持恒定，键盘避让完全由 installImeAwarePanel
             // 手动上移面板承担。ADJUST_RESIZE 会让浮层 root 随 IME 被压缩，导致基准 height 漂移、
             // 且在部分 ROM 上与手动 bottomMargin 双重叠加；恒高 + 手动避让最可控。
             aiFloatLp.softInputMode = android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
             aiWm.addView(aiFloatRoot, aiFloatLp);
             aiFloatShown = true;
             logD(TAG_AI_FLOAT, "added TYPE_APPLICATION_OVERLAY root");
+            notifyFloatYieldSnapshot();
 
             // Activity 自身窗口彻底透明 + 退到后台，让原来的前台应用回到前台，浮层盖其上
             android.view.Window win = getWindow();
@@ -944,7 +1053,13 @@ public class WebConsoleActivity extends Activity {
             float hRatio = sp.getFloat("app_list_height_ratio", 0.9f);
             int vOffset = sp.getInt("app_list_vertical_offset", 0);
             int radius = sp.getInt("app_list_corner_radius", 24);
-            float panelAlpha = sp.getFloat("app_list_panel_alpha", 1.0f);
+            float panelAlpha = Math.min(Math.max(sp.getFloat("app_list_panel_alpha", 1.0f), 0.3f), 1.0f);
+            float menuAlpha = Math.min(Math.max(sp.getFloat("ai_panel_menu_alpha", 1.0f), 0.3f), 1.0f);
+            boolean blurEnabled = sp.getBoolean("ai_panel_background_blur", false);
+            aiPanelAlpha = panelAlpha;
+            aiPanelMenuAlpha = menuAlpha;
+            aiPanelRadius = radius;
+            aiPanelBlurEnabled = blurEnabled;
 
             if (!aiFloatShown || aiFloatPanel == null) {
                 // 浮层未就绪（权限不足/异常）：退回 Activity 窗口悬浮，保证可用
@@ -958,19 +1073,28 @@ public class WebConsoleActivity extends Activity {
             int wPx = Math.max(1, (int) (screenW * Math.min(Math.max(wRatio, 0.5f), 1.0f)));
             int hPx = Math.max(1, (int) (screenH * Math.min(Math.max(hRatio, 0.1f), 1.0f)));
 
-            // 面板卡片：贴底居中，垂直偏移把面板从底部往上顶
+            // v7.07: 面板卡片贴底居中，垂直偏移把面板从底部往上顶；
+            // 键盘避让只改 aiFloatPanel 的 height + bottomMargin（v7.01/v7.05 已验证）
             android.widget.FrameLayout.LayoutParams pp =
                     new android.widget.FrameLayout.LayoutParams(wPx, hPx);
             pp.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL;
             pp.bottomMargin = dp(vOffset);
             aiFloatPanel.setLayoutParams(pp);
-            aiFloatPanel.setAlpha(Math.min(Math.max(panelAlpha, 0.3f), 1.0f));
+            // v7.08: 绝不对整个面板容器 setAlpha——那会让文字一起变淡。
+            // alpha 只作用于底板背景色与 WebView 页面背景，前景文字/图标保持 100% 不透明。
+            aiFloatPanel.setAlpha(1.0f);
 
-            applyRootCorners(radius);
+            applyRootCorners(radius, panelAlpha);
+            applyWebPanelAlpha(panelAlpha, menuAlpha);
+            applyNativePanelAlpha(panelAlpha);
+            applyNativeMenuAlpha(menuAlpha);
+            installNativeAlphaHierarchyWatcher();
+            if (searchPanel != null) searchPanel.setPanelAlpha(panelAlpha);
+            ensureAiBlurWindow(blurEnabled, wPx, hPx, dp(vOffset));
             consoleFloatingApplied = true;
             installImeAwarePanel(wPx, hPx, vOffset);
             logD(TAG_AI_FLOAT, "apply w=" + wPx + " h=" + hPx + " bottom=" + dp(vOffset)
-                    + " r=" + radius + " alpha=" + panelAlpha);
+                    + " r=" + radius + " alpha=" + panelAlpha + " blur=" + blurEnabled);
         } catch (Throwable t) {
             logD(TAG_AI_FLOAT, "applyFloatingWindow err=" + t);
         }
@@ -991,7 +1115,8 @@ public class WebConsoleActivity extends Activity {
             lp.x = 0; lp.y = -dp(vOffset);
             lp.dimAmount = 0f;
             lp.flags &= ~android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND;
-            lp.alpha = Math.min(Math.max(panelAlpha, 0.3f), 1.0f);
+            // v7.08: 回退窗口也不整体 setAlpha，底板颜色由 applyRootCorners 单独 alpha 化
+            lp.alpha = 1.0f;
             if (consoleTapOutsideHide) {
                 lp.flags |= android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                         | android.view.WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
@@ -999,7 +1124,11 @@ public class WebConsoleActivity extends Activity {
             lp.flags |= android.view.WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER;
             win.setAttributes(lp);
             win.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
-            applyRootCorners(radius);
+            applyRootCorners(radius, panelAlpha);
+            applyWebPanelAlpha(panelAlpha, aiPanelMenuAlpha);
+            applyNativePanelAlpha(panelAlpha);
+            applyNativeMenuAlpha(aiPanelMenuAlpha);
+            installNativeAlphaHierarchyWatcher();
             consoleFloatingApplied = true;
         } catch (Throwable ignored) {}
     }
@@ -1125,9 +1254,20 @@ public class WebConsoleActivity extends Activity {
                 (android.widget.FrameLayout.LayoutParams) aiFloatPanel.getLayoutParams();
         if (pp == null) return;
         int lift = Math.max(0, kb - aiPanelBaseBottom);
-        pp.height = Math.max(1, aiPanelBaseHeight - lift);
+        // v7.07: 只改面板 LayoutParams，绝不动 aiFloatLp.y/height
+        //（v7.04/v7.06 实证改窗口矩形会被国产 ROM 重算导致回避后下移）
+        int newH = Math.max(1, aiPanelBaseHeight - lift);
+        pp.height = newH;
         pp.bottomMargin = aiPanelBaseBottom + lift;
         aiFloatPanel.setLayoutParams(pp);
+        // v7.08: 模糊窗口与面板矩形同步上抬（只改模糊窗口，不动 aiFloatLp）
+        if (aiBlurView != null && aiBlurLp != null) {
+            aiBlurLp.height = newH;
+            aiBlurLp.y = -(aiPanelBaseBottom + lift);
+            try { aiWm.updateViewLayout(aiBlurView, aiBlurLp); } catch (Throwable ignored) {}
+        }
+        logD(TAG_AI_FLOAT, "lift kb=" + kb + " h=" + newH
+                + " bottom=" + (aiPanelBaseBottom + lift));
     }
 
     /** v6.94: 只收起系统浮层本身，绝不触碰 Activity task（下方界面保持原样）。 */
@@ -1141,12 +1281,25 @@ public class WebConsoleActivity extends Activity {
         // 「启动器设置」等普通 Activity。此处若调 moveTaskToBack，会把整个 task
         // （含这些界面）一起退后台 —— 即「外部操作连设置界面一起隐藏」。
         // 正确语义：只 removeView 浮层，露出下方原界面，task 状态一律不动。
+        // v7.03: 收起时主动收键盘——否则安全键盘/输入法窗口可能残留在浮层之下。
+        try {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null && aiFloatRoot != null) {
+                imm.hideSoftInputFromWindow(aiFloatRoot.getWindowToken(), 0);
+            }
+        } catch (Throwable ignored) {}
+        // v7.08: 模糊窗口随 AI 窗一起收起，但保留 lp 供 ensureAiFloatShown 原样重挂
+        if (aiBlurView != null) {
+            try { aiWm.removeView(aiBlurView); } catch (Throwable ignored) {}
+        }
         try {
             aiWm.removeView(aiFloatRoot);
         } catch (Throwable t) {
             logD(TAG_AI_FLOAT, "removeView err=" + t);
         }
         aiFloatShown = false;
+        notifyFloatYieldClear();
         // v6.98: 收起时停键盘轮询、面板复位到基准位置，避免下次呼出残留键盘偏移
         if (aiImePollRunnable != null) {
             ui.removeCallbacks(aiImePollRunnable);
@@ -1170,27 +1323,279 @@ public class WebConsoleActivity extends Activity {
         logD(TAG_AI_FLOAT, "collapsed (float only, task untouched)");
     }
 
+    /** v7.12: 浮层内弹窗不改「收起浮层」，而是提升弹窗自身的窗口属性：
+     *  AlertDialog 默认 TYPE_APPLICATION_ATTACHED_DIALOG(1003) 挂在 Activity 窗口下，
+     *  z-order 低于 2038 的 AI 浮层；改为同类型 TYPE_APPLICATION_OVERLAY 后，
+     *  后 addView 的弹窗天然排在 aiFloatRoot 之上，浮层全程保持不动。
+     *  必须在 Dialog.show() 之前调用，否则窗口已 attach 无法改 type。 */
+    public static void prepareFloatDialog(android.app.Dialog d) {
+        if (d == null) return;
+        try {
+            android.view.Window w = d.getWindow();
+            if (w == null) return;
+            w.setType(android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY);
+            android.view.WindowManager.LayoutParams lp = w.getAttributes();
+            lp.token = null;   // 脱离宿主 Activity 窗口，避免被同 type 2038 浮层盖住
+            lp.flags = lp.flags | android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+            w.setAttributes(lp);
+            logD(TAG_AI_FLOAT, "dialog promoted to 2038 overlay");
+        } catch (Throwable t) {
+            logD(TAG_AI_FLOAT, "prepareFloatDialog err=" + t);
+        }
+    }
+
+    /** v7.20: 含输入控件的浮层弹窗（重命名/自定义 Intent/搜索应用）改为
+     *  TYPE_APPLICATION_ATTACHED_DIALOG 挂到 aiFloatRoot 的窗口 token 上：
+     *  z-order 天然高于 2038 浮层，同时共享 IME token，点输入法唤起键盘时
+     *  不会因 token=null 的独立 2038 窗口失焦而被系统 dismiss。 */
+    public static void prepareInputDialog(android.app.Dialog d) {
+        if (d == null) return;
+        try {
+            android.view.Window w = d.getWindow();
+            if (w == null) return;
+            WebConsoleActivity a = sInstance.get();
+            android.os.IBinder token = (a != null && a.aiFloatRoot != null)
+                    ? a.aiFloatRoot.getWindowToken() : null;
+            if (token != null) {
+                w.setType(android.view.WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG);
+                android.view.WindowManager.LayoutParams lp = w.getAttributes();
+                lp.token = token;
+                lp.flags = lp.flags | android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+                lp.softInputMode = android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
+                w.setAttributes(lp);
+                logD(TAG_AI_FLOAT, "input dialog attached to aiFloatRoot token");
+            } else {
+                prepareFloatDialog(d);
+            }
+        } catch (Throwable t) {
+            logD(TAG_AI_FLOAT, "prepareInputDialog err=" + t);
+            try { prepareFloatDialog(d); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** v7.18: 把设置类 Activity 窗口统一提升为独立 2038 浮层，彻底消除被 AI 悬浮窗遮挡。 */
+    public static void applyFloatCompat(android.app.Activity activity) {
+        if (activity == null) return;
+        try {
+            android.view.Window w = activity.getWindow();
+            if (w == null) return;
+            w.setType(android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY);
+            android.view.WindowManager.LayoutParams lp = w.getAttributes();
+            lp.token = null;
+            lp.flags = lp.flags | android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+            w.setAttributes(lp);
+            logD(TAG_AI_FLOAT, "activity promoted to 2038 overlay: " + activity.getClass().getSimpleName());
+        } catch (Throwable t) {
+            logD(TAG_AI_FLOAT, "applyFloatCompat err=" + t);
+        }
+    }
+
+    /** v7.12: 浮层内所有 AlertDialog 的统一 show 入口：提升层级 + 应用次级菜单透明度。 */
+    public static android.app.AlertDialog showFloatingDialog(android.app.AlertDialog.Builder b) {
+        android.app.AlertDialog d = b.create();
+        prepareFloatDialog(d);
+        d.show();
+        applyMenuAlphaToDialog(d);
+        return d;
+    }
+
+    /** v7.12: AI 浮层自身是否持有焦点——弹窗/其它窗口在上时返回 false，
+     *  返回键应交给上层窗口，无障碍服务不越权拦截。 */
+    public static boolean isFloatFocused() {
+        WebConsoleActivity a = sInstance.get();
+        return a != null && a.aiFloatShown && a.aiFloatRoot != null && a.aiFloatRoot.hasFocus();
+    }
+
+    /** v7.19: 在 AI 浮层最上层显示提示条；浮层不可用时返回 false 让调用方回退系统 Toast。
+     *  不新增 WindowManager 窗口，因此不会触发无障碍窗口快照差集导致浮层自收。 */
+    public static boolean showFloatToast(Context ctx, String text) {
+        WebConsoleActivity a = sInstance.get();
+        if (a == null || !a.aiFloatShown || a.aiFloatRoot == null || a.aiWm == null || text == null) return false;
+        try {
+            a.ui.post(() -> {
+                try {
+                    if (a.floatToastView != null && a.floatToastView.getParent() == a.aiFloatRoot) {
+                        a.aiFloatRoot.removeView(a.floatToastView);
+                    }
+                    android.widget.TextView tv = new android.widget.TextView(a);
+                    tv.setText(text);
+                    tv.setTextColor(0xFFFFFFFF);
+                    tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f);
+                    tv.setGravity(android.view.Gravity.CENTER);
+                    tv.setPadding(a.dp(16), a.dp(9), a.dp(16), a.dp(9));
+                    android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+                    gd.setColor(0xEE26262A);
+                    gd.setCornerRadius(a.dp(10));
+                    gd.setStroke(a.dp(1), 0x44FFFFFF);
+                    tv.setBackgroundDrawable(gd);
+                    android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT);
+                    lp.gravity = android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL;
+                    lp.topMargin = a.dp(56);
+                    a.aiFloatRoot.addView(tv, lp);
+                    a.floatToastView = tv;
+                    a.ui.postDelayed(() -> {
+                        if (a.floatToastView == tv && tv.getParent() == a.aiFloatRoot) {
+                            a.aiFloatRoot.removeView(tv);
+                            a.floatToastView = null;
+                        }
+                    }, 2400L);
+                } catch (Throwable ignored) {}
+            });
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** v7.17: AI悬浮窗外观设置改动后，从任意 Activity 即时刷新浮层底板与快捷栏/上方对话框。 */
+    public static void refreshFloatAppearance() {
+        WebConsoleActivity a = sInstance.get();
+        if (a == null) return;
+        a.applyFloatAppearance();
+    }
+
+    private void applyFloatAppearance() {
+        try { applyConsoleAlphaFromPrefs(); } catch (Throwable ignored) {}
+        try { if (searchPanel != null) searchPanel.applyAppearance(); } catch (Throwable ignored) {}
+        try { applySlotBarAppearance(); } catch (Throwable ignored) {}
+    }
+
+    /** v7.19: 输入框下方的底部槽切换栏 DIY（显隐/底色/不透明度/圆角/字号/选中色/背景图）。 */
+    private void applySlotBarAppearance() {
+        if (slotBar == null) return;
+        try {
+            ru.queuejw.lumetro.components.freeform.WorkbenchStyle style =
+                    new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(this);
+            float winAlpha = Math.min(Math.max(aiPanelAlpha, 0.3f), 1.0f);
+            float eff = winAlpha * (style.getSlotBarAlpha() / 100f);
+            slotBar.setVisibility(style.getSlotBarVisible() ? View.VISIBLE : View.GONE);
+            int rgb = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getSlotBarColor()) & 0x00FFFFFF;
+            android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+            gd.setColor((Math.round(eff * 255f) << 24) | rgb);
+            if (style.getSlotBarCornerDp() > 0) gd.setCornerRadius(dp(style.getSlotBarCornerDp()));
+            android.graphics.drawable.Drawable img = ru.queuejw.lumetro.components.freeform.StyleImageStore.INSTANCE
+                    .background(this, ru.queuejw.lumetro.components.freeform.StyleImageStore.SLOT_BAR,
+                            Math.round(style.getSlotBarAlpha() * winAlpha));
+            slotBar.setBackgroundDrawable(img == null ? gd
+                    : new android.graphics.drawable.LayerDrawable(
+                            new android.graphics.drawable.Drawable[]{gd, img}));
+            android.widget.LinearLayout.LayoutParams lp =
+                    (android.widget.LinearLayout.LayoutParams) slotBar.getLayoutParams();
+            if (lp != null) {
+                lp.height = style.getSlotBarHeightDp() > 0 ? dp(style.getSlotBarHeightDp())
+                        : ViewGroup.LayoutParams.WRAP_CONTENT;
+                slotBar.setLayoutParams(lp);
+            }
+            updateSlotUi(activeSlot);
+        } catch (Throwable ignored) {}
+    }
+
     /** v6.93: 从后台重新呼出时确保浮层已挂载。 */
     private void ensureAiFloatShown() {
         if (aiFloatShown || aiFloatRoot == null || aiWm == null) return;
         try {
+            // v7.08: 模糊窗口必须先于 AI 窗挂载（z-order 低于 AI 窗）
+            if (aiBlurView != null && aiBlurLp != null) {
+                aiWm.addView(aiBlurView, aiBlurLp);
+            }
             aiWm.addView(aiFloatRoot, aiFloatLp);
             aiFloatShown = true;
             logD(TAG_AI_FLOAT, "re-shown on resume");
+            notifyFloatYieldSnapshot();
         } catch (Throwable t) {
             logD(TAG_AI_FLOAT, "re-show err=" + t);
         }
     }
 
-    /** 给悬浮面板根视图画圆角背景 + 裁剪子视图溢出（WebView 不会戳出圆角）。 */
-    private void applyRootCorners(int radiusDp) {
+    /** v7.06: 呼出/收起浮层时同步无障碍窗口快照基线（外部窗口出现即让出层级）。 */
+    private void notifyFloatYieldSnapshot() {
+        try {
+            ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService svc =
+                    ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService.getInstance();
+            if (svc != null) svc.snapshotWindowsForFloatYield();
+        } catch (Throwable ignored) {}
+    }
+
+    private void notifyFloatYieldClear() {
+        try {
+            ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService svc =
+                    ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService.getInstance();
+            if (svc != null) svc.clearFloatYieldSnapshot();
+        } catch (Throwable ignored) {}
+    }
+
+    /** 给悬浮面板根视图画圆角背景 + 裁剪子视图溢出（WebView 不会戳出圆角）。
+     *  v7.08: alpha 只进入底板背景色的 alpha 通道，文字/图标前景完全不透明。 */
+    private void applyRootCorners(int radiusDp, float alpha) {
         if (consoleRootView == null) return;
         try {
             int r = dp(radiusDp);
-            android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
-            gd.setColor(0xFF151517);
-            gd.setCornerRadius(r);
-            consoleRootView.setBackgroundDrawable(gd);
+            float a = Math.min(Math.max(alpha, 0.3f), 1.0f);
+            // v7.14: AI 窗即九键面板 —— 套用「九键面板」设置里的底色 / 不透明度 / 背景图片
+            int kbAlpha = 100;
+            int rgb = 0x151517;
+            try {
+                ru.queuejw.lumetro.components.freeform.WorkbenchStyle style =
+                        new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(this);
+                kbAlpha = style.getKeyboardPanelAlpha();
+                rgb = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                        .colorOf(style.getKeyboardPanelColor()) & 0x00FFFFFF;
+            } catch (Throwable ignored) {}
+            // v7.15: 九键面板底色/不透明度 + 窗口透明度统一为一套有效 alpha，
+            // 并同步给 WebView 注入 CSS，避免底板与网页背景各算各的导致"不受控"。
+            float eff = Math.min(Math.max(a * (kbAlpha / 100f), 0.0f), 1.0f);
+            aiPanelRgb = rgb;
+            aiPanelEffectiveAlpha = eff;
+            int a255 = Math.round(eff * 255f);
+            int bg = (a255 << 24) | rgb;
+            int barBg = (a255 << 24) | rgb;
+
+            // v7.23: 对话槽(1)/模式槽(3) 若在各自侧边栏设置了「本槽背景」，
+            // 原生底板让出透明，只由当前槽容器提供单层背景，避免与前端设置叠乘/冲突。
+            boolean slotOwn = hasSlotOwnBg(activeSlot);
+            if (slotOwn) {
+                android.content.SharedPreferences sp = getSharedPreferences(PREFS_WORKBENCH_F, MODE_PRIVATE);
+                int srgb = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                        .colorOf(sp.getString("slot_web_bg_" + activeSlot, "#151517")) & 0x00FFFFFF;
+                int sAlpha = Math.max(0, Math.min(100, sp.getInt("slot_web_bg_alpha_" + activeSlot, 80)));
+                int sbg = (Math.round(sAlpha / 100f * 255f) << 24) | srgb;
+                consoleRootView.setBackgroundDrawable(null);
+                for (int i = 0; i < slotContainers.length; i++) {
+                    if (slotContainers[i] != null) {
+                        slotContainers[i].setBackgroundColor(i == activeSlot ? sbg : android.graphics.Color.TRANSPARENT);
+                    }
+                }
+            } else {
+                android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+                gd.setColor(bg);
+                gd.setCornerRadius(r);
+                android.graphics.drawable.Drawable panelImg = null;
+                try {
+                    // 背景图同样受窗口透明度约束，防止调低窗口透明度时图片仍 100% 不透明
+                    panelImg = ru.queuejw.lumetro.components.freeform.StyleImageStore.INSTANCE.background(
+                            this, ru.queuejw.lumetro.components.freeform.StyleImageStore.KEYBOARD_PANEL,
+                            Math.round(kbAlpha * a));
+                } catch (Throwable ignored) {}
+                if (panelImg != null) {
+                    consoleRootView.setBackgroundDrawable(new android.graphics.drawable.LayerDrawable(
+                            new android.graphics.drawable.Drawable[]{gd, panelImg}));
+                } else {
+                    consoleRootView.setBackgroundDrawable(gd);
+                }
+                // content/stage 原本也是 0xFF151517 实心底色：叠加会成倍加深透明度，
+                // 统一改 TRANSPARENT，由 consoleRootView 单独提供一层底板颜色。
+                if (aiPanelContent != null) aiPanelContent.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+                if (aiPanelStage != null) aiPanelStage.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+                // v7.22: 四个槽容器保持透明，背景只由 consoleRootView 单一底板承担，杜绝叠乘/不透明残留
+                for (android.widget.FrameLayout sc : slotContainers) {
+                    if (sc != null) sc.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+                }
+            }
+            // v7.19: 底部槽切换栏由 DIY 设置统一控制（底色/透明度/圆角/背景图）
+            applySlotBarAppearance();
             if (android.os.Build.VERSION.SDK_INT >= 21) {
                 consoleRootView.setClipToOutline(r > 0);
                 if (r > 0) {
@@ -1206,6 +1611,386 @@ public class WebConsoleActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
+    /** v7.08: 注入 CSS 让 WebView 前端根节点背景透明，文字与控件前景保持原色。
+     *  不改前端 HTML 文件（零缓存/后端红线影响），主题切换由两条 CSS 规则自动适配。 */
+    private void applyWebPanelAlpha(float alpha) {
+        applyWebPanelAlpha(alpha, aiPanelMenuAlpha);
+    }
+
+    /** v7.22: 实时计算有效 alpha（窗口透明度 × 快捷栏底板不透明度），
+     *  避免懒加载槽 onPageFinished 早于 applyRootCorners 时拿到旧值。 */
+    private String buildWebAlphaJs() {
+        try {
+            android.content.SharedPreferences sp = getSharedPreferences(PREFS_WORKBENCH_F, MODE_PRIVATE);
+            float win = Math.min(Math.max(sp.getFloat("app_list_panel_alpha", 1.0f), 0.3f), 1.0f);
+            int kbPct = new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(this).getKeyboardPanelAlpha();
+            aiPanelAlpha = win;
+            aiPanelEffectiveAlpha = Math.min(Math.max(win * (kbPct / 100f), 0.0f), 1.0f);
+            aiPanelRgb = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(this).getKeyboardPanelColor())
+                    & 0x00FFFFFF;
+        } catch (Throwable ignored) {}
+        int rgb = aiPanelRgb;
+        int rr = (rgb >>> 16) & 0xFF, gg = (rgb >>> 8) & 0xFF, bb = rgb & 0xFF;
+        float ea = aiPanelEffectiveAlpha;
+        float m = Math.min(Math.max(aiPanelMenuAlpha, 0.3f), 1.0f);
+        String bg = "rgba(" + rr + "," + gg + "," + bb + "," + ea + ")";
+        String menuBg = "rgba(" + rr + "," + gg + "," + bb + "," + m + ")";
+        // v7.23: 对话槽(1)/模式槽(3) 的背景改由各自侧边栏「设置 → 本槽背景」独立控制，
+        // 原生不再强行注入 !important 背景覆盖，仅清理历史残留样式，避免两套设置打架。
+        return "(function(){var st=document.getElementById('lumetro-panel-alpha');"
+                + "if(st)st.remove();"
+                + "st=document.createElement('style');st.id='lumetro-panel-alpha';document.head.appendChild(st);"
+                + "st.textContent='html,body,.frame,.main,.view,.composerWrap,.topBar,#view-boxweb,"
+                + "#view-chat,#view-boxchat,.pageView,.toolPage,.toolInner,.guide,.chatWrap,.msgList"
+                + "{background:transparent!important;}'"
+                + "+'.modalMask.show .modal,.searchPanel.show,#sider,.sider{background:var(--lumetro-menu-bg)!important;}'"
+                + "+'.drawerMask{background:rgba(0,0,0," + (0.35f * m) + ")!important;}'"
+                + "+':root,body[data-theme=\"dark\"]{"
+                + "--bg:" + bg + "!important;--sider-fill:" + bg + "!important;"
+                + "--layer2:" + bg + "!important;--layer3:" + bg + "!important;"
+                + "--input:" + bg + "!important;--code-bg:" + bg + "!important;"
+                + "--bubble:" + bg + "!important;--skeleton:" + bg + "!important;"
+                + "--login-input:" + bg + "!important;--code-banner:" + bg + "!important;"
+                + "--ghost-active-fill:" + bg + "!important;"
+                + "--lumetro-menu-bg:" + menuBg + "!important;}';"
+                + "})();";
+    }
+
+    /** v7.23: 对话槽/模式槽独立背景模式下，只移除原生历史 CSS，不覆盖前端侧边栏设置。 */
+    private String buildSlotOwnBgJs() {
+        return "(function(){var st=document.getElementById('lumetro-panel-alpha');if(st)st.remove();})();";
+    }
+
+    private boolean hasSlotOwnBg(int slot) {
+        if (slot != 1 && slot != 3) return false;
+        try {
+            String hex = getSharedPreferences(PREFS_WORKBENCH_F, MODE_PRIVATE)
+                    .getString("slot_web_bg_" + slot, "");
+            return hex != null && hex.trim().length() == 7;
+        } catch (Throwable ignored) { return false; }
+    }
+
+    /** v7.22: 对单个 WebView 直接注入透明度 CSS（onPageFinished/懒加载后立即生效）。 */
+    private void injectWebAlpha(WebView view) {
+        if (view == null) return;
+        int slot = -1;
+        for (int i = 0; i < slotWebs.length; i++) if (slotWebs[i] == view) { slot = i; break; }
+        String js = hasSlotOwnBg(slot) ? buildSlotOwnBgJs() : buildWebAlphaJs();
+        try { view.evaluateJavascript(js, null); } catch (Throwable ignored) {}
+    }
+
+    /** v7.11: 主面板与次级菜单图层分别注入 CSS，文字/图标前景保持不透明。 */
+    private void applyWebPanelAlpha(float alpha, float menuAlpha) {
+        float a = Math.min(Math.max(alpha, 0.3f), 1.0f);
+        aiPanelMenuAlpha = Math.min(Math.max(menuAlpha, 0.3f), 1.0f);
+        String globalJs = buildWebAlphaJs(); // 同时刷新 aiPanelAlpha / aiPanelEffectiveAlpha / aiPanelRgb
+        String ownJs = buildSlotOwnBgJs();
+        for (int i = 0; i < slotWebs.length; i++) {
+            WebView w = slotWebs[i];
+            if (w == null) continue;
+            try { w.evaluateJavascript(hasSlotOwnBg(i) ? ownJs : globalJs, null); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** v7.11: 浮层内原生 AlertDialog 卡片背景按「窗内次级菜单透明度」缩放，文字不动。 */
+    public static void applyMenuAlphaToDialog(android.app.Dialog dialog) {
+        WebConsoleActivity a = sInstance.get();
+        if (dialog == null || a == null || a.aiPanelMenuAlpha >= 0.999f) return;
+        try {
+            android.view.Window dw = dialog.getWindow();
+            if (dw == null) return;
+            scaleDialogBgTree(dw.getDecorView(), a.aiPanelMenuAlpha);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void scaleDialogBgTree(android.view.View v, float alpha) {
+        if (v == null) return;
+        try { scaleDialogDrawable(v.getBackground(), alpha); } catch (Throwable ignored) {}
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) scaleDialogBgTree(g.getChildAt(i), alpha);
+        }
+    }
+
+    private static void scaleDialogDrawable(android.graphics.drawable.Drawable d, float alpha) {
+        if (d == null) return;
+        try {
+            if (d instanceof android.graphics.drawable.ColorDrawable) {
+                android.graphics.drawable.ColorDrawable cd = (android.graphics.drawable.ColorDrawable) d;
+                int c = cd.getColor();
+                cd.setColor((Math.round(((c >>> 24) & 0xFF) * alpha) << 24) | (c & 0x00FFFFFF));
+            } else if (d instanceof android.graphics.drawable.GradientDrawable) {
+                android.graphics.drawable.GradientDrawable gd = (android.graphics.drawable.GradientDrawable) d;
+                android.content.res.ColorStateList csl = gd.getColor();
+                if (csl != null) {
+                    int c = csl.getDefaultColor();
+                    gd.setColor((Math.round(((c >>> 24) & 0xFF) * alpha) << 24) | (c & 0x00FFFFFF));
+                }
+            } else if (android.os.Build.VERSION.SDK_INT >= 21
+                    && d instanceof android.graphics.drawable.InsetDrawable) {
+                scaleDialogDrawable(((android.graphics.drawable.InsetDrawable) d).getDrawable(), alpha);
+            } else if (d instanceof android.graphics.drawable.LayerDrawable) {
+                android.graphics.drawable.LayerDrawable ld = (android.graphics.drawable.LayerDrawable) d;
+                for (int i = 0; i < ld.getNumberOfLayers(); i++) scaleDialogDrawable(ld.getDrawable(i), alpha);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /** v7.14 / v7.15: 从设置页以普通全屏 Activity 进入控制台时，同步读取并应用
+     *  九键面板设置里的底色/不透明度/背景图与窗口透明度。 */
+    private void applyConsoleAlphaFromPrefs() {
+        try {
+            android.content.SharedPreferences sp = getSharedPreferences(PREFS_WORKBENCH_F, MODE_PRIVATE);
+            aiPanelAlpha = Math.min(Math.max(sp.getFloat("app_list_panel_alpha", 1.0f), 0.3f), 1.0f);
+            aiPanelMenuAlpha = Math.min(Math.max(sp.getFloat("ai_panel_menu_alpha", 1.0f), 0.3f), 1.0f);
+            applyRootCorners(sp.getInt("app_list_corner_radius", 24), aiPanelAlpha);
+            applyWebPanelAlpha(aiPanelAlpha, aiPanelMenuAlpha);
+            applyNativePanelAlpha(aiPanelAlpha);
+            applyNativeMenuAlpha(aiPanelMenuAlpha);
+        } catch (Throwable ignored) {}
+    }
+
+    /** v7.09: 原生界面背景透明化——槽0搜索/槽2任务/抽屉/卡片等所有原生 View 的
+     *  background 按 panelAlpha 缩放 alpha 通道，文字/图标前景保持 100% 不透明。
+     *  按 Drawable 对象缓存原始色，全量应用时清空缓存，防重复叠乘与内存累积。 */
+    private boolean nativeAlphaWatcherInstalled = false;
+
+    private void applyNativePanelAlpha(float alpha) {
+        if (consoleRootView == null) return;
+        final float a = Math.min(Math.max(alpha, 0.3f), 1.0f);
+        aiPanelAlpha = a;
+        // v7.15: 原始色缓存绝不 clear——清空后下次会以"已缩放色"为基准再次乘 alpha，
+        // 造成每张进控制台叠乘一次，表现为控制台/抽屉透明度不受滑块控制。
+        if (!(consoleRootView instanceof ViewGroup)) return;
+        try {
+            ViewGroup root = (ViewGroup) consoleRootView;
+            int n = root.getChildCount();
+            for (int i = 0; i < n; i++) scaleNativeBgTree(root.getChildAt(i), a);
+        } catch (Throwable ignored) {}
+    }
+
+    /** 动态新增的原生子树（切 tab、重建列表、抽屉）自动套用当前透明度。 */
+    private void installNativeAlphaHierarchyWatcher() {
+        if (nativeAlphaWatcherInstalled || !(consoleRootView instanceof ViewGroup)) return;
+        nativeAlphaWatcherInstalled = true;
+        ((ViewGroup) consoleRootView).setOnHierarchyChangeListener(
+                new ViewGroup.OnHierarchyChangeListener() {
+                    @Override public void onChildViewAdded(View parent, View child) {
+                        if (isInsideMenuLayer(child)) {
+                            scaleNativeMenuBgTree(child, Math.min(Math.max(aiPanelMenuAlpha, 0.3f), 1.0f) * aiPanelAlpha);
+                        } else {
+                            scaleNativeBgTree(child, aiPanelAlpha);
+                        }
+                    }
+                    @Override public void onChildViewRemoved(View parent, View child) {}
+                });
+    }
+
+    private boolean isInsideMenuLayer(View v) {
+        for (View cur = v; cur != null && cur != consoleRootView; cur = cur.getParent() instanceof View
+                ? (View) cur.getParent() : null) {
+            if (cur == consoleView || "lumetro_menu_layer".equals(cur.getTag())) return true;
+        }
+        return false;
+    }
+
+    private View findMenuLayer(View v) {
+        if (v == null) return null;
+        if ("lumetro_menu_layer".equals(v.getTag())) return v;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View found = findMenuLayer(g.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private void scaleNativeBgTree(View v, float alpha) {
+        if (v == null) return;
+        // v7.13: 次级图层（原生控制台、汉堡抽屉）走 menuAlpha，主底板遍历跳过，避免叠乘
+        if (v == consoleView || "lumetro_menu_layer".equals(v.getTag())) return;
+        // v7.19: 底部槽切换栏整棵子树由 applySlotBarAppearance 统一控制透明度，避免叠乘
+        if (v == slotBar) return;
+        scaleNativeBgDrawable(v);
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            int n = g.getChildCount();
+            for (int i = 0; i < n; i++) scaleNativeBgTree(g.getChildAt(i), alpha);
+        }
+    }
+
+    /** v7.13: 窗内次级图层（原生控制台 + 汉堡侧边栏）背景按「窗内次级菜单透明度」缩放，
+     *  与面板主底板 alpha 解耦；文字/图标前景保持 100% 不透明。 */
+    private void applyNativeMenuAlpha(float menuAlpha) {
+        final float m = Math.min(Math.max(menuAlpha, 0.3f), 1.0f);
+        aiPanelMenuAlpha = m;
+        // v7.15: 次级图层统一走 menuAlpha×窗口透明度，原始色缓存幂等不清空；
+        // 同时覆盖原生控制台与汉堡抽屉（tag=lumetro_menu_layer）整棵子树，
+        // 修复"控制台/汉堡侧边栏背景透明度不受控"。
+        final float eff = m * aiPanelAlpha;
+        if (searchPanel != null) searchPanel.setMenuAlpha(m);
+        if (consoleView != null) scaleNativeMenuBgTree(consoleView, eff);
+        if (consoleRootView instanceof ViewGroup) {
+            View drawerLayer = findMenuLayer((ViewGroup) consoleRootView);
+            if (drawerLayer != null) scaleNativeMenuBgTree(drawerLayer, eff);
+        }
+    }
+
+    private void scaleNativeMenuBgTree(View v, float alpha) {
+        if (v == null) return;
+        try { scaleNativeMenuDrawable(v.getBackground(), alpha); } catch (Throwable ignored) {}
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) scaleNativeMenuBgTree(g.getChildAt(i), alpha);
+        }
+    }
+
+    private void scaleNativeMenuDrawable(android.graphics.drawable.Drawable d, float alpha) {
+        if (d == null) return;
+        try {
+            if (d instanceof android.graphics.drawable.ColorDrawable) {
+                final android.graphics.drawable.ColorDrawable cd = (android.graphics.drawable.ColorDrawable) d;
+                applyMenuAlphaToDrawable(d, cd.getColor(), cd::setColor, alpha);
+            } else if (d instanceof android.graphics.drawable.GradientDrawable) {
+                final android.graphics.drawable.GradientDrawable gd = (android.graphics.drawable.GradientDrawable) d;
+                android.content.res.ColorStateList csl = gd.getColor();
+                if (csl != null) applyMenuAlphaToDrawable(d, csl.getDefaultColor(), gd::setColor, alpha);
+            } else if (android.os.Build.VERSION.SDK_INT >= 21
+                    && d instanceof android.graphics.drawable.InsetDrawable) {
+                scaleNativeMenuDrawable(((android.graphics.drawable.InsetDrawable) d).getDrawable(), alpha);
+            } else if (d instanceof android.graphics.drawable.LayerDrawable) {
+                android.graphics.drawable.LayerDrawable ld = (android.graphics.drawable.LayerDrawable) d;
+                for (int i = 0; i < ld.getNumberOfLayers(); i++) scaleNativeMenuDrawable(ld.getDrawable(i), alpha);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void applyMenuAlphaToDrawable(android.graphics.drawable.Drawable d, int orig,
+                                          java.util.function.IntConsumer setter, float alpha) {
+        Integer cached = nativeMenuOrigColors.get(d);
+        int base = cached != null ? cached : orig;
+        if (cached == null) nativeMenuOrigColors.put(d, base);
+        int a = Math.round(((base >>> 24) & 0xFF) * alpha);
+        setter.accept((a << 24) | (base & 0x00FFFFFF));
+    }
+
+    private void scaleNativeBgDrawable(View v) {
+        android.graphics.drawable.Drawable d = v.getBackground();
+        if (d == null) return;
+        try {
+            if (d instanceof android.graphics.drawable.ColorDrawable) {
+                final android.graphics.drawable.ColorDrawable cd =
+                        (android.graphics.drawable.ColorDrawable) d;
+                applyAlphaToDrawable(d, cd.getColor(), cd::setColor);
+            } else if (d instanceof android.graphics.drawable.GradientDrawable) {
+                final android.graphics.drawable.GradientDrawable gd =
+                        (android.graphics.drawable.GradientDrawable) d;
+                android.content.res.ColorStateList csl = gd.getColor();
+                if (csl != null) applyAlphaToDrawable(d, csl.getDefaultColor(), gd::setColor);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void applyAlphaToDrawable(android.graphics.drawable.Drawable d, int orig,
+                                      java.util.function.IntConsumer setter) {
+        Integer cached = nativeBgOrigColors.get(d);
+        int base = cached != null ? cached : orig;
+        if (cached == null) nativeBgOrigColors.put(d, base);
+        int a = Math.round(((base >>> 24) & 0xFF) * aiPanelAlpha);
+        setter.accept((a << 24) | (base & 0x00FFFFFF));
+    }
+
+    /** v7.08: 独立面板矩形模糊窗口——z-order 低于 AI 窗，只虚化面板背后内容，
+     *  绝不改 aiFloatLp（避免 v7.04/v7.06 的键盘回避下移回归）。 */
+    private void ensureAiBlurWindow(boolean enabled, int wPx, int hPx, int baseBottom) {
+        if (android.os.Build.VERSION.SDK_INT < 31 || aiWm == null) enabled = false;
+        boolean systemBlur = false;
+        if (enabled) {
+            try { systemBlur = aiWm.isCrossWindowBlurEnabled(); } catch (Throwable ignored) {}
+            if (!systemBlur && !aiBlurUnsupportedNotified) {
+                aiBlurUnsupportedNotified = true;
+                logD(TAG_AI_FLOAT, "cross-window blur disabled by system");
+                ui.post(() -> ru.queuejw.lumetro.utils.FloatToast.show(this,
+                        "当前设备未启用系统窗口模糊，仅应用背景透明", Toast.LENGTH_SHORT));
+            }
+        }
+        if (!enabled || !systemBlur) {
+            if (aiBlurView != null) {
+                try { aiWm.removeView(aiBlurView); } catch (Throwable ignored) {}
+                aiBlurView = null;
+                aiBlurLp = null;
+            }
+            return;
+        }
+        installAiBlurListener();
+        int type = android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+        // 用 parent 判断是否真的挂载在 WindowManager 上（collapse 后 View 对象保留但未挂载）
+        boolean mounted = aiBlurView != null && aiBlurView.getParent() != null;
+        if (aiBlurView == null) {
+            aiBlurView = new android.view.View(this);
+            aiBlurLp = new android.view.WindowManager.LayoutParams(
+                    wPx, hPx, type,
+                    android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                            | android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND,
+                    android.graphics.PixelFormat.TRANSLUCENT);
+            aiBlurLp.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL;
+            aiBlurLp.softInputMode = android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
+        }
+        // v7.09: AOSP 要求模糊窗口必须有半透明 background 才绘制模糊；
+        // 全透明会被系统跳过，且与面板同圆角决定模糊区域轮廓。
+        applyAiBlurBackground();
+        aiBlurLp.width = wPx;
+        aiBlurLp.height = hPx;
+        aiBlurLp.y = -baseBottom;
+        aiBlurLp.setBlurBehindRadius(72);
+        if (mounted) {
+            try { aiWm.updateViewLayout(aiBlurView, aiBlurLp); } catch (Throwable ignored) {}
+        } else if (aiFloatShown && aiFloatRoot != null) {
+            // 必须在 aiFloatRoot 之前 addView，否则模糊会连 AI 窗自身文字一起糊掉
+            try {
+                aiWm.removeView(aiFloatRoot);
+                aiWm.addView(aiBlurView, aiBlurLp);
+                aiWm.addView(aiFloatRoot, aiFloatLp);
+                notifyFloatYieldSnapshot();   // 刷新基线，避免模糊窗口触发自收
+            } catch (Throwable t) {
+                logD(TAG_AI_FLOAT, "add blur window err=" + t);
+            }
+        }
+    }
+
+    /** v7.09: 模糊窗口的半透明圆角底板——颜色随面板透明度联动，避免压暗过度。 */
+    private void applyAiBlurBackground() {
+        if (aiBlurView == null) return;
+        try {
+            int r = dp(aiPanelRadius);
+            int a = Math.round(0x28 * Math.min(Math.max(aiPanelAlpha, 0.3f), 1.0f));
+            int scrim = (a << 24) | 0x0C0C0E;
+            android.graphics.drawable.GradientDrawable gd =
+                    new android.graphics.drawable.GradientDrawable();
+            gd.setColor(scrim);
+            gd.setCornerRadius(r);
+            aiBlurView.setBackgroundDrawable(gd);
+        } catch (Throwable ignored) {}
+    }
+
+    /** v7.09: 系统省电/开发者选项可能运行时关闭跨窗口模糊，监听后重算底板与模糊窗。 */
+    private void installAiBlurListener() {
+        if (aiBlurListenerInstalled || android.os.Build.VERSION.SDK_INT < 31) return;
+        aiBlurListenerInstalled = true;
+        try {
+            aiBlurEnabledListener = enabled -> {
+                logD(TAG_AI_FLOAT, "cross-window blur enabled=" + enabled);
+                if (aiPanelBlurEnabled) ui.post(this::applyFloatingWindow);
+            };
+            aiWm.addCrossWindowBlurEnabledListener(aiBlurEnabledListener);
+        } catch (Throwable ignored) {}
+    }
+
     /**
      * v4.0.0: 四槽容器 —— WebView(weight=1) + 底部四槽切换按钮条
      * （本机搜索 / AI对话 / 手机控制 / 全能模式）。每个槽独立绑定一个 Web 会话+模式，
@@ -1216,10 +2001,12 @@ public class WebConsoleActivity extends Activity {
         android.widget.LinearLayout content = new android.widget.LinearLayout(this);
         content.setOrientation(android.widget.LinearLayout.VERTICAL);
         content.setBackgroundColor(0xFF151517);
+        aiPanelContent = content;
 
         // 槽显示区：FrameLayout 内叠 4 个 slotContainer，只显示 active。
         android.widget.FrameLayout stage = new android.widget.FrameLayout(this);
         stage.setBackgroundColor(0xFF151517);
+        aiPanelStage = stage;
         for (int i = 0; i < SLOT_COUNT; i++) {
             android.widget.FrameLayout c = new android.widget.FrameLayout(this);
             c.setVisibility(i == activeSlot ? View.VISIBLE : View.GONE);
@@ -1294,8 +2081,10 @@ public class WebConsoleActivity extends Activity {
             return;
         }
 
-        WebView w = new WebView(this);
+        WebView w = new PasteFriendlyWebView(this);
         w.setAlpha(0f);
+        // v7.08: WebView 原生背景透明，配合注入 CSS 让前端底板透出原生圆角底板
+        w.setBackgroundColor(android.graphics.Color.TRANSPARENT);
         configureWeb(w, idx);
         slotWebs[idx] = w;
 
@@ -1319,6 +2108,7 @@ public class WebConsoleActivity extends Activity {
         if (url != null && !url.isEmpty()) {
             // 后端已就绪（切到新槽）：直接加载该槽。
             w.loadUrl(url);
+            injectWebAlpha(w);   // v7.22: 懒加载槽立即注入，避免首帧不透明
         }
         // url 为 null（首个默认槽）：onCreate 随后走 startLocalBackendAndOpen，
         // 它会 web.loadUrl(web 即本槽)，避免重复启动后端。
@@ -1390,10 +2180,21 @@ public class WebConsoleActivity extends Activity {
         return 0;
     }
 
-    /** 更新四槽按钮选中态（选中=品牌色实心，其余=灰底）。 */
+    /** 更新四槽按钮选中态（v7.19: 选中/未选中底色、文字色与字号均取自 DIY 设置）。 */
     private void updateSlotUi(final int active) {
         ui.post(() -> {
             if (slotBar == null) return;
+            ru.queuejw.lumetro.components.freeform.WorkbenchStyle style =
+                    new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(this);
+            int winPct = Math.round(Math.min(Math.max(aiPanelAlpha, 0.3f), 1.0f) * 100f);
+            int activeBg = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.withAlpha(
+                    ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.colorOf(style.getSlotBarActiveBgColor()), winPct);
+            int inactiveBg = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.withAlpha(
+                    ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.colorOf(style.getSlotBarInactiveBgColor()), winPct);
+            int activeFg = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getSlotBarActiveColor());
+            int inactiveFg = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getSlotBarTextColor());
             for (int i = 0; i < slotBar.getChildCount(); i++) {
                 View c = slotBar.getChildAt(i);
                 if (!(c instanceof TextView)) continue;
@@ -1401,8 +2202,9 @@ public class WebConsoleActivity extends Activity {
                 // v6.72: 用 tag（真实槽索引）匹配，因移除槽2后按钮 index 与槽号不再一致。
                 int slotIdx = (b.getTag() instanceof Integer) ? (Integer) b.getTag() : i;
                 boolean on = (slotIdx == active);
-                b.setBackgroundColor(on ? 0xFF4A7DFF : 0xFF2A2A2E);
-                b.setTextColor(on ? 0xFFFFFFFF : 0xFFB8B8BE);
+                b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, style.getSlotBarTextSizeSp());
+                b.setBackgroundColor(on ? activeBg : inactiveBg);
+                b.setTextColor(on ? activeFg : inactiveFg);
                 b.setTypeface(null, on ? (android.graphics.Typeface.BOLD) : android.graphics.Typeface.NORMAL);
             }
         });
@@ -1415,7 +2217,7 @@ public class WebConsoleActivity extends Activity {
         et.setHint("自定义模式");
         et.setText(slotLabel(3));
         et.setSelection(et.getText().length());
-        new android.app.AlertDialog.Builder(this)
+        showFloatingDialog(new android.app.AlertDialog.Builder(this)
                 .setTitle("重命名模式")
                 .setMessage("给第 4 个槽的模式起个名字")
                 .setView(et)
@@ -1428,10 +2230,9 @@ public class WebConsoleActivity extends Activity {
                     } catch (Throwable ignored) {}
                     updateSlotUi(activeSlot);
                     applyCustomSlotNameToWeb(name);
-                    Toast.makeText(this, "已重命名为：" + name, Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(this, "已重命名为：" + name, Toast.LENGTH_SHORT);
                 })
-                .setNegativeButton("取消", null)
-                .show();
+                .setNegativeButton("取消", null));
     }
 
     /**
@@ -1476,6 +2277,8 @@ public class WebConsoleActivity extends Activity {
         ensureSlotLoaded(idx);
         web = slotWebs[idx];
         if (web != null) sLiveWeb = new WeakReference<>(web);
+        applyWebPanelAlpha(aiPanelAlpha, aiPanelMenuAlpha);   // v7.22: 切槽重注入，覆盖对话/模式槽
+        try { applyRootCorners(aiPanelRadius, aiPanelAlpha); } catch (Throwable ignored) {} // v7.23: 切槽重算本槽独立背景
         for (int i = 0; i < SLOT_COUNT; i++) {
             if (slotContainers[i] != null) slotContainers[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
         }
@@ -1791,6 +2594,10 @@ public class WebConsoleActivity extends Activity {
                 // v4.3: 槽1锁chat/槽2锁device/槽3锁custom——隐藏模式切换入口 +
                 // 精简界面（移除与本槽无关的工具按钮），纯运行时 JS，不改 index.html。
                 injectSlotChrome(view, slotIdx, 0);
+                // v7.08/v7.22: 页面重载后重新注入底板/页面透明 CSS（不改 HTML 文件），
+                // 并对当前 WebView 直接注入一次，保证对话/模式槽首屏即受控
+                applyWebPanelAlpha(aiPanelAlpha, aiPanelMenuAlpha);
+                injectWebAlpha(view);
                 // v4.3: 槽3 恢复用户自定义的显示名到 Web 侧。
                 if (slotIdx == 3) applyCustomSlotNameToWeb(slotLabel(3));
                 // v4.2: 槽2 页面就绪后，经 WebView api() 拉取收藏/历史/快捷指令数据。
@@ -1829,7 +2636,7 @@ public class WebConsoleActivity extends Activity {
             // actions appear to do nothing. Show real native dialogs instead.
             @Override
             public boolean onJsAlert(WebView view, String url, String message, final JsResult result) {
-                new AlertDialog.Builder(WebConsoleActivity.this)
+                showFloatingDialog(new AlertDialog.Builder(WebConsoleActivity.this)
                         .setTitle("提示")
                         .setMessage(message)
                         .setPositiveButton("确定", new DialogInterface.OnClickListener() {
@@ -1837,13 +2644,12 @@ public class WebConsoleActivity extends Activity {
                         })
                         .setOnCancelListener(new DialogInterface.OnCancelListener() {
                             public void onCancel(DialogInterface d) { result.cancel(); }
-                        })
-                        .show();
+                        }));
                 return true;
             }
             @Override
             public boolean onJsConfirm(WebView view, String url, String message, final JsResult result) {
-                new AlertDialog.Builder(WebConsoleActivity.this)
+                showFloatingDialog(new AlertDialog.Builder(WebConsoleActivity.this)
                         .setTitle("确认")
                         .setMessage(message)
                         .setPositiveButton("确定", new DialogInterface.OnClickListener() {
@@ -1854,8 +2660,7 @@ public class WebConsoleActivity extends Activity {
                         })
                         .setOnCancelListener(new DialogInterface.OnCancelListener() {
                             public void onCancel(DialogInterface d) { result.cancel(); }
-                        })
-                        .show();
+                        }));
                 return true;
             }
         });
@@ -1864,6 +2669,29 @@ public class WebConsoleActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_STYLE_IMAGE) {
+            final String key = pendingStyleImageKey;
+            pendingStyleImageKey = null;
+            if (key != null && resultCode == RESULT_OK && data != null && data.getData() != null) {
+                final android.net.Uri uri = data.getData();
+                new Thread(() -> {
+                    boolean isIcon = ru.queuejw.lumetro.components.freeform.StyleImageStore.SEND_ICON.equals(key);
+                    int maxEdge = isIcon
+                            ? ru.queuejw.lumetro.components.freeform.StyleImageStore.MAX_EDGE_ICON
+                            : ru.queuejw.lumetro.components.freeform.StyleImageStore.MAX_EDGE_BACKGROUND;
+                    boolean ok = ru.queuejw.lumetro.components.freeform.StyleImageStore.INSTANCE
+                            .importSync(WebConsoleActivity.this, key, uri, maxEdge);
+                    ui.post(() -> {
+                        applyFloatAppearance();
+                        if (searchPanel != null) searchPanel.applyAppearance();
+                        ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this,
+                                ok ? (isIcon ? "发送按钮图标已压缩并应用" : "DIY 图片已应用") : "图片导入失败",
+                                android.widget.Toast.LENGTH_SHORT);
+                    });
+                }).start();
+            }
+            return;
+        }
         if (requestCode != REQ_PICK_FILE) return;
         ValueCallback<Uri[]> callback = filePathCallback;
         filePathCallback = null;
@@ -1976,8 +2804,8 @@ public class WebConsoleActivity extends Activity {
             ui.post(() -> {
                 try {
                     ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService.startGestureRecord("手动编程");
-                    Toast.makeText(WebConsoleActivity.this, "已开始录制：正常操作手机，点悬浮球结束", Toast.LENGTH_SHORT).show();
-                } catch (Throwable t) { Toast.makeText(WebConsoleActivity.this, "无法开始录制：" + t.getMessage(), Toast.LENGTH_SHORT).show(); }
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已开始录制：正常操作手机，点悬浮球结束", Toast.LENGTH_SHORT);
+                } catch (Throwable t) { ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "无法开始录制：" + t.getMessage(), Toast.LENGTH_SHORT); }
             });
         }
 
@@ -1986,7 +2814,7 @@ public class WebConsoleActivity extends Activity {
         public void toggleGestureRecord() {
             ui.post(() -> {
                 try { ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService.toggleGestureRecord(); }
-                catch (Throwable t) { Toast.makeText(WebConsoleActivity.this, "录制操作失败：" + t.getMessage(), Toast.LENGTH_SHORT).show(); }
+                catch (Throwable t) { ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "录制操作失败：" + t.getMessage(), Toast.LENGTH_SHORT); }
             });
         }
 
@@ -2071,12 +2899,13 @@ public class WebConsoleActivity extends Activity {
         public void openLauncherSettings() {
             ui.post(() -> {
                 try {
+                    collapseFloat();   // v7.13: 设置页层级低于 AI 浮层，主动让出
                     Intent i = new Intent(WebConsoleActivity.this,
                             ru.queuejw.lumetro.components.freeform.WorkbenchSettingsActivity.class);
                     startActivity(i);
                 } catch (Throwable t) {
-                    Toast.makeText(WebConsoleActivity.this, "无法打开设置：" + t.getMessage(),
-                            Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "无法打开设置：" + t.getMessage(),
+                            Toast.LENGTH_SHORT);
                 }
             });
         }
@@ -2113,6 +2942,25 @@ public class WebConsoleActivity extends Activity {
             logD("WebConsole", "cxSlotSid[" + idx + "]=" + (sid == null ? "" : sid));
         }
 
+        /** v7.23: 对话槽(1)/模式槽(3) 侧边栏设置本槽 Web 背景，同步原生底板；alphaPct<0 表示清除。 */
+        @JavascriptInterface
+        public void setSlotWebBg(int slot, String hex, int alphaPct) {
+            if (slot != 1 && slot != 3) return;
+            ui.post(() -> {
+                try {
+                    android.content.SharedPreferences sp = getSharedPreferences(PREFS_WORKBENCH_F, MODE_PRIVATE);
+                    if (alphaPct < 0 || hex == null || !hex.trim().matches("#[0-9a-fA-F]{6}")) {
+                        sp.edit().remove("slot_web_bg_" + slot)
+                                .remove("slot_web_bg_alpha_" + slot).apply();
+                    } else {
+                        sp.edit().putString("slot_web_bg_" + slot, hex.trim())
+                                .putInt("slot_web_bg_alpha_" + slot, Math.max(0, Math.min(100, alphaPct))).apply();
+                    }
+                    applyFloatingWindow();
+                } catch (Throwable ignored) {}
+            });
+        }
+
         // ===== v4.8: 收藏任务（离线完整回放）——由前端整段对话回传，纯本地入库 =====
         @JavascriptInterface
         public void saveTaskReplay(final String title, final String turnsJson) {
@@ -2131,11 +2979,11 @@ public class WebConsoleActivity extends Activity {
                     if (searchPanel != null) searchPanel.renderShortcuts(
                             activeSlot == 0 ? searchPanel.currentFilter() : "");
                     if (id.isEmpty()) {
-                        Toast.makeText(WebConsoleActivity.this, "该任务已收藏，未重复添加", Toast.LENGTH_SHORT).show();
+                        ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "该任务已收藏，未重复添加", Toast.LENGTH_SHORT);
                     } else {
-                        Toast.makeText(WebConsoleActivity.this,
+                        ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this,
                                 "已收藏任务流程（" + TaskReplayStore.getInstance(WebConsoleActivity.this).list().size() + "）",
-                                Toast.LENGTH_SHORT).show();
+                                Toast.LENGTH_SHORT);
                     }
                     logD("WebConsole", "saveTaskReplayFlow id=" + id);
                 } catch (Throwable t) {
@@ -2211,7 +3059,7 @@ public class WebConsoleActivity extends Activity {
             ui.post(() -> {
                 try {
                     TaskReplayStore.getInstance(WebConsoleActivity.this).remove(id);
-                    Toast.makeText(WebConsoleActivity.this, "已删除该历史任务", Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已删除该历史任务", Toast.LENGTH_SHORT);
                     if (slotWebs[2] != null) slotWebs[2].evaluateJavascript(
                             "window.__cxHistoryDirty && window.__cxHistoryDirty()", null);
                 } catch (Throwable t) { logD("WebConsole", "removeArchivedTask failed: " + t.getMessage()); }
@@ -2226,7 +3074,7 @@ public class WebConsoleActivity extends Activity {
                     ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr =
                             TaskReplayStore.getInstance(WebConsoleActivity.this).get(id);
                     if (tr == null) {
-                        Toast.makeText(WebConsoleActivity.this, "任务已不存在", Toast.LENGTH_SHORT).show();
+                        ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "任务已不存在", Toast.LENGTH_SHORT);
                         return;
                     }
                     String title = tr.getTitle();
@@ -2243,7 +3091,7 @@ public class WebConsoleActivity extends Activity {
                                 && id.equals(TaskReplayStore.shortcutId(fb.getValue()))) { exists = true; break; }
                     }
                     if (exists) {
-                        Toast.makeText(WebConsoleActivity.this, "该任务已在快捷栏，请勿重复收藏", Toast.LENGTH_SHORT).show();
+                        ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "该任务已在快捷栏，请勿重复收藏", Toast.LENGTH_SHORT);
                         return;
                     }
                     ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding binding =
@@ -2254,7 +3102,7 @@ public class WebConsoleActivity extends Activity {
                             .getInstance(WebConsoleActivity.this).addFree(binding);
                     String filter = searchPanel == null ? "" : searchPanel.currentFilter();
                     if (searchPanel != null) searchPanel.renderShortcuts(filter);
-                    Toast.makeText(WebConsoleActivity.this, "已收藏至快捷栏：" + title, Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已收藏至快捷栏：" + title, Toast.LENGTH_SHORT);
                 } catch (Throwable t) { logD("WebConsole", "favoriteArchivedTask failed: " + t.getMessage()); }
             });
         }
@@ -2308,7 +3156,7 @@ public class WebConsoleActivity extends Activity {
                             ru.queuejw.lumetro.web.FailedTaskStore.getInstance(WebConsoleActivity.this)
                                     .list().stream().filter(x -> id.equals(x.getId())).findFirst().orElse(null);
                     if (f == null) {
-                        Toast.makeText(WebConsoleActivity.this, "记录已不存在", Toast.LENGTH_SHORT).show();
+                        ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "记录已不存在", Toast.LENGTH_SHORT);
                         return;
                     }
                     StringBuilder sb = new StringBuilder();
@@ -2333,11 +3181,10 @@ public class WebConsoleActivity extends Activity {
                     tv.setTextSize(13);
                     tv.setPadding(28, 20, 28, 20);
                     sv.addView(tv);
-                    new AlertDialog.Builder(WebConsoleActivity.this)
+                    showFloatingDialog(new AlertDialog.Builder(WebConsoleActivity.this)
                             .setTitle("失败任务详情")
                             .setView(sv)
-                            .setPositiveButton("关闭", null)
-                            .show();
+                            .setPositiveButton("关闭", null));
                 } catch (Throwable t) {
                     logD("WebConsole", "showFailedTask failed: " + t.getMessage());
                 }
@@ -2349,7 +3196,7 @@ public class WebConsoleActivity extends Activity {
             ui.post(() -> {
                 try {
                     ru.queuejw.lumetro.web.FailedTaskStore.getInstance(WebConsoleActivity.this).remove(id);
-                    Toast.makeText(WebConsoleActivity.this, "已删除该失败记录", Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已删除该失败记录", Toast.LENGTH_SHORT);
                     refreshFailPanel();
                 } catch (Throwable t) { logD("WebConsole", "removeFailedTask failed: " + t.getMessage()); }
             });
@@ -2360,7 +3207,7 @@ public class WebConsoleActivity extends Activity {
             ui.post(() -> {
                 try {
                     ru.queuejw.lumetro.web.FailedTaskStore.getInstance(WebConsoleActivity.this).clear();
-                    Toast.makeText(WebConsoleActivity.this, "失败记录已清空", Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "失败记录已清空", Toast.LENGTH_SHORT);
                     refreshFailPanel();
                 } catch (Throwable t) { logD("WebConsole", "clearFailedTasks failed: " + t.getMessage()); }
             });
@@ -2381,7 +3228,7 @@ public class WebConsoleActivity extends Activity {
             try {
                 getSharedPreferences(PREFS_AI, MODE_PRIVATE).edit().putBoolean(KEY_DEBUG_RECORD, enabled).apply();
                 writeDebugRecordFile(enabled);
-                Toast.makeText(WebConsoleActivity.this, enabled ? "调试记录已开启" : "调试记录已关闭（不再写入往返/备份）", Toast.LENGTH_SHORT).show();
+                ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, enabled ? "调试记录已开启" : "调试记录已关闭（不再写入往返/备份）", Toast.LENGTH_SHORT);
             } catch (Throwable t) { logD("WebConsole", "setDebugRecord failed: " + t.getMessage()); }
         }
 
@@ -2397,9 +3244,9 @@ public class WebConsoleActivity extends Activity {
         public void setDiagFull(final boolean enabled) {
             try {
                 getSharedPreferences(PREFS_AI, MODE_PRIVATE).edit().putBoolean(KEY_DIAG_FULL, enabled).apply();
-                Toast.makeText(WebConsoleActivity.this,
+                ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this,
                         enabled ? "诊断完整反馈已开启：导出包将含未截断的对话原文" : "诊断完整反馈已关闭：导出包恢复摘要模式",
-                        Toast.LENGTH_SHORT).show();
+                        Toast.LENGTH_SHORT);
             } catch (Throwable t) { logD("WebConsole", "setDiagFull failed: " + t.getMessage()); }
         }
 
@@ -2431,9 +3278,9 @@ public class WebConsoleActivity extends Activity {
             try {
                 File f = searchExpFile();
                 boolean ok = !f.exists() || f.delete();
-                Toast.makeText(WebConsoleActivity.this,
+                ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this,
                         ok ? "任务经验已清空，下次任务重新开始积累" : "清空失败",
-                        Toast.LENGTH_SHORT).show();
+                        Toast.LENGTH_SHORT);
                 return ok;
             } catch (Throwable t) {
                 logD("WebConsole", "clearSearchExp failed: " + t.getMessage());
@@ -2470,7 +3317,7 @@ public class WebConsoleActivity extends Activity {
                         if (js != null) for (File f : js) { if (f.delete()) n++; }
                     }
                 } catch (Throwable ignored) {}
-                try { Toast.makeText(WebConsoleActivity.this, "已清空调试数据（" + n + " 项）", Toast.LENGTH_SHORT).show(); }
+                try { ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已清空调试数据（" + n + " 项）", Toast.LENGTH_SHORT); }
                 catch (Throwable ignored) {}
                 refreshFailPanel();
             });
@@ -2544,7 +3391,7 @@ public class WebConsoleActivity extends Activity {
                 if (android.os.Build.VERSION.SDK_INT < 23) return;
                 android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
                 if (pm.isIgnoringBatteryOptimizations(getPackageName())) {
-                    Toast.makeText(WebConsoleActivity.this, "已忽略电池优化", Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已忽略电池优化", Toast.LENGTH_SHORT);
                     return;
                 }
                 try {
@@ -2552,7 +3399,7 @@ public class WebConsoleActivity extends Activity {
                     i.setData(Uri.parse("package:" + getPackageName()));
                     startActivity(i);
                 } catch (Exception e) {
-                    Toast.makeText(WebConsoleActivity.this, "无法打开设置，请手动关闭本应用的电池优化", Toast.LENGTH_LONG).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "无法打开设置，请手动关闭本应用的电池优化", Toast.LENGTH_LONG);
                 }
             });
         }
@@ -3074,7 +3921,7 @@ public class WebConsoleActivity extends Activity {
         String scheme = u.getScheme();
         if ((!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
                 || u.getHost() == null || u.getHost().isEmpty()) {
-            Toast.makeText(this, "地址无效，需要 http:// 或 https:// 开头", Toast.LENGTH_SHORT).show();
+            ru.queuejw.lumetro.utils.FloatToast.show(this, "地址无效，需要 http:// 或 https:// 开头", Toast.LENGTH_SHORT);
             return;
         }
         backendHost = u.getHost();
@@ -3089,13 +3936,12 @@ public class WebConsoleActivity extends Activity {
         input.setHint(DEFAULT_BACKEND + "?cxkey=...");
         input.setText(configuredUrl());
         input.setSelection(input.getText().length());
-        new AlertDialog.Builder(this)
+        showFloatingDialog(new AlertDialog.Builder(this)
                 .setTitle("CodexWeb 后端地址")
                 .setMessage("填写已运行的 CodexWeb 地址。可带 ?cxkey= 或 ?token= 凭证；不带则在网页里输入 PIN。")
                 .setView(input)
                 .setPositiveButton("保存并打开", (d, w) -> rememberBackend(input.getText().toString().trim()))
-                .setNegativeButton("取消", null)
-                .show();
+                .setNegativeButton("取消", null));
     }
 
     /** 隐藏日志里的凭证参数，避免 cxkey/token 落到控制台或截图里。 */
@@ -3277,19 +4123,19 @@ public class WebConsoleActivity extends Activity {
                 pendingPrefill = null;
                 prefillNewSession = false;
                 logD("WebConsole", "AIbtn bridge sent ok len=" + text.length());
-                Toast.makeText(WebConsoleActivity.this, "已在新会话发送", Toast.LENGTH_SHORT).show();
+                ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已在新会话发送", Toast.LENGTH_SHORT);
             } else if ("err".equals(v)) {
                 pendingPrefill = null;
                 prefillNewSession = false;
                 logD("WebConsole", "AIbtn bridge send err len=" + text.length());
-                Toast.makeText(WebConsoleActivity.this, "发送失败，请在对话页重试", Toast.LENGTH_SHORT).show();
+                ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "发送失败，请在对话页重试", Toast.LENGTH_SHORT);
             } else if (attempt < 120) {
                 if (attempt % 12 == 0) logD("WebConsole", "AIbtn bridge poll=" + attempt + " state=" + v);
                 ui.postDelayed(() -> pollAiBtnState(text, attempt + 1), 250);
             } else {
                 pendingPrefill = null;
                 prefillNewSession = false;
-                Toast.makeText(WebConsoleActivity.this, "对话页处理中，请稍后查看", Toast.LENGTH_LONG).show();
+                ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "对话页处理中，请稍后查看", Toast.LENGTH_LONG);
             }
         });
     }
@@ -3340,15 +4186,15 @@ public class WebConsoleActivity extends Activity {
                 logD("WebConsole", "injectPrefill sent len=" + text.length());
             } else if ("err".equals(v)) {
                 pendingPrefill = null;
-                ui.post(() -> Toast.makeText(WebConsoleActivity.this,
-                        "发送失败，请在对话页重试", Toast.LENGTH_SHORT).show());
+                ui.post(() -> ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this,
+                        "发送失败，请在对话页重试", Toast.LENGTH_SHORT));
             } else if (attempt < 80) {
                 // 最多 80×250ms=20s，覆盖 proot 后端冷启动 + 会话绑定 + 上一任务收尾
                 ui.postDelayed(() -> injectPrefill(view, attempt + 1), 250);
             } else {
                 pendingPrefill = null;
-                ui.post(() -> Toast.makeText(WebConsoleActivity.this,
-                        "对话页尚未就绪，已打开 AI 对话，请手动发送", Toast.LENGTH_LONG).show());
+                ui.post(() -> ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this,
+                        "对话页尚未就绪，已打开 AI 对话，请手动发送", Toast.LENGTH_LONG));
             }
         });
     }
@@ -3385,7 +4231,10 @@ public class WebConsoleActivity extends Activity {
         showingConsole = true;
         // v4.7: 进控制台→本机搜索不在前台→清空输入框。
         clearSearchWhenBackground();
-        if (consoleView != null) consoleView.setVisibility(View.VISIBLE);
+        if (consoleView != null) {
+            consoleView.setVisibility(View.VISIBLE);
+            applyNativeMenuAlpha(aiPanelMenuAlpha);   // v7.14: 每次进控制台刷新透明度，防设置页改动后未同步
+        }
         if (web != null) web.setVisibility(View.GONE);
         // v6.21: 挂上后端日志 sink —— setLogSink 立即回放已缓存的 tail（boot 进度/
         // proot 输出/各阶段），此后每行后端日志实时追加到"运行日志"区。解决了此前
@@ -3489,7 +4338,7 @@ public class WebConsoleActivity extends Activity {
         ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr =
                 ru.queuejw.lumetro.web.TaskReplayStore.getInstance(this).get(id);
         if (tr == null) {
-            Toast.makeText(this, "收藏任务已不存在", Toast.LENGTH_SHORT).show();
+            ru.queuejw.lumetro.utils.FloatToast.show(this, "收藏任务已不存在", Toast.LENGTH_SHORT);
             return;
         }
         showTaskReplayData(tr.getTitle(), tr.getTurnsJson(), tr.getStepsJson());
@@ -3552,7 +4401,7 @@ public class WebConsoleActivity extends Activity {
         if (stepCount > 0) {
             dlg.setPositiveButton("▶ 真实执行流程", (d, w) -> executeReplayFlow(stepsJson, title));
         }
-        dlg.show();
+        showFloatingDialog(dlg);
     }
 
     /** v5.1: 真实执行回放流程——把编排的确定性步骤经原生白名单执行器逐步执行。
@@ -3564,11 +4413,11 @@ public class WebConsoleActivity extends Activity {
         final ru.queuejw.lumetro.web.FlowSpec spec =
                 ru.queuejw.lumetro.web.FlowCodec.decode(stepsJson);
         if (spec.getSteps().isEmpty()) {
-            Toast.makeText(this, "无可执行步骤", Toast.LENGTH_SHORT).show();
+            ru.queuejw.lumetro.utils.FloatToast.show(this, "无可执行步骤", Toast.LENGTH_SHORT);
             return;
         }
         final int totalSteps = spec.getSteps().size();
-        Toast.makeText(this, "开始真实执行 · " + totalSteps + " 步", Toast.LENGTH_SHORT).show();
+        ru.queuejw.lumetro.utils.FloatToast.show(this, "开始真实执行 · " + totalSteps + " 步", Toast.LENGTH_SHORT);
         // v6.57: 推送 start 让工作台 AiLogOverlay 显示"运行中"指示器（纯状态，零 token/不碰缓存）。
         AiConsoleClient.INSTANCE.pushWebLog("start", "本地回放", title + " · " + totalSteps + " 步");
         new Thread(() -> {
@@ -3603,9 +4452,9 @@ public class WebConsoleActivity extends Activity {
                     if (wasCancelled) tail = " · 已由用户打断";
                     else if (fBreak >= 0) tail = " · 断点停在第 " + (fBreak + 1) + " 步（可在微调里改失败策略）";
                     else tail = "";
-                    Toast.makeText(WebConsoleActivity.this,
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this,
                             "流程执行完成 · 成功 " + fOk + " / 失败 " + fFail + tail,
-                            Toast.LENGTH_LONG).show();
+                            Toast.LENGTH_LONG);
                 });
             } finally {
                 activeReplayRunner = null; // v6.57: 结束清理，避免幽灵引用
@@ -3619,7 +4468,7 @@ public class WebConsoleActivity extends Activity {
     private void executeTaskFlowById(String id) {
         ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr =
                 ru.queuejw.lumetro.web.TaskReplayStore.getInstance(this).get(id);
-        if (tr == null) { Toast.makeText(this, "任务已不存在", Toast.LENGTH_SHORT).show(); return; }
+        if (tr == null) { ru.queuejw.lumetro.utils.FloatToast.show(this, "任务已不存在", Toast.LENGTH_SHORT); return; }
         String steps = tr.getStepsJson();
         int n = 0;
         try { n = new JSONArray(steps).length(); } catch (Throwable ignored) {}
@@ -3631,7 +4480,7 @@ public class WebConsoleActivity extends Activity {
     private void showTaskReview(final String id) {
         final ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr =
                 ru.queuejw.lumetro.web.TaskReplayStore.getInstance(this).get(id);
-        if (tr == null) { Toast.makeText(this, "任务已不存在", Toast.LENGTH_SHORT).show(); return; }
+        if (tr == null) { ru.queuejw.lumetro.utils.FloatToast.show(this, "任务已不存在", Toast.LENGTH_SHORT); return; }
         final String finalId = id;
         final ScrollView sv = new ScrollView(this);
         final LinearLayout box = new LinearLayout(this);
@@ -3664,7 +4513,7 @@ public class WebConsoleActivity extends Activity {
         } catch (Throwable ignored) {}
 
         sv.addView(box);
-        new android.app.AlertDialog.Builder(this)
+        showFloatingDialog(new android.app.AlertDialog.Builder(this)
                 .setTitle("流程审查 · " + tr.getTitle())
                 .setView(sv)
                 .setPositiveButton("保存流程", (d, w) -> {
@@ -3689,7 +4538,7 @@ public class WebConsoleActivity extends Activity {
                     }
                     ru.queuejw.lumetro.web.TaskReplayStore.getInstance(WebConsoleActivity.this)
                             .updateSteps(finalId, out.toString());
-                    Toast.makeText(WebConsoleActivity.this, "已保存 " + out.length() + " 步流程", Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已保存 " + out.length() + " 步流程", Toast.LENGTH_SHORT);
                 })
                 .setNeutralButton("▶ 保存并执行", (d, w) -> {
                     // 复用保存逻辑后直接执行最新流程
@@ -3715,8 +4564,7 @@ public class WebConsoleActivity extends Activity {
                             .updateSteps(finalId, out.toString());
                     executeReplayFlow(out.toString(), tr.getTitle());
                 })
-                .setNegativeButton("取消", null)
-                .show();
+                .setNegativeButton("取消", null));
     }
 
     /** v6.8: 快捷任务专属微调——直接编辑快捷自身烘焙的步骤（删步骤/改等待/排序/一键加速）。
@@ -3730,7 +4578,7 @@ public class WebConsoleActivity extends Activity {
             for (ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b : kb.listFree()) {
                 if (key.equals(b.getId())) { found = b; break; }
             }
-            if (found == null) { Toast.makeText(this, "快捷已不存在", Toast.LENGTH_SHORT).show(); return; }
+            if (found == null) { ru.queuejw.lumetro.utils.FloatToast.show(this, "快捷已不存在", Toast.LENGTH_SHORT); return; }
             value = found.getValue();
         } else {
             value = kb.getBinding(key).getValue();
@@ -3744,7 +4592,7 @@ public class WebConsoleActivity extends Activity {
         } else {
             ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr =
                     ru.queuejw.lumetro.web.TaskReplayStore.getInstance(this).get(value);
-            if (tr == null) { Toast.makeText(this, "任务数据不存在，无法微调", Toast.LENGTH_SHORT).show(); return; }
+            if (tr == null) { ru.queuejw.lumetro.utils.FloatToast.show(this, "任务数据不存在，无法微调", Toast.LENGTH_SHORT); return; }
             stepsJson = tr.getStepsJson();
         }
 
@@ -3785,7 +4633,7 @@ public class WebConsoleActivity extends Activity {
                 long ms = parseWaitMs(g.getText().toString());
                 if (ms > 0) { g.setText(String.valueOf(Math.max(50L, ms / 2))); n++; }
             }
-            Toast.makeText(WebConsoleActivity.this, "已将 " + n + " 个等待步骤减半", Toast.LENGTH_SHORT).show();
+            ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已将 " + n + " 个等待步骤减半", Toast.LENGTH_SHORT);
         });
         box.addView(halveBtn);
 
@@ -3803,7 +4651,7 @@ public class WebConsoleActivity extends Activity {
         } catch (Throwable ignored) {}
 
         sv.addView(box);
-        new android.app.AlertDialog.Builder(this)
+        showFloatingDialog(new android.app.AlertDialog.Builder(this)
                 .setTitle("⚡ 微调流程 · " + (baked != null ? baked.getTitle() : ""))
                 .setView(sv)
                 .setPositiveButton("保存流程", (d, w) -> {
@@ -3811,15 +4659,14 @@ public class WebConsoleActivity extends Activity {
                     if (saveShortcutTuneValue(key, free, steps)) {
                         int cnt = 0;
                         try { cnt = new JSONArray(steps).length(); } catch (Throwable ignored) {}
-                        Toast.makeText(WebConsoleActivity.this, "已保存 " + cnt + " 步到快捷", Toast.LENGTH_SHORT).show();
+                        ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已保存 " + cnt + " 步到快捷", Toast.LENGTH_SHORT);
                     }
                 })
                 .setNeutralButton("▶ 保存并执行", (d, w) -> {
                     String steps = collectTuneSteps(stepsBox);
                     if (saveShortcutTuneValue(key, free, steps)) executeReplayFlow(steps, baked != null ? baked.getTitle() : "微调流程");
                 })
-                .setNegativeButton("取消", null)
-                .show();
+                .setNegativeButton("取消", null));
     }
 
     /** v6.8: 微调编辑器单行——动作/参数/标签可编辑 + ↑↓ 排序 + ✕ 删除。wait 步骤参数=毫秒。 */
@@ -4036,7 +4883,7 @@ public class WebConsoleActivity extends Activity {
             if (searchPanel != null) searchPanel.renderShortcuts();
             return true;
         } catch (Throwable t) {
-            Toast.makeText(this, "保存失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+            ru.queuejw.lumetro.utils.FloatToast.show(this, "保存失败：" + t.getMessage(), Toast.LENGTH_SHORT);
             return false;
         }
     }
@@ -4048,7 +4895,7 @@ public class WebConsoleActivity extends Activity {
         et.setSelection(et.getText().length());
         et.setSingleLine(true);
         et.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15);
-        new android.app.AlertDialog.Builder(this)
+        showFloatingDialog(new android.app.AlertDialog.Builder(this)
                 .setTitle("重命名历史任务")
                 .setView(et)
                 .setPositiveButton("确定", (d, w) -> {
@@ -4056,14 +4903,13 @@ public class WebConsoleActivity extends Activity {
                     if (v.isEmpty()) return;
                     try {
                         TaskReplayStore.getInstance(WebConsoleActivity.this).rename(id, v);
-                        Toast.makeText(WebConsoleActivity.this, "已重命名", Toast.LENGTH_SHORT).show();
+                        ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已重命名", Toast.LENGTH_SHORT);
                         // 通知前端历史面板刷新（同步桥会重新读取库）
                         if (slotWebs[2] != null) slotWebs[2].evaluateJavascript(
                                 "window.__cxHistoryDirty && window.__cxHistoryDirty()", null);
                     } catch (Throwable t) { logD("WebConsole", "showArchiveRename failed: " + t.getMessage()); }
                 })
-                .setNegativeButton("取消", null)
-                .show();
+                .setNegativeButton("取消", null));
     }
 
     /** v5.2: 流程审查的单行——5 个输入框（动作/参数/标签/类型/等待ms）+ 删除本行。 */
@@ -4195,6 +5041,23 @@ public class WebConsoleActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        // v7.16: 「多余的类空白主页」根治——浮层模式的透明空壳 Activity 一旦被系统
+        // 带回前台（最近任务 / 显式 MAIN intent / 设置页返回），就会挡住真正的
+        // MainActivity 空白主页且吃掉主页手势；这里无条件让它退回后台，只保留
+        // 独立 2038 浮层窗口在前台。EXTRA_OPEN_CONSOLE 全屏控制台分支不受影响。
+        boolean openConsole = getIntent() != null
+                && getIntent().getBooleanExtra(EXTRA_OPEN_CONSOLE, false);
+        try {
+            if (aiFloatShown && !openConsole) {
+                ui.post(this::enterFloatMode);
+                ui.post(this::applyFloatAppearance);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
         // v6.93 浮层模式：Activity 退后台是常态（浮层仍在前台显示），
@@ -4232,6 +5095,12 @@ public class WebConsoleActivity extends Activity {
                     aiFloatRoot.getViewTreeObserver().removeOnGlobalLayoutListener(aiImeLayoutListener);
                     aiImeLayoutListener = null;
                 }
+                if (aiBlurEnabledListener != null) {
+                    try { aiWm.removeCrossWindowBlurEnabledListener(aiBlurEnabledListener); } catch (Throwable ignored) {}
+                    aiBlurEnabledListener = null;
+                    aiBlurListenerInstalled = false;
+                }
+                if (aiBlurView != null) aiWm.removeView(aiBlurView);
                 aiWm.removeView(aiFloatRoot);
             } catch (Throwable ignored) {}
             aiFloatShown = false;
@@ -4299,8 +5168,110 @@ public class WebConsoleActivity extends Activity {
         return a != null && a.aiFloatShown;
     }
 
+    /** v7.10: 浮层内长按菜单/文本选择菜单是否正开着——期间放行返回键与点窗外，
+     *  让菜单自己关掉，而不是把整个 AI 浮层连带收起。 */
+    public static boolean isFloatAttachedMenuActive() {
+        try {
+            ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService svc =
+                    ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService.getInstance();
+            return svc != null && svc.isFloatAttachedMenuActive();
+        } catch (Throwable t) { return false; }
+    }
+
+    /** v7.04: 仅在浮层显示时收起，绝不触发 moveTaskToBack（供手机控制/新浮窗等动作调用）。 */
+    public static void collapseFloatIfShown() {
+        WebConsoleActivity a = sInstance.get();
+        if (a == null || !a.aiFloatShown) return;
+        try { a.collapseAiFloat(); } catch (Throwable t) { logD(TAG_AI_FLOAT, "collapseFloatIfShown err=" + t); }
+    }
+
+    /** v7.11: 浮层返回键统一入口（浮层根容器 / Activity / 无障碍服务三处共用，350ms 去重）。
+     *  优先级：原生次级层（抽屉/非默认 tab/历史折叠）→ WebView 次级页面与模态 → WebView 历史 → 收浮层。 */
+    public static void handleFloatBack() {
+        WebConsoleActivity a = sInstance.get();
+        if (a == null || !a.aiFloatShown) return;
+        long now = System.currentTimeMillis();
+        if (now - sLastFloatBackAt < 350L) return;
+        sLastFloatBackAt = now;
+        try { a.handleFloatBackInternal(); }
+        catch (Throwable t) { logD(TAG_AI_FLOAT, "handleFloatBack err=" + t); }
+    }
+
+    private void handleFloatBackInternal() {
+        // 1) 原生面板次级层（抽屉 / 非「快捷」tab / 展开的历史区）逐级返回
+        if (searchPanel != null && searchPanel.onBack()) {
+            logD(TAG_AI_FLOAT, "back consumed by native panel");
+            return;
+        }
+        // 2) 当前可见的 WebView 次级页面/模态层
+        WebView active = null;
+        if (web != null && web.getVisibility() == android.view.View.VISIBLE) active = web;
+        if (active == null) {
+            for (WebView w : slotWebs) {
+                if (w != null && w.getVisibility() == android.view.View.VISIBLE) { active = w; break; }
+            }
+        }
+        if (active == null) {
+            logD(TAG_AI_FLOAT, "back -> collapse (no active web)");
+            collapseAiFloat();
+            return;
+        }
+        final WebView target = active;
+        final boolean[] done = {false};
+        Runnable doCollapse = () -> {
+            if (!aiFloatShown) return;
+            try {
+                if (target.canGoBack()) { target.goBack(); logD(TAG_AI_FLOAT, "back -> web.goBack"); }
+                else { logD(TAG_AI_FLOAT, "back -> collapse (no secondary layer)"); collapseAiFloat(); }
+            } catch (Throwable t) { collapseAiFloat(); }
+        };
+        Runnable fallback = () -> {
+            if (done[0]) return;
+            done[0] = true;
+            doCollapse.run();
+        };
+        ui.postDelayed(fallback, 350L);
+        String js = "(function(){"
+                + "var m=document.querySelector('.modalMask.show');"
+                + "if(m){var x=m.querySelector('[data-close],.modalHead .iconBtn,#bxCfgX,.modal-head .iconBtn');"
+                + "if(x){x.click();}else{m.classList.remove('show');}"
+                + "document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',bubbles:true}));return 'closed';}"
+                + "var s=document.getElementById('searchOverlay');"
+                + "if(s&&s.classList.contains('show')){s.classList.remove('show');return 'closed';}"
+                + "var sp=document.querySelector('.searchPanel.show');"
+                + "if(sp){sp.classList.remove('show');return 'closed';}"
+                + "return 'none';})();";
+        try {
+            target.evaluateJavascript(js, value -> {
+                ui.removeCallbacks(fallback);
+                if (done[0]) return;
+                done[0] = true;
+                String r = value == null ? "" : value.replace("\"", "");
+                if ("closed".equals(r)) {
+                    logD(TAG_AI_FLOAT, "back consumed by web secondary layer");
+                } else {
+                    doCollapse.run();
+                }
+            });
+        } catch (Throwable t) {
+            ui.removeCallbacks(fallback);
+            if (!done[0]) { done[0] = true; collapseAiFloat(); }
+        }
+    }
+
+
     @Override
     public void onBackPressed() {
+        // v7.10: 浮层内长按菜单开着时放行，让菜单先关闭
+        if (isFloatAttachedMenuActive()) {
+            super.onBackPressed();
+            return;
+        }
+        // v7.11: 浮层返回键先消费窗内次级层，无次级层才收浮层
+        if (aiFloatShown) {
+            handleFloatBack();
+            return;
+        }
         // 控制台可见时：返回先回对话（WebView 已加载过），否则退出。
         if (showingConsole) {
             if (web != null && web.getUrl() != null && !web.getUrl().equals("about:blank")) {
@@ -4362,6 +5333,12 @@ public class WebConsoleActivity extends Activity {
                 revealWeb();
                 focusPromptAndShowKeyboard(0);
             }
+        }
+        // v7.16: 显式 MAIN intent 重新拉起本 singleTask 实例时，空壳窗口会短暂回到前台
+        // 形成「和空白主页一样的页面」；立刻退回后台，只让独立浮层留在前台。
+        if (aiFloatShown && !showingConsole
+                && !intent.getBooleanExtra(EXTRA_OPEN_CONSOLE, false)) {
+            enterFloatMode();
         }
     }
 
@@ -4459,7 +5436,13 @@ public class WebConsoleActivity extends Activity {
                     if (activeSlot != gotoSlot) switchSlot(gotoSlot);
                     if (gotoSlot == 0 && searchPanel != null) {
                         searchPanel.clearInput();
-                        if (!showingConsole) focusActiveSlotInput();
+                        // v7.02: 冷启动呼出浮层同样无条件复位搜索页 + 强制聚焦光标弹键盘，
+                        // 与就地 summonFloat(0) 语义一致（带重试，防浮层窗口焦点未稳）。
+                        final EditText e0 = searchPanel.input();
+                        ui.postDelayed(() -> {
+                            if (aiFloatShown) focusAndForceImeFloat(e0, 0);
+                            else { e0.requestFocus(); showKeyboardFor(e0); }
+                        }, 140);
                     }
                     logD("WebConsole", "goto slot via home key -> " + gotoSlot);
                 } catch (Throwable t) {

@@ -33,7 +33,7 @@ class ClipboardContentActivity : Activity() {
         handled = true
         val service = SidebarAccessibilityService.getInstance()
         if (service == null) {
-            Toast.makeText(this, "请先开启无障碍服务", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(this, "请先开启无障碍服务", Toast.LENGTH_SHORT)
             finish()
             overridePendingTransition(0, 0)
             return
@@ -51,7 +51,7 @@ class ClipboardContentActivity : Activity() {
                 } else {
                     "剪贴板中没有可处理的文字或图片"
                 }
-                Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(this, message, Toast.LENGTH_SHORT)
             }
         }
         finish()

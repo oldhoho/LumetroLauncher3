@@ -1558,6 +1558,48 @@ function applyTheme(){
 }
 applyTheme();
 
+/* v7.23: 本槽 Web 背景独立设置（颜色 + 不透明度），只作用于本槽，不依赖原生全局 CSS 注入。 */
+const SLOT_BG_KEY = 'cx.slotBg.normal';
+const SLOT_BG_IDX = 3;
+function slotBgCurrent(){
+  try{
+    const v=JSON.parse(localStorage.getItem(SLOT_BG_KEY)||"null");
+    if(v && typeof v.color==="string" && /^#[0-9a-fA-F]{6}$/.test(v.color))
+      return {color:v.color, alpha:Math.min(100,Math.max(0,Number(v.alpha)||0))};
+  }catch(e){}
+  return null;
+}
+function slotBgSave(o){
+  try{ if(o) localStorage.setItem(SLOT_BG_KEY,JSON.stringify(o)); else localStorage.removeItem(SLOT_BG_KEY); }catch(e){}
+  applySlotBg();
+}
+function applySlotBg(){
+  const cfg=slotBgCurrent();
+  const st=document.getElementById("cx-slot-bg");
+  if(!cfg){
+    if(st) st.remove();
+    try{ if(window.CXNative && CXNative.setSlotWebBg) CXNative.setSlotWebBg(SLOT_BG_IDX,"",-1); }catch(e){}
+    return;
+  }
+  const el=st||document.createElement("style");
+  el.id="cx-slot-bg";
+  if(!st) document.head.appendChild(el);
+  const r=parseInt(cfg.color.slice(1,3),16),g=parseInt(cfg.color.slice(3,5),16),b=parseInt(cfg.color.slice(5,7),16);
+  const bg="rgba("+r+","+g+","+b+","+(cfg.alpha/100).toFixed(3)+")";
+  el.textContent=
+    'html,body,.frame,.main,.view,.composerWrap,.topBar,#view-boxweb,'+
+    '#view-chat,#view-boxchat,.pageView,.toolPage,.toolInner,.guide,.chatWrap,.msgList'+
+    '{background:transparent!important;}'+
+    +'.sider,.searchPanel.show,.modalMask.show .modal{background:transparent!important;}'+
+    ':root,body[data-theme="dark"]{'+
+    '--bg:'+bg+'!important;--sider-fill:'+bg+'!important;--layer2:'+bg+'!important;'+
+    '--layer3:'+bg+'!important;--input:'+bg+'!important;--code-bg:'+bg+'!important;'+
+    '--bubble:'+bg+'!important;--skeleton:'+bg+'!important;--login-input:'+bg+'!important;'+
+    '--code-banner:'+bg+'!important;--ghost-active-fill:'+bg+'!important;}';
+  try{ if(window.CXNative && CXNative.setSlotWebBg) CXNative.setSlotWebBg(SLOT_BG_IDX,cfg.color,cfg.alpha); }catch(e){}
+}
+applySlotBg();
+
 function toast(msg){
   const t = $("toast"); t.textContent = msg; t.classList.add("show");
   clearTimeout(toast._t); toast._t = setTimeout(()=>t.classList.remove("show"), 2600);
@@ -5331,6 +5373,37 @@ async function renderSettings(){
     b.onclick=()=>{ theme=b.dataset.v; localStorage.setItem("cx.theme",theme); applyTheme();
       a.querySelectorAll("#themeSeg button").forEach(x=>x.classList.toggle("on",x===b)); };
   });
+  // v7.23: 本槽 Web 背景（颜色 + 不透明度），与全局窗口透明度互相独立
+  const curBg=slotBgCurrent()||{color:"#151517",alpha:80};
+  const swatches=["#151517","#000000","#FFFFFF","#1E1E20","#26262A","#0F172A","#18181B","#2C2C2E"];
+  const swatchHtml=swatches.map(c=>'<button type="button" data-c="'+c+'" style="flex:0 0 32px;min-width:32px;height:32px;padding:0;border-radius:8px;border:2px solid '+(curBg.color.toLowerCase()===c.toLowerCase()?"var(--brand)":"var(--border-l2)")+';background:'+c+';color:'+(c==="#FFFFFF"?"#333":"#fff")+';font-size:11px;font-weight:700">'+(c==="#FFFFFF"?"白":"■")+'</button>').join("");
+  const bgCard=setCard("本槽背景","i-moon",
+    "仅作用于当前槽的 Web 页面，与全局窗口透明度互不干扰；文字前景保持不透明。",
+    '<div class="seg" id="slotBgSwatches" style="flex-wrap:wrap">'+swatchHtml+'</div>'+
+    '<div class="rowBtns" style="align-items:center">'+
+      '<span style="font-size:12px;color:var(--label-2)">自定义色</span>'+
+      '<input type="color" id="slotBgColor" value="'+esc(curBg.color)+'" style="width:44px;height:30px;padding:0;border:0;background:none">'+
+      '<span style="font-size:12px;color:var(--label-2)">不透明度</span>'+
+      '<input type="range" id="slotBgAlpha" min="0" max="100" value="'+curBg.alpha+'" style="flex:1;min-width:110px;max-width:220px">'+
+      '<span id="slotBgAlphaVal" style="font-size:12px;color:var(--label-2);min-width:38px">'+curBg.alpha+'%</span>'+
+    '</div>'+
+    '<div class="rowBtns"><button class="btn primary" id="slotBgApply">应用本槽背景</button><button class="btn" id="slotBgReset">跟随全局</button></div>');
+  const bgColorEl=bgCard.querySelector("#slotBgColor"), bgAlphaEl=bgCard.querySelector("#slotBgAlpha");
+  function setSwatchActive(hex){
+    bgCard.querySelectorAll("#slotBgSwatches button").forEach(b=>{
+      b.style.borderColor=(b.dataset.c.toLowerCase()===hex.toLowerCase()?"var(--brand)":"var(--border-l2)");
+    });
+  }
+  bgCard.querySelectorAll("#slotBgSwatches button").forEach(b=>{
+    b.onclick=()=>{ bgColorEl.value=b.dataset.c; setSwatchActive(b.dataset.c); slotBgSave({color:b.dataset.c,alpha:Number(bgAlphaEl.value)}); };
+  });
+  bgColorEl.oninput=()=>{ setSwatchActive(bgColorEl.value); slotBgSave({color:bgColorEl.value,alpha:Number(bgAlphaEl.value)}); };
+  bgAlphaEl.oninput=()=>{ bgCard.querySelector("#slotBgAlphaVal").textContent=bgAlphaEl.value+"%";
+    slotBgSave({color:bgColorEl.value,alpha:Number(bgAlphaEl.value)}); };
+  bgCard.querySelector("#slotBgApply").onclick=()=>{
+    slotBgSave({color:bgColorEl.value,alpha:Number(bgAlphaEl.value)}); toast("已应用本槽背景"); };
+  bgCard.querySelector("#slotBgReset").onclick=()=>{
+    slotBgSave(null); toast("本槽背景已恢复跟随全局"); };
   // 模型
   const m=setCard("模型与 API","i-logo","默认以 <b>DeepSeek</b> 为范本（OpenAI 兼容接口）。凭证写入 guest 的 <code>auth.json</code>，config 使用非保留 provider ID <code>codex-web</code>。",
     '<div class="providerRow"><span class="injectLabel">服务商预设</span>'+

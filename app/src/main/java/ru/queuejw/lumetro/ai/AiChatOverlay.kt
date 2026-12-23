@@ -402,7 +402,7 @@ class AiChatOverlay(
                 dismissKeyboard()
                 isEnabled = false // 防连点；后端 stop 是幂等的，但 UI 先锁定更清楚
                 AiConsoleClient.stopJob { ok, msg ->
-                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, msg, Toast.LENGTH_SHORT)
                     isEnabled = true
                     refreshFeatures()
                 }
@@ -467,7 +467,7 @@ class AiChatOverlay(
             setOnClickListener {
                 dismissKeyboard()
                 if (onPickFile != null) onPickFile.invoke()
-                else Toast.makeText(context, "请在会话页使用添加文件", Toast.LENGTH_SHORT).show()
+                else ru.queuejw.lumetro.utils.FloatToast.show(context, "请在会话页使用添加文件", Toast.LENGTH_SHORT)
             }
         }
         featureView = TextView(context).apply {
@@ -598,7 +598,7 @@ class AiChatOverlay(
             setOnClickListener {
                 dismissKeyboard()
                 if (onPickFile != null) onPickFile.invoke()
-                else Toast.makeText(context, "请在会话页使用添加文件", Toast.LENGTH_SHORT).show()
+                else ru.queuejw.lumetro.utils.FloatToast.show(context, "请在会话页使用添加文件", Toast.LENGTH_SHORT)
             }
         }
         inputRow.addView(attachBtn)
@@ -649,7 +649,7 @@ class AiChatOverlay(
                         refreshModeStrip()
                     } else {
                         AiConsoleClient.setMode(key) { ok, msg ->
-                            Toast.makeText(context, if (ok) "已切换：$msg" else msg, Toast.LENGTH_SHORT).show()
+                            ru.queuejw.lumetro.utils.FloatToast.show(context, if (ok) "已切换：$msg" else msg, Toast.LENGTH_SHORT)
                             refreshModeStrip()
                             refreshFeatures()
                         }
@@ -701,7 +701,7 @@ class AiChatOverlay(
                 if (text.isNotEmpty() && inputBox.text.toString().trim() == text) inputBox.text.clear()
                 refreshFeatures()
             } else {
-                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, msg, Toast.LENGTH_SHORT)
             }
         }
     }
@@ -792,7 +792,7 @@ class AiChatOverlay(
         d.addView(drawerSearchInput)
         d.addView(topRow("＋  新建会话", 12.5f, "#FFDCE6FF", 100, "#FF243055", 10) {
             AiConsoleClient.newSession { ok, msg ->
-                Toast.makeText(ctx, if (ok) "已新建会话" else msg, Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(ctx, if (ok) "已新建会话" else msg, Toast.LENGTH_SHORT)
                 refreshModeStrip()
                 refreshFeatures()
             }
@@ -841,7 +841,7 @@ class AiChatOverlay(
                 i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                 ctx.startActivity(i)
             }.onFailure {
-                Toast.makeText(ctx, "打开工具箱失败：${it.message}", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(ctx, "打开工具箱失败：${it.message}", Toast.LENGTH_SHORT)
             }
         }
 
@@ -1024,8 +1024,8 @@ class AiChatOverlay(
                             dismissKeyboard()
                             if (active) return@setOnClickListener
                             AiConsoleClient.switchSession(s.id, s.mode) { ok, msg ->
-                                Toast.makeText(context, if (ok) "已切换会话" else msg,
-                                    Toast.LENGTH_SHORT).show()
+                                ru.queuejw.lumetro.utils.FloatToast.show(context, if (ok) "已切换会话" else msg,
+                                    Toast.LENGTH_SHORT)
                                 refreshModeStrip()
                                 refreshFeatures()
                             }
@@ -1092,7 +1092,7 @@ class AiChatOverlay(
                             dismissKeyboard()
                             if (sid == AiConsoleClient.currentSessionId()) return@setOnClickListener
                             AiConsoleClient.switchSession(sid, row.mode) { ok, msg ->
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                ru.queuejw.lumetro.utils.FloatToast.show(context, msg, Toast.LENGTH_SHORT)
                                 if (ok) forceScrollNext = true
                             }
                         }
@@ -1207,7 +1207,7 @@ class AiChatOverlay(
         featureView.setOnClickListener {
             if (AiConsoleClient.attachmentCount() > 0) {
                 AiConsoleClient.clearAttachments()
-                Toast.makeText(context, "已清空待发送附件", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "已清空待发送附件", Toast.LENGTH_SHORT)
                 refreshFeatures()
             }
         }
@@ -1225,13 +1225,13 @@ class AiChatOverlay(
             ensureAutoTts()
         }
         refreshFeatures()
-        Toast.makeText(context, if (autoSpeak) "已开启自动朗读" else "已关闭自动朗读", Toast.LENGTH_SHORT).show()
+        ru.queuejw.lumetro.utils.FloatToast.show(context, if (autoSpeak) "已开启自动朗读" else "已关闭自动朗读", Toast.LENGTH_SHORT)
     }
 
     private fun toggleQuick(kind: String) {
         dismissKeyboard()
         AiConsoleClient.toggleQuick(kind) { ok, msg ->
-            Toast.makeText(context, if (ok) msg else msg, Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, if (ok) msg else msg, Toast.LENGTH_SHORT)
             refreshFeatures()
         }
         refreshFeatures()
@@ -1243,7 +1243,7 @@ class AiChatOverlay(
         val enabled = if (kind == "think") AiConsoleClient.effectiveCfg().think
             else AiConsoleClient.effectiveCfg().search
         AiConsoleClient.setModeDefault(kind, !enabled) { ok, msg ->
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, msg, Toast.LENGTH_SHORT)
             refreshFeatures()
         }
         refreshFeatures()
@@ -1258,7 +1258,7 @@ class AiChatOverlay(
             .setTitle("工作模式")
             .setSingleChoiceItems(labels, checked) { dialog, which ->
                 AiConsoleClient.setMode(keys[which]) { ok, msg ->
-                    Toast.makeText(context, if (ok) "已切换：$msg" else msg, Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, if (ok) "已切换：$msg" else msg, Toast.LENGTH_SHORT)
                     refreshFeatures()
                 }
                 dialog.dismiss()
@@ -1282,10 +1282,10 @@ class AiChatOverlay(
             val ok = AiConsoleClient.addAttachment(
                 name, Base64.encodeToString(bytes, Base64.NO_WRAP), bytes.size
             )
-            if (!ok) Toast.makeText(context, "附件超过 12 个或总计 12MB", Toast.LENGTH_SHORT).show()
-            else Toast.makeText(context, "已添加：$name（发送时一起提交）", Toast.LENGTH_SHORT).show()
+            if (!ok) ru.queuejw.lumetro.utils.FloatToast.show(context, "附件超过 12 个或总计 12MB", Toast.LENGTH_SHORT)
+            else ru.queuejw.lumetro.utils.FloatToast.show(context, "已添加：$name（发送时一起提交）", Toast.LENGTH_SHORT)
         }.onFailure {
-            Toast.makeText(context, "添加文件失败：${it.message}", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "添加文件失败：${it.message}", Toast.LENGTH_SHORT)
         }
         refreshFeatures()
     }
@@ -1301,8 +1301,8 @@ class AiChatOverlay(
             autoTts = TextToSpeech(context.applicationContext) { status ->
                 post {
                     if (status != TextToSpeech.SUCCESS) {
-                        Toast.makeText(context, "语音引擎初始化失败（$status），请检查系统 TTS 设置",
-                            Toast.LENGTH_LONG).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "语音引擎初始化失败（$status），请检查系统 TTS 设置",
+                            Toast.LENGTH_LONG)
                         pendingAutoText = null
                         TtsAudioFocus.abandon(this@AiChatOverlay)
                         return@post
@@ -1317,8 +1317,8 @@ class AiChatOverlay(
                     val lang = ready.setLanguage(Locale.CHINA)
                     if (lang == TextToSpeech.LANG_MISSING_DATA ||
                         lang == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        Toast.makeText(context, "系统缺少中文语音包，自动朗读无法使用",
-                            Toast.LENGTH_LONG).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(context, "系统缺少中文语音包，自动朗读无法使用",
+                            Toast.LENGTH_LONG)
                         pendingAutoText = null
                         TtsAudioFocus.abandon(this@AiChatOverlay)
                         return@post
@@ -1333,7 +1333,7 @@ class AiChatOverlay(
                 }
             }
         } catch (e: Exception) {
-            Toast.makeText(context, "语音引擎不可用：${e.message}", Toast.LENGTH_LONG).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "语音引擎不可用：${e.message}", Toast.LENGTH_LONG)
             pendingAutoText = null
             TtsAudioFocus.abandon(this@AiChatOverlay)
         }
@@ -1535,7 +1535,7 @@ class AiChatOverlay(
                 card.setOnClickListener {
                     dialog.dismiss()
                     AiConsoleClient.switchSession(row.id, row.mode) { ok, msg ->
-                        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                        ru.queuejw.lumetro.utils.FloatToast.show(ctx, msg, Toast.LENGTH_SHORT)
                         if (ok) forceScrollNext = true
                     }
                 }
@@ -1630,10 +1630,10 @@ class AiChatOverlay(
                     if (id.isNotBlank()) {
                         dialog.dismiss()
                         AiConsoleClient.switchSession(id) { ok, msg ->
-                            Toast.makeText(ctx, if (ok) "已创建并切换到 $id" else msg, Toast.LENGTH_SHORT).show()
+                            ru.queuejw.lumetro.utils.FloatToast.show(ctx, if (ok) "已创建并切换到 $id" else msg, Toast.LENGTH_SHORT)
                             if (ok) forceScrollNext = true
                         }
-                    } else Toast.makeText(ctx, AiConsoleClient.apiError(), Toast.LENGTH_SHORT).show()
+                    } else ru.queuejw.lumetro.utils.FloatToast.show(ctx, AiConsoleClient.apiError(), Toast.LENGTH_SHORT)
                 }
             }
         }
@@ -1666,7 +1666,7 @@ class AiChatOverlay(
             AiConsoleClient.switchSession(row.id, row.mode) { ok, msg ->
                 if (!ok) {
                     pendingJump = null
-                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, msg, Toast.LENGTH_SHORT)
                 }
             }
         }
@@ -1685,7 +1685,7 @@ class AiChatOverlay(
         }
         if (idx < 0) {
             pendingJump = null
-            Toast.makeText(context, "未能在历史中定位该消息，已打开会话", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "未能在历史中定位该消息，已打开会话", Toast.LENGTH_SHORT)
             return
         }
         pendingJump = null
@@ -2218,14 +2218,14 @@ class AiChatOverlay(
                 inputBox.setText(merged)
                 inputBox.setSelection(inputBox.text.length)
                 focusInputBox()
-                Toast.makeText(context, "已引用到输入框", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "已引用到输入框", Toast.LENGTH_SHORT)
             },
             onEdit = { newText, editTurnId ->
                 dismissInlinePanel()
                 forceScrollNext = true
                 AiConsoleClient.editAndSend(newText, editTurnId) { ok, msg ->
                     if (ok) refreshFeatures()
-                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, msg, Toast.LENGTH_SHORT)
                 }
             },
             onRegen = { text0, regenTurnId ->
@@ -2236,7 +2236,7 @@ class AiChatOverlay(
                         it.role == "user" && it.turnId == regenTurnId
                     }?.text?.trim().orEmpty()
                 if (question.isBlank()) {
-                    Toast.makeText(context, "找不到这一轮的原问题，无法重新生成", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "找不到这一轮的原问题，无法重新生成", Toast.LENGTH_SHORT)
                 } else {
                     CodexUi.confirm(context,
                         if (isUserMsg) "重新发送这条消息？" else "刷新这条回答？",
@@ -2246,7 +2246,7 @@ class AiChatOverlay(
                         forceScrollNext = true
                         AiConsoleClient.editAndSend(question, regenTurnId) { ok, msg ->
                             if (ok) refreshFeatures()
-                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            ru.queuejw.lumetro.utils.FloatToast.show(context, msg, Toast.LENGTH_SHORT)
                         }
                     }
                 }
@@ -2401,7 +2401,7 @@ class AiChatOverlay(
                     // 标题即超链接：点击用系统浏览器打开，跟 Web 端 <a srcLink> 一致。
                     setOnClickListener {
                         if (safeUrl == null) {
-                            Toast.makeText(context, "来源链接无效", Toast.LENGTH_SHORT).show()
+                            ru.queuejw.lumetro.utils.FloatToast.show(context, "来源链接无效", Toast.LENGTH_SHORT)
                             return@setOnClickListener
                         }
                         runCatching {
@@ -2409,7 +2409,7 @@ class AiChatOverlay(
                                 android.content.Intent.ACTION_VIEW, safeUrl
                             ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                         }.onFailure {
-                            Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
+                            ru.queuejw.lumetro.utils.FloatToast.show(context, "无法打开浏览器", Toast.LENGTH_SHORT)
                         }
                     }
                 })
@@ -2473,14 +2473,14 @@ class AiChatOverlay(
                         if (sug.kind == "search") {
                             // 就地开联网：不切模式、不碰请求前缀，缓存不受影响。
                             AiConsoleClient.toggleQuick("search") { ok, result ->
-                                Toast.makeText(context, result, Toast.LENGTH_SHORT).show()
+                                ru.queuejw.lumetro.utils.FloatToast.show(context, result, Toast.LENGTH_SHORT)
                                 if (ok) afterSuggestApplied()
                             }
                         } else {
                             AiConsoleClient.setMode(sug.modeKey) { ok, result ->
-                                Toast.makeText(
+                                ru.queuejw.lumetro.utils.FloatToast.show(
                                     context, if (ok) "已切换：$result" else result, Toast.LENGTH_SHORT
-                                ).show()
+                                )
                                 if (ok) afterSuggestApplied()
                             }
                         }
@@ -2501,7 +2501,7 @@ class AiChatOverlay(
                 setPadding(dp(11), dp(4), dp(11), dp(6))
                 setOnClickListener {
                     AiConsoleClient.retryFailed { ok, err ->
-                        if (!ok) Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                        if (!ok) ru.queuejw.lumetro.utils.FloatToast.show(context, err, Toast.LENGTH_SHORT)
                     }
                 }
             }

@@ -55,6 +55,12 @@ class ColorDialog(private val mContext: Context) : DialogFragment() {
         super.onCreate(savedInstanceState)
     }
 
+    /** v7.18: 颜色选择器同样提升为 2038 浮层，避免被 AI 悬浮窗遮挡。 */
+    override fun onCreateDialog(savedInstanceState: Bundle?): android.app.Dialog =
+        super.onCreateDialog(savedInstanceState).also {
+            ru.queuejw.lumetro.web.WebConsoleActivity.prepareFloatDialog(it)
+        }
+
     override fun onStart() {
         super.onStart()
         dialog?.apply {

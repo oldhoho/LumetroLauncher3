@@ -30,11 +30,11 @@ class ScreenContentTileService : TileService() {
             setOnShowListener {
                 dismiss()
                 if (!SidebarAccessibilityService.startScreenContent()) {
-                    android.widget.Toast.makeText(
+                    ru.queuejw.lumetro.utils.FloatToast.show(
                         this@ScreenContentTileService,
                         "请先开启 Lumetro 无障碍服务",
                         android.widget.Toast.LENGTH_SHORT,
-                    ).show()
+                    )
                 }
             }
         }

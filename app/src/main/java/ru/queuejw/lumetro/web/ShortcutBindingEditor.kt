@@ -2,7 +2,6 @@ package ru.queuejw.lumetro.web
 
 import android.app.AlertDialog
 import android.content.Context
-import android.content.Intent
 import android.graphics.Color
 import android.text.Editable
 import android.text.TextWatcher
@@ -18,131 +17,297 @@ import android.widget.Toast
 import ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings
 
 /**
- * v4.5: 快捷编辑器——从九键长按迁移而来的快捷设置能力，现由本地搜索「快捷」栏承载。
- * 纯 Kotlin 自包含（Dialog + View），读写共用 KeyboardKeyBindings 单例，执行仍由
- * AppListPanel.executeBindingForShortcut 负责。零 token、不碰 Web/后端红线。
+ * v7.18: 快捷栏「新增」页面——快捷键增删改统一管理。
+ *  - 点按 / 长按双快捷（对齐老版九键）：每个键位可分别配置点按绑定与长按绑定。
+ *  - 原键帽长按编辑菜单（重命名/编辑/删除/微调）全部迁移到本页的次级列表里。
+ *  - 纯 Kotlin 自包含（Dialog + View），读写共用 KeyboardKeyBindings 单例，
+ *    执行由 AppListPanel.executeBindingForShortcut 负责。零 token、不碰后端红线。
  */
 class ShortcutBindingEditor(private val context: Context) {
 
+    /** v7.20: 所有弹窗挂到 AI 浮层窗口 token 上（1003 attached dialog），
+     *  既保证 z-order 高于 2038 浮层，又共享 IME token——点输入法不会让弹窗消失。 */
+    private inner class MenuAlphaBuilder(ctx: Context) : AlertDialog.Builder(ctx) {
+        override fun create(): AlertDialog {
+            val d = super.create()
+            d.setCanceledOnTouchOutside(false)
+            WebConsoleActivity.prepareInputDialog(d)
+            return d
+        }
+
+        override fun show(): AlertDialog {
+            val d = create()
+            d.show()
+            WebConsoleActivity.applyMenuAlphaToDialog(d)
+            return d
+        }
+    }
+
+    /** 父 Dialog 点击列表项后自动 dismiss 是异步的；延迟一拍再弹二级弹窗。 */
+    private fun afterParentDismiss(action: () -> Unit) {
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(action, 90L)
+    }
+
     private val kb = KeyboardKeyBindings.getInstance(context)
-    private val rows = arrayOfNulls<TextView>(10)
 
     private data class AppItem(val label: String, val pkg: String) {
         override fun toString(): String = "$label  ($pkg)"
     }
 
-    /** 打开主界面：0-9 槽位列表，点击任意键配置。onChanged 在每次写操作后回调以刷新快捷栏。 */
+    /** 绑定目标：数字键 0-9 或自由快捷 id，点按 / 长按二选一。 */
+    private data class Target(
+        val digit: String? = null,
+        val freeId: String? = null,
+        val longPress: Boolean = false,
+        val display: String = ""
+    ) {
+        val isFree: Boolean get() = freeId != null
+    }
+
+    private fun getBinding(t: Target): KeyboardKeyBindings.Binding {
+        if (t.isFree) {
+            val b = kb.listFree().firstOrNull { it.id == t.freeId }
+            return if (t.longPress) b?.longBinding ?: KeyboardKeyBindings.Binding(KeyboardKeyBindings.BindingType.NONE, "", "")
+            else b ?: KeyboardKeyBindings.Binding(KeyboardKeyBindings.BindingType.NONE, "", "")
+        }
+        val d = t.digit ?: return KeyboardKeyBindings.Binding(KeyboardKeyBindings.BindingType.NONE, "", "")
+        return kb.getBinding(d, t.longPress)
+    }
+
+    private fun setBinding(t: Target, binding: KeyboardKeyBindings.Binding) {
+        if (t.isFree) {
+            val id = t.freeId ?: return
+            if (t.longPress) {
+                kb.setFreeLongBinding(id, binding)
+            } else {
+                val cur = kb.listFree().firstOrNull { it.id == id }
+                    ?: KeyboardKeyBindings.Binding(KeyboardKeyBindings.BindingType.NONE, "", "", id)
+                kb.updateFree(id, cur.copy(type = binding.type, value = binding.value, label = binding.label))
+            }
+        } else {
+            val d = t.digit ?: return
+            kb.setBinding(d, binding, t.longPress)
+        }
+    }
+
+    private fun clearBinding(t: Target) {
+        if (t.isFree) setBinding(t, KeyboardKeyBindings.Binding(KeyboardKeyBindings.BindingType.NONE, "", ""))
+        else t.digit?.let { kb.clearBinding(it, t.longPress) }
+    }
+
+    private fun renameBinding(t: Target, newTitle: String) {
+        if (t.isFree) {
+            val id = t.freeId ?: return
+            val cur = kb.listFree().firstOrNull { it.id == id } ?: return
+            kb.updateFree(id, cur.copy(label = newTitle))
+        } else {
+            val d = t.digit ?: return
+            val cur = kb.getBinding(d, false)
+            kb.setBinding(d, cur.copy(label = newTitle), false)
+        }
+    }
+
+    private fun bindingSummary(t: Target): String {
+        val b = getBinding(t)
+        return if (b.type == KeyboardKeyBindings.BindingType.NONE) "未设置"
+        else (b.label.ifEmpty { b.type.name }) + " [${b.type.name}]"
+    }
+
+    /** v7.20: 移除 0-9 键位设置项，只保留「新增快捷」与自由快捷条目；
+     *  界面固定在屏幕上部且高度受限，键盘弹出时不被遮挡、也不遮挡键盘。 */
     fun show(onChanged: Runnable) {
+        val dm = context.resources.displayMetrics
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(24, 16, 24, 16)
+            setPadding(20, 10, 20, 10)
         }
         root.addView(TextView(context).apply {
-            text = "快捷设置 · 点击数字键配置"
-            textSize = 17f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 6)
-        })
-        root.addView(TextView(context).apply {
-            text = "设置后在本地搜索「快捷」栏点击触发；九键不再显示快捷"
+            text = "每个快捷支持点按 / 长按双绑定；重命名与删除在此管理"
             textSize = 12f
             setTextColor(Color.parseColor("#9A9AA2"))
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 10)
+            setPadding(0, 0, 0, 8)
         })
 
-        // v5.1: 新增无限自由快捷入口（不占数字键）
+        // 新增无限自由快捷入口（不占数字键，键位数不受限制）
         root.addView(TextView(context).apply {
             text = "＋ 新增快捷（不限数量）"
             textSize = 15f
             setTextColor(Color.parseColor("#4A7DFF"))
             gravity = Gravity.CENTER
-            setPadding(20, 16, 20, 16)
+            setPadding(20, 12, 20, 12)
             setBackgroundColor(Color.parseColor("#26304A"))
-            setOnClickListener { showFreeTypeMenu(null, onChanged) }
+            setOnClickListener { showEntryMenu(Target(display = "新快捷"), onChanged, newEntry = true) }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 10 }
+            ).apply { bottomMargin = 8 }
         })
 
-        root.addView(TextView(context).apply {
-            text = "— 固定数字键 0-9 —"
-            textSize = 12f
-            setTextColor(Color.parseColor("#9A9AA2"))
-            gravity = Gravity.CENTER
-            setPadding(0, 2, 0, 6)
-        })
-        for (d in 0..9) {
-            val tv = TextView(context).apply {
-                textSize = 14f
-                setTextColor(Color.WHITE)
-                setPadding(20, 18, 20, 18)
-                setBackgroundColor(Color.parseColor("#1E1E20"))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = 6 }
-            }
-            rows[d] = tv
-            val digit = d.toString()
-            tv.setOnClickListener { showTypeMenu(digit, onChanged) }
-            root.addView(tv)
-            refreshRow(d)
-        }
-
-        // v5.1: 自由快捷列表（无限）
         val free = kb.listFree()
         if (free.isNotEmpty()) {
             root.addView(TextView(context).apply {
-                text = "— 自由快捷（${free.size}）· 点击编辑 —"
+                text = "— 自由快捷（${free.size}）· 点按管理 —"
                 textSize = 12f
                 setTextColor(Color.parseColor("#9A9AA2"))
                 gravity = Gravity.CENTER
-                setPadding(0, 12, 0, 6)
+                setPadding(0, 6, 0, 4)
             })
             for (b in free) {
-                val tv = TextView(context).apply {
-                    val nm = if (b.label.isEmpty()) b.type.name else b.label
-                    text = "⚡ $nm  ·  ${b.type.name}"
+                val nm = if (b.label.isEmpty()) b.type.name else b.label
+                val lng = b.longBinding?.let { " · 长按:${it.label.ifEmpty { it.type.name }}" } ?: ""
+                root.addView(TextView(context).apply {
+                    text = "⚡ $nm$lng"
                     textSize = 14f
                     setTextColor(Color.WHITE)
-                    setPadding(20, 16, 20, 16)
+                    setPadding(20, 12, 20, 12)
                     setBackgroundColor(Color.parseColor("#1E1E20"))
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = 6 }
-                    setOnClickListener { showFreeTypeMenu(b, onChanged) }
-                }
-                root.addView(tv)
+                    ).apply { bottomMargin = 5 }
+                    setOnClickListener {
+                        showEntryMenu(Target(freeId = b.id, display = nm), onChanged)
+                    }
+                })
             }
         }
 
-        AlertDialog.Builder(context)
-            .setTitle("本地搜索 · 快捷")
-            .setView(root)
+        val scroll = android.widget.ScrollView(context).apply {
+            addView(root)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (dm.heightPixels * 0.30f).toInt()
+            )
+        }
+        MenuAlphaBuilder(context)
+            .setTitle("快捷栏 · 新增与管理")
+            .setView(scroll)
             .setPositiveButton("完成", null)
+            .show().apply {
+                window?.let { w ->
+                    w.setLayout(
+                        (dm.widthPixels * 0.94f).toInt(),
+                        (dm.heightPixels * 0.36f).toInt()
+                    )
+                    w.attributes = w.attributes.apply {
+                        gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                        y = (dm.heightPixels * 0.05f).toInt()
+                        softInputMode = android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                    }
+                }
+            }
+    }
+
+    /**
+     * v7.18: 次级列表——原键帽长按编辑菜单全部迁至此处。
+     * newEntry=true 时直接展示绑定类型菜单（新增自由快捷）；否则展示该键位管理列表。
+     */
+    private fun showEntryMenu(target: Target, onChanged: Runnable, newEntry: Boolean = false) {
+        if (newEntry) {
+            afterParentDismiss { showBindingTypeMenu(target, onChanged, addNewFree = true) }
+            return
+        }
+        val clickSum = bindingSummary(target.copy(longPress = false))
+        val longSum = bindingSummary(target.copy(longPress = true))
+        val items = mutableListOf(
+            "点按绑定：$clickSum",
+            "长按绑定：$longSum",
+            "重命名"
+        )
+        if (target.isFree) items.add("删除此快捷")
+        else {
+            items.add("清除点按绑定")
+            items.add("清除长按绑定")
+        }
+        MenuAlphaBuilder(context)
+            .setTitle(target.display)
+            .setItems(items.toTypedArray()) { _, which ->
+                afterParentDismiss {
+                    when (which) {
+                        0 -> showBindingTypeMenu(target.copy(longPress = false), onChanged)
+                        1 -> showBindingTypeMenu(target.copy(longPress = true), onChanged)
+                        2 -> showRenameDialog(target, onChanged)
+                        3 -> if (target.isFree) {
+                            kb.removeFree(target.freeId ?: return@afterParentDismiss)
+                            ru.queuejw.lumetro.utils.FloatToast.show(context, "已删除快捷", Toast.LENGTH_SHORT)
+                            onChanged.run()
+                        } else {
+                            kb.clearBinding(target.digit ?: return@afterParentDismiss, false)
+                            onChanged.run()
+                        }
+                        4 -> {
+                            kb.clearBinding(target.digit ?: return@afterParentDismiss, true)
+                            onChanged.run()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("返回", null)
             .show()
     }
 
-    /** v5.1: 自由快捷类型菜单——id 为 null 表示新增，否则编辑已有自由快捷。 */
-    private fun showFreeTypeMenu(existing: KeyboardKeyBindings.Binding?, onChanged: Runnable) {
-        val items = mutableListOf("📱 绑定应用", "⚡ 绑定快捷方式", "🛠 内置动作（取字/Pin池）", "✏ 自定义 Intent")
-        if (existing != null) items.add("❌ 删除此快捷")
-        AlertDialog.Builder(context)
-            .setTitle(if (existing == null) "新增快捷" else "编辑快捷：${existing.label}")
-            .setItems(items.toTypedArray()) { _, which ->
-                when (which) {
-                    0 -> pickApp(null, onChanged, true)
-                    1 -> inputShortcut(null, onChanged, true)
-                    2 -> pickBuiltin(null, onChanged, true)
-                    3 -> inputCustom(null, onChanged, true)
-                    4 -> {
-                        if (existing != null) {
-                            kb.removeFree(existing.id)
-                            Toast.makeText(context, "已删除快捷", Toast.LENGTH_SHORT).show()
+    private fun showRenameDialog(target: Target, onChanged: Runnable) {
+        val cur = if (target.longPress) "" else getBinding(target.copy(longPress = false)).label
+        val et = EditText(context).apply {
+            hint = "显示名称"
+            setText(cur)
+            setSelection(text.length)
+            setTextColor(Color.WHITE)
+            setSingleLine(true)
+        }
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 12, 24, 8)
+            addView(et)
+        }
+        MenuAlphaBuilder(context)
+            .setTitle("重命名：${target.display}")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                val v = et.text.toString().trim()
+                if (v.isEmpty()) {
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "名称不能为空", Toast.LENGTH_SHORT)
+                    return@setPositiveButton
+                }
+                renameBinding(target, v)
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "已重命名：$v", Toast.LENGTH_SHORT)
+                onChanged.run()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 绑定类型菜单：新增自由快捷时 addNewFree=true，选定类型后先创建自由条目再写入对应 slot。 */
+    private fun showBindingTypeMenu(target: Target, onChanged: Runnable, addNewFree: Boolean = false) {
+        val slotName = if (target.longPress) "长按" else "点按"
+        val items = arrayOf("📱 绑定应用", "⚡ 绑定快捷方式（老版九键预设）", "🛠 九键长按动作", "✏ 自定义 Intent", "❌ 清除绑定")
+        MenuAlphaBuilder(context)
+            .setTitle("${slotName}绑定 → ${target.display}")
+            .setItems(items) { _, which ->
+                afterParentDismiss {
+                    val cb: (KeyboardKeyBindings.Binding) -> Unit = { b ->
+                        if (addNewFree) {
+                            val id = kb.addFree(if (target.longPress)
+                                KeyboardKeyBindings.Binding(KeyboardKeyBindings.BindingType.NONE, "", "", longBinding = b)
+                            else b)
+                            if (target.longPress) kb.setFreeLongBinding(id, b)
+                            ru.queuejw.lumetro.utils.FloatToast.show(context, "已新增快捷（长按：$slotName）", Toast.LENGTH_SHORT)
+                        } else {
+                            setBinding(target, b)
+                            ru.queuejw.lumetro.utils.FloatToast.show(context, "$slotName 已设置：${b.label.ifEmpty { b.type.name }}", Toast.LENGTH_SHORT)
+                        }
+                        onChanged.run()
+                    }
+                    when (which) {
+                        0 -> pickApp(target, onChanged, cb)
+                        1 -> inputShortcut(cb)
+                        2 -> pickBuiltin(cb)
+                        3 -> inputCustom(cb)
+                        4 -> {
+                            if (addNewFree) return@afterParentDismiss
+                            clearBinding(target)
+                            ru.queuejw.lumetro.utils.FloatToast.show(context, "$slotName 绑定已清除", Toast.LENGTH_SHORT)
                             onChanged.run()
                         }
                     }
@@ -152,44 +317,7 @@ class ShortcutBindingEditor(private val context: Context) {
             .show()
     }
 
-    private fun refreshRow(d: Int) {
-        val b = kb.getBinding(d.toString())
-        val typeLabel = when (b.type) {
-            KeyboardKeyBindings.BindingType.APP -> "应用"
-            KeyboardKeyBindings.BindingType.SHORTCUT -> "快捷方式"
-            KeyboardKeyBindings.BindingType.CUSTOM -> "自定义"
-            KeyboardKeyBindings.BindingType.AI_TASK -> "AI任务"
-            KeyboardKeyBindings.BindingType.BUILTIN -> "内置动作"
-            else -> "未设置"
-        }
-        rows[d]?.text = if (b.type == KeyboardKeyBindings.BindingType.NONE) {
-            "$d  →  未设置"
-        } else {
-            val name = if (b.label.isEmpty()) typeLabel else b.label
-            "$d  →  $name  [$typeLabel]"
-        }
-    }
-
-    private fun showTypeMenu(digit: String, onChanged: Runnable) {
-        val items = arrayOf("📱 绑定应用", "⚡ 绑定快捷方式", "🛠 内置动作（取字/Pin池）", "✏ 自定义 Intent", "❌ 清除绑定")
-        AlertDialog.Builder(context)
-            .setTitle("设置 $digit 键快捷")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> pickApp(digit, onChanged)
-                    1 -> inputShortcut(digit, onChanged)
-                    2 -> pickBuiltin(digit, onChanged)
-                    3 -> inputCustom(digit, onChanged)
-                    4 -> clearBinding(digit, onChanged)
-                }
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
     private fun queryApps(): List<AppItem> {
-        // v6.0: 列全部已安装应用（含被冻结/无启动器图标的应用），不再用 LAUNCHER 过滤。
-        // getInstalledPackages 返回系统中所有包；冻结只是组件禁用状态，包仍在列表里。
         return try {
             val pm = context.packageManager
             val self = context.packageName
@@ -207,14 +335,24 @@ class ShortcutBindingEditor(private val context: Context) {
         }
     }
 
-    private fun pickApp(digit: String?, onChanged: Runnable, free: Boolean = false) {
+    private fun pickApp(target: Target, onChanged: Runnable, onPick: (KeyboardKeyBindings.Binding) -> Unit) {
         val apps = queryApps()
+        val dm = context.resources.displayMetrics
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(16, 8, 16, 8)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (dm.heightPixels * 0.7f).toInt()
+            )
         }
-        val search = EditText(context).apply { hint = "搜索应用名 / 包名" }
-        val lv = ListView(context)
+        val search = EditText(context).apply { hint = "搜索应用名 / 包名"; setTextColor(Color.WHITE) }
+        val lv = ListView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (dm.heightPixels * 0.55f).toInt()
+            )
+        }
         val adapter = object : ArrayAdapter<AppItem>(context, android.R.layout.simple_list_item_1, ArrayList(apps)) {
             override fun getView(position: Int, convertView: android.view.View?, parent: ViewGroup): android.view.View {
                 val v = super.getView(position, convertView, parent)
@@ -234,101 +372,111 @@ class ShortcutBindingEditor(private val context: Context) {
                 adapter.notifyDataSetChanged()
             }
         })
-        container.addView(search)
-        container.addView(lv, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        container.addView(search, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
-        val dialog = AlertDialog.Builder(context)
-            .setTitle(if (free) "新增应用快捷" else "绑定应用到 $digit 键")
+        container.addView(lv, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, (dm.heightPixels * 0.55f).toInt()
+        ))
+        val dialog = MenuAlphaBuilder(context)
+            .setTitle("绑定应用 → ${target.display}")
             .setView(container)
             .setNegativeButton("取消", null)
             .create()
+        dialog.window?.setLayout(
+            (dm.widthPixels * 0.94f).toInt(),
+            (dm.heightPixels * 0.82f).toInt()
+        )
         lv.onItemClickListener = AdapterView.OnItemClickListener { _, _, pos, _ ->
             val app = adapter.getItem(pos) ?: return@OnItemClickListener
-            val binding = KeyboardKeyBindings.Binding(
+            onPick(KeyboardKeyBindings.Binding(
                 type = KeyboardKeyBindings.BindingType.APP,
                 value = app.pkg,
                 label = app.label
-            )
-            if (free) kb.addFree(binding)
-            else digit?.let { kb.setBinding(it, binding) }
-            Toast.makeText(context, "已添加：${app.label}", Toast.LENGTH_SHORT).show()
+            ))
             dialog.dismiss()
-            if (!free && digit != null) refreshRow(digit[0] - '0')
-            onChanged.run()
         }
         dialog.show()
     }
 
-    private fun pickBuiltin(digit: String?, onChanged: Runnable, free: Boolean = false) {
-        val items = arrayOf("屏幕取字", "剪贴板取字", "📌 Pin 池")
-        val vals = arrayOf(
-            KeyboardKeyBindings.BuiltinAction.SCREEN_CONTENT,
-            KeyboardKeyBindings.BuiltinAction.CLIPBOARD_CONTENT,
-            KeyboardKeyBindings.BuiltinAction.PIN_POOL
+    private fun pickBuiltin(onPick: (KeyboardKeyBindings.Binding) -> Unit) {
+        val B = KeyboardKeyBindings.BuiltinAction
+        val items = arrayOf(
+            "❄ 已冻结列表（「已冻结」键短按）",
+            "✓ 未冻结列表（「未冻结」键短按）",
+            "📋 全部列表（「全部」键短按）",
+            "⚡ 一键冻结（「已冻结」键长按）",
+            "🌙 省电图层（「控制/省电」键长按）",
+            "🔒 隐藏并锁定（「隐藏/锁定」键长按）",
+            "屏幕取字",
+            "剪贴板取字",
+            "📌 Pin 池"
         )
-        AlertDialog.Builder(context)
-            .setTitle(if (free) "新增内置动作" else "内置动作 → $digit 键")
+        val vals = arrayOf(
+            B.FROZEN_LIST, B.UNFROZEN_LIST, B.ALL_LIST,
+            B.ONE_KEY_FREEZE, B.POWER_SAVE, B.LOCK_MODE,
+            B.SCREEN_CONTENT, B.CLIPBOARD_CONTENT, B.PIN_POOL
+        )
+        MenuAlphaBuilder(context)
+            .setTitle("九键长按动作")
             .setItems(items) { _, which ->
-                val binding = KeyboardKeyBindings.Binding(
+                onPick(KeyboardKeyBindings.Binding(
                     type = KeyboardKeyBindings.BindingType.BUILTIN,
                     value = vals[which],
                     label = items[which]
-                )
-                if (free) kb.addFree(binding) else digit?.let { kb.setBinding(it, binding) }
-                Toast.makeText(context, "已添加：${items[which]}", Toast.LENGTH_SHORT).show()
-                if (!free && digit != null) refreshRow(digit[0] - '0')
-                onChanged.run()
+                ))
             }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    private fun inputShortcut(digit: String?, onChanged: Runnable, free: Boolean = false) {
-        val action = EditText(context).apply { hint = "Intent action（如 android.intent.action.CAMERA_BUTTON）" }
-        val extra = EditText(context).apply { hint = "附加：http 链接 或 category（可留空）" }
-        val box = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(24, 12, 24, 8)
-            addView(action)
-            addView(extra)
-        }
-        AlertDialog.Builder(context)
-            .setTitle(if (free) "新增快捷方式" else "快捷方式 → $digit 键")
-            .setView(box)
-            .setPositiveButton("保存") { _, _ ->
-                val a = action.text.toString().trim()
-                if (a.isEmpty()) {
-                    Toast.makeText(context, "action 不能为空", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                val e = extra.text.toString().trim()
-                val binding = KeyboardKeyBindings.Binding(
+    private fun inputShortcut(onPick: (KeyboardKeyBindings.Binding) -> Unit) {
+        val items = arrayOf(
+            "🌐 打开浏览器", "📷 打开相机", "📞 打开拨号", "💬 打开短信",
+            "⚙️ 打开设置", "📶 打开 WiFi 设置", "🔵 打开蓝牙设置",
+            "🔋 打开电池设置（节能）", "📱 打开应用设置", "🎵 打开音乐"
+        )
+        val values = arrayOf(
+            "android.intent.action.VIEW|https://www.google.com",
+            "android.media.action.IMAGE_CAPTURE",
+            "android.intent.action.DIAL",
+            "android.intent.action.MAIN|android.intent.category.APP_MESSAGING",
+            "android.settings.SETTINGS",
+            "android.settings.WIFI_SETTINGS",
+            "android.settings.BLUETOOTH_SETTINGS",
+            "android.settings.BATTERY_SAVER_SETTINGS",
+            "android.settings.APPLICATION_SETTINGS",
+            "android.intent.action.MUSIC_PLAYER"
+        )
+        val labels = arrayOf(
+            "打开浏览器", "打开相机", "打开拨号", "打开短信",
+            "打开设置", "WiFi设置", "蓝牙设置", "电池设置", "应用设置", "打开音乐"
+        )
+        MenuAlphaBuilder(context)
+            .setTitle("选择快捷方式绑定")
+            .setItems(items) { _, which ->
+                onPick(KeyboardKeyBindings.Binding(
                     type = KeyboardKeyBindings.BindingType.SHORTCUT,
-                    value = if (e.isEmpty()) a else "$a|$e",
-                    label = "快捷:$a"
-                )
-                if (free) kb.addFree(binding) else digit?.let { kb.setBinding(it, binding) }
-                Toast.makeText(context, "已添加快捷方式", Toast.LENGTH_SHORT).show()
-                if (!free && digit != null) refreshRow(digit[0] - '0')
-                onChanged.run()
+                    value = values[which],
+                    label = labels[which]
+                ))
             }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    private fun inputCustom(digit: String?, onChanged: Runnable, free: Boolean = false) {
-        val action = EditText(context).apply { hint = "action" }
-        val data = EditText(context).apply { hint = "data（URI，可留空）" }
-        val pkg = EditText(context).apply { hint = "package（可留空）" }
-        val cat = EditText(context).apply { hint = "category（可留空）" }
+    private fun inputCustom(onPick: (KeyboardKeyBindings.Binding) -> Unit) {
+        val action = EditText(context).apply { hint = "action"; setTextColor(Color.WHITE) }
+        val data = EditText(context).apply { hint = "data（URI，可留空）"; setTextColor(Color.WHITE) }
+        val pkg = EditText(context).apply { hint = "package（可留空）"; setTextColor(Color.WHITE) }
+        val cat = EditText(context).apply { hint = "category（可留空）"; setTextColor(Color.WHITE) }
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 12, 24, 8)
             addView(action); addView(data); addView(pkg); addView(cat)
         }
-        AlertDialog.Builder(context)
-            .setTitle(if (free) "新增自定义 Intent" else "自定义 Intent → $digit 键")
+        MenuAlphaBuilder(context)
+            .setTitle("新增自定义 Intent")
             .setView(box)
             .setPositiveButton("保存") { _, _ ->
                 val custom = KeyboardKeyBindings.CustomIntent(
@@ -338,27 +486,16 @@ class ShortcutBindingEditor(private val context: Context) {
                     category = cat.text.toString().trim()
                 )
                 if (custom.action.isEmpty() && custom.data.isEmpty() && custom.packageName.isEmpty()) {
-                    Toast.makeText(context, "action/data/package 至少填一项", Toast.LENGTH_SHORT).show()
+                    ru.queuejw.lumetro.utils.FloatToast.show(context, "action/data/package 至少填一项", Toast.LENGTH_SHORT)
                     return@setPositiveButton
                 }
-                val binding = KeyboardKeyBindings.Binding(
+                onPick(KeyboardKeyBindings.Binding(
                     type = KeyboardKeyBindings.BindingType.CUSTOM,
                     value = custom.toJson(),
                     label = "自定义:${custom.action.ifEmpty { custom.packageName }}"
-                )
-                if (free) kb.addFree(binding) else digit?.let { kb.setBinding(it, binding) }
-                Toast.makeText(context, "已添加自定义 Intent", Toast.LENGTH_SHORT).show()
-                if (!free && digit != null) refreshRow(digit[0] - '0')
-                onChanged.run()
+                ))
             }
             .setNegativeButton("取消", null)
             .show()
-    }
-
-    private fun clearBinding(digit: String, onChanged: Runnable) {
-        kb.clearBinding(digit)
-        Toast.makeText(context, "$digit 键绑定已清除", Toast.LENGTH_SHORT).show()
-        refreshRow(digit[0] - '0')
-        onChanged.run()
     }
 }

@@ -221,11 +221,11 @@ internal class TokenPanelOverlay(
             }.joinToString("\n")
         }
         if (output.isBlank()) {
-            Toast.makeText(themedContext, "没有可复制的文字", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(themedContext, "没有可复制的文字", Toast.LENGTH_SHORT)
             return
         }
         ClipboardUtils.copyText(themedContext, output)
-        Toast.makeText(themedContext, "已复制", Toast.LENGTH_SHORT).show()
+        ru.queuejw.lumetro.utils.FloatToast.show(themedContext, "已复制", Toast.LENGTH_SHORT)
     }
 
     private fun applyChipState(chip: TextView, isSelected: Boolean) {

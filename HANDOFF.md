@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-22 11:22**，当前版本 **v7.01-ime-insets-root-fix / versionCode 239**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.01 分享卡已推送成功并补记 WORKLOG**，无待推事项。
+> 最后更新：**2026-12-23 08:14**，当前版本 **v7.23-slot-own-web-bg / versionCode 261**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 分享卡已推送成功并补记 WORKLOG**，无待推事项。
 
 ---
 
@@ -11,18 +11,31 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.01，已交付完毕）
+### 当前交付状态（v7.23，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.01-ime-insets-root-fix.apk` |
-| 大小 / MD5 | 198,239,696 字节 / `7949baff39a46a2e82f83e5644a6f9b6` |
-| 版本 | versionCode 239 / `7.01-ime-insets-root-fix` |
-| 签名 | SHA-256 前缀 `6cf443dc`，**可覆盖安装**（无需卸载旧版） |
-| 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动） |
-| 分享卡 | 2026-12-22 11:22 系统分享面板推送成功（`shared to user-selected app`），文件卡片兜底 |
-| 旧包 | v7.00 及更早 `/workspace/*.apk` 已清理，只留 v7.01 |
-| WORKLOG | 已记录到 v7.01（含本次推送补记） |
+| APK | `/workspace/Lumetro-v7.23-slot-own-web-bg.apk` |
+| 大小 / MD5 | 190,109,082 字节 / `6b21af2047de89a3d5f709f0a5da36c2` |
+| 版本 | versionCode 261 / `7.23-slot-own-web-bg` |
+| 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.22 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
+| 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
+| 分享卡 | 2026-12-23 08:15 推送成功（`shared to user-selected app`） |
+| 旧包 | v7.22 及更早 `/workspace/*.apk` 已归档清理，只留 v7.23 |
+| WORKLOG | 已记录到 v7.23 |
+
+### v7.23 关键实现要点
+- **两槽各自侧边栏背景 DIY**：`chat.html` / `normal.html` 侧边栏「设置 → 本槽背景」独立颜色 + 不透明度，localStorage `cx.slotBg.chat` / `cx.slotBg.normal`，前端 `<style id="cx-slot-bg">` 单层背景；原生 `NativeBridge.setSlotWebBg` 同步，槽 1/3 有独立设置时原生不再注入 `lumetro-panel-alpha` 且 `consoleRootView` 让出，仅当前 `slotContainers[activeSlot]` 提供单层背景；点「跟随全局」回退 v7.22 逻辑。
+
+### v7.20 关键实现要点
+- **输入类浮层弹窗**：`WebConsoleActivity.prepareInputDialog` 用 `TYPE_APPLICATION_ATTACHED_DIALOG`(1003) + `aiFloatRoot.getWindowToken()`，替代 `prepareFloatDialog` 的 2038 + `token=null`；含 EditText 的 Dialog 必须走该入口，否则点输入法唤起 IME 时窗口失焦被 dismiss。`ShortcutBindingEditor.MenuAlphaBuilder` 已全量切换。
+- **列表快捷纯工作台**：`AppListPanel.executeBuiltin` 的 `FROZEN_LIST/UNFROZEN_LIST/ALL_LIST` 直接 `WorkbenchManager.showAppsList(keepFloat=true, filterOverride=filter)`；`WorkbenchOverlay.showAppsList` 的 `listShortcut` 分支只刷底部图标并 return，**绝不显示全屏旧九键图层**（`showPreCreatedAppList`/`showAppsListFallback` 会 addView 全屏 `TYPE_ACCESSIBILITY_OVERLAY`，dimAlpha=0 时全透明且拦截触摸）。已不再使用 `pending_filter` 传递。
+
+### v7.19 关键实现要点（便于后续接手）
+- **提示通道**：全部 `Toast.makeText` 已替换为 `utils/FloatToast.show`；浮层显示时提示 View 加进 `aiFloatRoot` 顶层（不新增窗口，不触发窗口差集让出），否则回退系统 Toast。新增提示入口直接用 `FloatToast.show`。
+- **列表快捷不收浮层**：`executeBuiltin` 的 `FROZEN_LIST/UNFROZEN_LIST/ALL_LIST` → `WorkbenchManager.showAppsList(keepFloat=true)`；`WorkbenchOverlay.showAppsList(keepFloat, filterOverride)` 消费 `pending_filter`、跳过 portraitAiMode 的 startActivity，按 `FreezeManager.isFrozen` 过滤刷到工作台图标列表；`showPreCreatedAppList`/`showAppsListFallback` 在 `preCreatedAppListPanel.refresh()` 后重施过滤。
+- **DIY 外观**：`WorkbenchStyle` 新增底部槽栏 11 项与 `sendBtnShape`；`StyleImageStore.SLOT_BAR`；`WebConsoleActivity.applySlotBarAppearance()` 由 `applyRootCorners`/`applyFloatAppearance` 调用，`scaleNativeBgTree` 跳过 slotBar 子树；`SlotPanels.buildDiyPanel` 与 `AiFloatStyleActivity` 双入口同步；调色板为 `SlotPanels.showDiyColorPicker`（25 色块 + HSV 条，保留原 alpha）。
+- **构建环境**：需 `ANDROID_HOME=/opt/android-sdk`、`KEYSTORE_FILE=/root/.android/debug.keystore` 等（见 §5），且管道尾部 `tail` 要配合 `set -o pipefail` 否则失败会被掩盖。
 
 **交付规范（用户长期硬性要求）**：构建 → 只留最新裸 APK → 更新 WORKLOG → 核对 `codexd.py` MD5 `a5680a0d` + 签名 `6cf443dc` → 推分享卡 → 文件卡片兜底。**裸 APK 直推，不压缩、不分卷**（旧文档"≤20MB 分卷"已作废）。分享卡工具 = `mcp__workbuddy_device__mobile_share_files`，`files:[{name,uri,source:"local"}]`（详见 §11）。
 
@@ -59,10 +72,20 @@ LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 Co
 - 浮层语义：**覆盖前台应用上方**，窗外透明显示前台应用内容；点窗外/系统操作只隐藏浮层，不隐藏启动器设置等下方界面。
 - 静态桥接（全局可调用）：`sInstance`、`summonFloat(slot)`（就地 `ensureAiFloatShown()+switchSlot()`，不启动 Activity、不碰 task）、`collapseFloat()`、`isFloatShown()`。
 
-### 2.2 呼出与收起
-- **呼出**：上滑工作台 / 点搜索键 → `WorkbenchOverlay.resetToLocalSearch()` → 优先 `WebConsoleActivity.summonFloat(0)`，无实例才冷启动 `startActivity`；异常**不回主页**。
-- **复位**：浮层已存在时再点搜索键 → 槽0 去 `showingConsole` 门槛，强制 `searchPanel.clearInput()` + `focusAndForceImeFloat()`（SHOW_FORCED + 最多 5 次重试），重焦光标弹键盘 → 触发底边上抬。
-- **收起**：返回/音量/HOME/电源键、锁屏、关机广播、点窗外、启动应用/快捷/任务流（`hideFloatForOutsideAction()` / `launchBinding()` 开头调 collapseFloat）统一 `collapseFloat()`；**音量键不消费，保留音量调节**。
+### 2.2 呼出与收起（v7.02 键位映射）
+- **搜索键 / 单纯上滑（phase1）**：统一走 `WorkbenchOverlay.toggleSearchFloat()`——
+  - 浮层不存在 → `resetToLocalSearch()`：优先 `WebConsoleActivity.summonFloat(0)`（就地重挂 + 槽0 `clearInput()` + 带重试 `focusAndForceImeFloat()` 聚焦弹键盘），无实例才冷启动 `startActivity(EXTRA_GOTO_SLOT=0)`（同样复位+强制聚焦）；异常**不回主页**。
+  - 浮层已存在 → `hideFloatForOutsideAction()` 即 `collapseFloat()` 隐藏悬浮窗。
+- **上滑不松手接下滑（phase2）**：= HOME 键，`performHome()` → `GLOBAL_ACTION_HOME` 回只有壁纸和手势区的空白主页，先收浮层。
+- **收起**：返回/音量/HOME/电源键、锁屏、关机广播、点窗外、启动应用/快捷/任务流/翻页/最近任务/应用列表/添加移除模式（`hideFloatForOutsideAction()` / `launchBinding()` 开头调 collapseFloat）统一 `collapseFloat()`；**音量键不消费，保留音量调节**。原则：任何非必需在悬浮窗内完成的动作都自动隐藏悬浮窗。
+- **返回键三层保障（v7.03）**：浮层是独立 `TYPE_APPLICATION_OVERLAY` 窗口，返回键不进 Activity。`aiFloatRoot.dispatchKeyEvent` 在 ACTION_DOWN 直接 `collapseAiFloat()` 并消费；`onBackPressed()` 顶部 `if (aiFloatShown)` 抢在 `showingConsole`/`web.canGoBack()` 前；`SidebarAccessibilityService.onKeyEvent` 对 BACK 的 DOWN/UP 均消费；`collapseAiFloat()` 在 removeView 前主动 `hideSoftInputFromWindow` 收键盘。
+- **API 配置安全键盘粘贴（v7.03）**：前端 `gKey` 等 `type=password` 会让 WebView 上报 `TYPE_TEXT_VARIATION_WEB_PASSWORD` → 输入法切安全键盘并禁剪贴板。`PasteFriendlyWebView.onCreateInputConnection` 把 password 变体改成 `TYPE_TEXT_VARIATION_NORMAL`，输入框仍圆点掩码不回显；不改 HTML / 后端红线。
+- **层级让出（v7.07，取代 v7.05 的事件包名判断）**：`TYPE_APPLICATION_OVERLAY`(2038) 高于 IME(2011) 与所有应用弹窗。v7.05 按 `AccessibilityEvent.packageName` 漏判（AI 窗内触发的弹窗/粘贴栏不报非本包新窗口）。现改为 `SidebarAccessibilityService.snapshotWindowsForFloatYield()` 在 AI 浮层 addView 后拍下 `windows` ID 基线，120ms 差集扫描 `maybeYieldFloatForNewWindows()`：出现基线外的新窗口（外部应用、Dialog/Popup、新浮窗、系统弹窗，**含本包的启动器设置 Activity 与二次确认 Dialog**）即 `collapseFloat()`；排除键盘本体(`TYPE_INPUT_METHOD`)、输入法包名窗口（收起会关掉输入框）、呼出后 1s 内本包窗口（避免 addView 未同步时自收）与当前前台应用主窗口、常驻系统栏；判定明细写 `ExternalLogger` tag `FloatYield`（自包窗口标 `SELF=`）。**v7.10 修正"让出过头"**：浮层内长按菜单/文本选择/上下文菜单是挂在 AI 浮层窗口上的子窗口（PANEL 1000 / SUB_PANEL 1002 / ABOVE_SUB_PANEL 1009），z-order 本就在浮层之上、不存在层级不够；旧逻辑把它们当新窗口收浮层导致菜单随父窗一起销毁。现加附属菜单白名单 `isFloatAttachedMenu()`：① `w.parent?.id == findAiFloatWindowId()`；② 本包 <55% 屏的 PANEL/SUB_PANEL/ABOVE_SUB_PANEL；③ 紧随浮层内触摸（`lastFloatTouchAt()`）1.5s 出现的本包 <40% 屏 2038 小浮窗；命中则纳基线、`FloatYield keep=[...]` 记日志、3s 内 `isFloatAttachedMenuActive()` 为真并豁免返回键（`dispatchKeyEvent`/`onBackPressed`/`onKeyEvent`）与点窗外收起。**不**放行 `TYPE_APPLICATION`（启动器设置）与 `ATTACHED_DIALOG`（二次确认弹窗），保住 v7.07。`PhoneControl.execute()` 仅对 `openapp`/`chat`/`appsearch` 动作前主动 `collapseFloatIfShown()`。**v7.12 修订**：浮层内菜单/弹窗不再收浮层，改为 `prepareFloatDialog`/`showFloatingDialog` 提升自身窗口到 `TYPE_APPLICATION_OVERLAY`(2038)，`maybeYieldFloatForNewWindows()` 仅对外部新窗口让出。**v7.13 再修订**：本包 `TYPE_APPLICATION`(1) 且面积 >55% 屏、非 `WebConsoleActivity` 的窗口（启动器设置及子设置页）由 `isSelfSettingsActivity()` 判为需让出（写 `FloatYield SETTINGS=...`），入口（`WebConsoleActivity.openLauncherSettings`、`WorkbenchOverlay.onShowSettings`、`NativeAiChatWindow.hideAllOverlays`）同时主动 `collapseFloat()`；2038 浮层菜单/弹窗仍不收。次级图层透明度：`ai_panel_menu_alpha`（「窗内次级菜单透明度」）现同时控制原生汉堡抽屉（`SlotPanels.SearchPanel.setMenuAlpha`，tag `lumetro_menu_layer`）、原生控制台（`WebConsoleActivity.applyNativeMenuAlpha` + `nativeMenuOrigColors` 缓存）、WebView `#sider`/`.drawerMask`/模态层与原生 AlertDialog；主底板 `app_list_panel_alpha` 控制其余区域，`scaleNativeBgTree` 跳过次级图层防叠乘。**v7.14**：① `applyRootCorners` AI 窗底板改套用 `WorkbenchStyle.keyboardPanelColor` / `keyboardPanelAlpha` 与 `StyleImageStore.background(KEYBOARD_PANEL)`，设置页「AI 窗」更名回「九键面板」并新增「九键面板外观」入口；② 原生控制台背景用 `menuAlpha * aiPanelAlpha` 组合系数、`showConsole()` 每次刷新，新增 `applyConsoleAlphaFromPrefs()` 覆盖从设置页进入的全屏 Activity 控制台；③ `WorkbenchOverlay` 左右翻页不再收浮层（T9 映射选应用）；④ `ShortcutBindingEditor` 修复 ListView 零高度与二级弹窗同 type 2038 z-order 时序（`afterParentDismiss` 90ms），`MenuAlphaBuilder` 覆写 `create()` 提前提升；⑤ 新增 12 个 `BuiltinAction`（已冻结/未冻结/全部列表、节能/锁定模式、7 项系统设置），统一由 `AppListPanel.executeBuiltin()` 执行，列表过滤走 `ninekey_special/pending_filter` 并在 `createView()` 消费，锁定模式由 `hideAppsList()` 拦截。**v7.15 纠偏（用户指出 v7.14 四项未达成）**：① 控制台/汉堡透明度真正根因是 `applyNativePanelAlpha`/`applyNativeMenuAlpha` 每次 `clear()` 原始色缓存导致反复叠乘，改为缓存不清除的幂等缩放；底板与 WebView CSS 统一 `eff = 窗口透明度 × 九键面板不透明度` + `keyboardPanelColor` 底色（不再写死白/黑），次级图层 `menuAlpha × 窗口透明度`；② 不新增设置项，直接复用既有「窗口透明度 / 窗内次级菜单透明度 / 九键面板背景虚化」与「键盘与工作台外观」；③ `ShortcutBindingEditor.MenuAlphaBuilder.create()` 显式 `TYPE_APPLICATION_OVERLAY` + `lp.token = null`，`pickApp()` 容器 70% / ListView 55% 屏高 + `window.setLayout(94%,82%)`，让绑定应用列表真正可见；④ 按 GitHub 历史（`48871b4` 等）还原老版九键语义：短按已冻结/未冻结/全部列表走 `pending_filter`；长按已冻结=一键冻结 `performOneKeyFreeze`、控制/省电=省电暗幕 `showDimOverlay`、隐藏/锁定=隐藏面板+`LockOverlay`；「⚡ 绑定快捷方式」还原 10 项预设 Intent；移除 v7.14 臆造的 7 个系统设置常量与 reduceEffects/lock_mode 开关。**v7.16（用户要求移除多余类空白主页 + 快捷栏改九键）**：① `WebConsoleActivity` 浮层模式空壳 Activity 加透明背景 + `FLAG_NOT_TOUCHABLE` + `dimAmount=0`，新增 `onResume`/`onNewIntent` 的 `enterFloatMode()`，使 singleTask 实例被显式 MAIN intent/最近任务/设置页返回带回前台时立即退后台，只留 2038 浮层，不再出现「和空白主页一样却吃掉主页手势」的多余页面；② `WorkbenchStyle.shortcutKeySizeDp`（36–96dp，默认 48）+ `KeyboardStyleActivity`「快捷栏键位尺寸」滑块；③ `SlotPanels.SearchPanel.renderShortcuts()` 由列表改 `KeycapGridLayout` 九键键帽网格（正方形键帽按宽度自动换行、居中、键位数不限可滚动，底板/键帽/键间距/键盘高度/文字色全部复用 `WorkbenchStyle` 与 `StyleImageStore`；无搜索/排序/过滤，数字键 0→9 + 自由快捷顺序；点按触发、长按弹菜单、末端「＋」键帽直达新增页）；④ `ShortcutBindingEditor` 更名「快捷栏 · 新增与管理」并包进 ScrollView + 94%×86% 窗口。**v7.17（设置迁移 + 快捷栏键位宽高）**：① `WorkbenchSettingsActivity` 主页「九键面板」→「AI悬浮窗」，「子设置」的「键盘与工作台外观」→「工作台外观」，仅保留「工作台」「全局」两组；② 原「九键面板/AI 栏」迁出到 AI 窗汉堡侧边栏 → 新增 `AiFloatStyleActivity`（Manifest 已声明，否则 R8 裁掉 Activity 方法），按「快捷栏（原九键面板）/ 上方对话框（原 AI 栏）」映射，入口经 `EXTRA_SECTION` 自动滚动分组；③ `WorkbenchStyle.shortcutKeyWidthDp`/`shortcutKeyHeightDp`（32–120dp，兼容旧 `shortcutKeySizeDp`）与 `KeycapGridLayout` 宽高独立布局；④ `SlotPanels.applyAppearance()` 将 `aiBarVisible`/`aiBarColor`/`aiBarTextColor`/`AI_BAR` 实时作用于上方对话区，隐藏时快捷栏撑满；`WebConsoleActivity.refreshFloatAppearance()` 供设置改动即时刷新。
+- **键盘避让（v7.07 回退 v7.06，恢复 v7.01/v7.05 已验证方案）**：⚠️ **绝不要用 `aiFloatLp.y/height` + `updateViewLayout` 做避让**，v7.04/v7.06 实证国产 ROM 会把整个浮层重算下移。现 `aiFloatLp` 全屏 `MATCH_PARENT` 恒定（`TOP|START`, x=0 y=0, `ADJUST_NOTHING`），不加探针窗口；`applyFloatingWindow` 给 `aiFloatPanel` 设 `BOTTOM|CENTER_HORIZONTAL` + `bottomMargin=dp(vOffset)`；`applyKeyboardLift` 只改 `aiFloatPanel.height` 缩短 / `bottomMargin` 加大（顶边固定、底边上抬）；`installImeInsetsListener` 与 visibleFrame 轮询都装在 `aiFloatRoot`；窗外点击由 `aiFloatRoot.setOnTouchListener` 几何判定。日志 `AiFloat: ime insets=` / `lift kb= h= bottom=`。
+- **底板透明化 + 背景虚化（v7.08 → v7.09 修正）**：「窗口透明度」滑块从 `aiFloatPanel.setAlpha` 改为只调背景 alpha 通道，文字/图标前景全程不透明。
+  - v7.08：`applyRootCorners` 把底板 `GradientDrawable` 与 `slotBar` 颜色 alpha 化、`content`/`stage` 设 `TRANSPARENT`；`applyWebPanelAlpha` 给 WebView 注入 `<style id="lumetro-panel-alpha">`，`onPageFinished` 补注入；新增 `aiPanelBackgroundBlur` 开关与独立模糊窗 `aiBlurView`。
+  - **v7.09 根因修复**：① v7.08 漏掉全部原生 UI（槽0 搜索 `C_BG/C_CARD/C_ELEVATED`、槽2 任务 `0xFF121214`、抽屉、任务卡等均为硬编码不透明色），新增 `applyNativePanelAlpha(alpha)` 递归遍历 `consoleRootView` 视图树，按 Drawable 对象缓存原色并缩放所有 `ColorDrawable`/`GradientDrawable` 的 background alpha 通道（跳过已单独处理的 `slotBar`，不动 textColor/前景），并装 `OnHierarchyChangeListener` 让动态新增原生子视图自动套用；`SlotPanels.SearchPanel.setPanelAlpha` 改为只存值避免二次缩放；`applyWebPanelAlpha` 同时 alpha 化 `--sider-fill/--layer2/--layer3/--input/--code-bg`。② v7.08 模糊窗 `Color.TRANSPARENT` + `PixelFormat.TRANSPARENT` 违反 AOSP「模糊绘制在窗口 Surface 之下，窗口必须半透明」要求；改为 `PixelFormat.TRANSLUCENT` + 面板同圆角半透明 `GradientDrawable` 底板（`0x28 * alpha` 暗底）、半径 72，用 `aiWm.isCrossWindowBlurEnabled()` 与 `addCrossWindowBlurEnabledListener` 检测/跟随系统模糊开关，不支持时提示一次并仅应用透明；仍**绝不动 `aiFloatLp`**，保住键盘回避。
+- **主页手势（v7.04）**：`MainActivity.onTouchEvent` ACTION_DOWN 返回 true（rootLayout 保持非 clickable 让事件冒泡到 Activity）；上滑 = `summonFloat(0)` 呼出 AI 窗复位搜索页；下滑 = `collapseFloatIfShown()` + `GLOBAL_ACTION_NOTIFICATIONS` 下拉信息栏。
 - **HOME**：`MainActivity` 保持 `CATEGORY_HOME` + `homeToAi=false` 的纯壁纸空白桌面；`onNewIntent` HOME 分支只 `collapseFloat()`，不呼出浮层。
 
 ### 2.3 键盘避让（v7.01 根治版）
@@ -179,16 +202,18 @@ export KEY_PASSWORD=android
 
 ---
 
-## 8. v7.01 待实机验收（用户正在做）
+## 8. v7.08 待实机验收（用户正在做）
 
-> 务必装 **v7.01** 再测，用户此前截图中状态栏 10:58 早于 v7.00 构建 11:09，测的是旧包。
+> 装 **v7.08**：与 v7.02–v7.07 同签名（`d1bb29c2`）可直接覆盖；从 v7.01 及更早升级需先卸载旧版。
 
-1. 点搜索框弹键盘，「搜索/对话/模式」底边抬到键盘之上不被工具栏压住、顶边不动。
-2. 浮层在时再点搜索 → 光标自动聚焦、键盘弹出、底边上抬。
-3. 返回/音量/HOME/电源键、锁屏、关机均收浮层；音量调节照常不被吞。
-4. HOME 回壁纸空白桌面无浮层。
-5. 上滑工作台只呼出浮层不回主页。
-6. 若 ① 仍不避让：抓 `AiFloat` 日志 `ime insets=` 值，为 0 则该 ROM 不给浮层分发 IME insets，需改走反射/Activity 探针，以日志为准再定。
+0. 启动器设置把「窗口透明度」拖到 30%~60% → 底板透出下方内容，但所有文字/图标仍清晰不透明；打开「AI 窗背景虚化」→ 面板背后内容虚化、面板外清晰、AI 窗文字不被糊；键盘弹出时顶边不动、底边上抬且模糊区域同步。
+
+1. 键盘弹出时面板顶边不动、底边上抬到键盘之上（不再下移）：`AiFloat` 日志 `ime insets=` 与 `lift kb= h= bottom=` 应为 `h` 缩短、`bottom` 等量加大。
+2. 呼出 AI 窗后打开「启动器设置」或触发「二次确认弹窗」→ AI 窗立即收起、内容完整可见；`Download/Lumetro/lumetro_debug.log` 中 `FloatYield` 行应见 `new=[SELF=... type=... pkg=...] -> collapseFloat`。若某类浮窗仍被遮挡，把该行与浮窗名称反馈以精确调整规则。
+3. 呼出后 1s 内浮层不自收；弹键盘本体不误收浮层；点面板外仍收起。
+4. 手机控制任务识屏类指令时浮层不提前消失；`openapp`/`chat`/`appsearch` 拉起新应用前浮层先收起。
+5. 主页空白区上滑 → 呼出 AI 窗复位搜索页；下滑 → 拉出下拉通知栏；浮层在时按返回键 → 一次收起浮层（含键盘）。
+6. 无浮层时点搜索键 / 单纯上滑（phase1）→ 呼出 AI 窗复位搜索页+聚焦弹键盘；再点/再上滑 → 隐藏；上滑不松手接下滑（phase2）→ 回空白主页。
 
 ---
 
@@ -196,7 +221,8 @@ export KEY_PASSWORD=android
 
 - 远端：`https://github.com/oldhoho/LumetroLauncher3.git`（注意 oldhoho；README 里旧 queuejw 是移植来源）。
 - token（skill 脚本，禁止明文）：`source /root/.codebuddy/skills/github-connector/scripts/get_token.sh github`，然后 `git push https://oauth2:${GITHUB_TOKEN}@github.com/oldhoho/LumetroLauncher3.git`。
-- **推送状态（2026-12-22 11:44）**：✅ 已推到 `1dfbc51`（v6.85–v7.01 全部改动：真系统浮层 + 空白主页 + 键盘避让根因 + HANDOFF/WORKLOG 更新），远端 main 已核对一致。新会话 `git clone` 即为当前 v7.01 进度。
+- **推送状态（2026-12-22 11:44）**：✅ 已推到 `61911a9`（含 `1dfbc51` v6.85–v7.01 全部改动：真系统浮层 + 空白主页 + 键盘避让根因 + HANDOFF/WORKLOG 更新）。
+- ⚠️ **v7.02 改动当前仍在工作区未提交**（WebConsoleActivity / WorkbenchOverlay / build.gradle.kts / WORKLOG.md / HANDOFF.md）。新会话如需入库，先 `git add -A && git commit -m "v7.02: 搜索键与上滑改悬浮窗开关+上滑接下滑回空白主页+外部动作自动收起"` 再推。
 - 历史推送：`ce7d9ce` = v6.59–v6.84 + README 重制；`4dc6c14` = v6.10–v6.19。
 - 备注：agent-gateway 的 OAuth token（`ghu_`）对 git receive-pack 与 LFS 上传均 403，须用有 repo 写权限的经典 PAT（`ghp_`，用户此前提供，本地历史记录中可提取）；克隆用默认 OAuth token（读权限够）。推送前务必核对 `codexd.py` MD5 `a5680a0d` 未变。
 

@@ -13,6 +13,7 @@ import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -28,9 +29,18 @@ object StyleImageStore {
     const val WORKBENCH = "workbench"
     const val KEYCAP = "keycap"
     const val KEYCAP_FRAME = "keycap_frame"
+    // v7.18: AI 窗顶部标签栏 / 顶部状态栏 / 底部输入栏背景图
+    const val TOP_BAR = "ai_top_bar"
+    const val CHAT_HEADER = "ai_chat_header"
+    const val INPUT_BAR = "ai_input_bar"
+    // v7.19: 输入框下方四槽切换栏背景图
+    const val SLOT_BAR = "ai_slot_bar"
+    // v7.21: 发送按钮自定义图标（透明 PNG，自动压缩到 128px 以内）
+    const val SEND_ICON = "ai_send_icon"
 
     const val MAX_EDGE_BACKGROUND = 1080
     const val MAX_EDGE_KEYCAP = 512
+    const val MAX_EDGE_ICON = 128
 
     private const val DIR = "style_images"
     private const val MAX_FILE_BYTES = 400 * 1024
@@ -96,7 +106,7 @@ object StyleImageStore {
                     bitmap = scaled
                 }
 
-                saveCompressed(bitmap, file(context, key))
+                saveCompressed(bitmap, file(context, key), key)
                 cache.put(key, bitmap)
                 true
             } catch (e: Exception) {
@@ -104,8 +114,30 @@ object StyleImageStore {
             }
         }
 
-    private fun saveCompressed(bitmap: Bitmap, target: File) {
+    /** Java 调用入口：同步导入一张 DIY 背景/键帽图片（在后台线程调用）。 */
+    fun importSync(context: Context, key: String, uri: Uri, maxEdge: Int): Boolean =
+        runBlocking(Dispatchers.IO) { import(context, key, uri, maxEdge) }
+
+    private fun saveCompressed(bitmap: Bitmap, target: File, key: String) {
         target.parentFile?.mkdirs()
+        if (key == SEND_ICON) {
+            // 图标保留透明通道用 PNG；import 已按 MAX_EDGE_ICON 缩放，超限时继续降采样
+            var bmp = bitmap
+            while (true) {
+                val output = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, output)
+                if (output.size() <= MAX_FILE_BYTES || bmp.width <= 32) {
+                    target.writeBytes(output.toByteArray())
+                    return
+                }
+                bmp = Bitmap.createScaledBitmap(
+                    bmp,
+                    (bmp.width * 3 / 4).coerceAtLeast(1),
+                    (bmp.height * 3 / 4).coerceAtLeast(1),
+                    true
+                )
+            }
+        }
         var quality = 85
         while (true) {
             val output = ByteArrayOutputStream()
@@ -119,7 +151,7 @@ object StyleImageStore {
     }
 
     private fun file(context: Context, key: String): File =
-        File(File(context.filesDir, DIR), "$key.jpg")
+        File(File(context.filesDir, DIR), if (key == SEND_ICON) "$key.png" else "$key.jpg")
 }
 
 /**

@@ -90,6 +90,10 @@ public final class SlotPanels {
         /** v6.69: 任务记录——读取/切换诊断完整反馈，返回切换后状态 */
         boolean getDiagFullState();
         boolean toggleDiagFull();
+        /** v7.18: AI窗外观 DIY 背景图选择 / 状态 / 清除（在浮层内直接完成，无需跳 Activity） */
+        void pickStyleImage(String key);
+        boolean hasStyleImage(String key);
+        void clearStyleImage(String key);
         /** v6.69: 任务记录——任务经验 JSON */
         String getSearchExpJson();
         /** v6.69: 任务记录——清空任务经验，返回是否成功 */
@@ -173,6 +177,248 @@ public final class SlotPanels {
         private final boolean[] expClean = {false};     // 清理数据
         private boolean expMore = false;                // 更多入口（手动编程/控制台/设置）
         private android.widget.ScrollView historyScroll;
+        // v7.09: 原生背景透明度由 WebConsoleActivity.applyNativePanelAlpha 统一遍历处理，
+        // 此处不再单独缩放 inputBox，避免与统一遍历叠加造成二次透明。
+        private FrameLayout inputBox;
+        // v7.18: DIY 顶部/底部 UI 引用
+        private LinearLayout tabRow;
+        private LinearLayout chatHeader;
+        private View chatDivider;
+        private LinearLayout inputRow;
+        private TextView aiSendBtn;
+        private float panelAlpha = 1.0f;
+        private float menuAlpha = 1.0f;
+
+        public void setPanelAlpha(float alpha) {
+            panelAlpha = Math.min(Math.max(alpha, 0.3f), 1.0f);
+        }
+
+        /** v7.13: 汉堡侧边栏属次级图层，独立受「窗内次级菜单透明度」控制，
+         *  与主底板透明度解耦；文字/图标前景不动。 */
+        public void setMenuAlpha(float alpha) {
+            menuAlpha = Math.min(Math.max(alpha, 0.3f), 1.0f);
+            if (drawerPanel != null) {
+                int a = Math.round(menuAlpha * ((C_DRAWER_BG >>> 24) & 0xFF));
+                drawerPanel.setBackgroundColor((a << 24) | (C_DRAWER_BG & 0x00FFFFFF));
+            }
+            if (drawerMask != null) {
+                int a = Math.round(menuAlpha * 0x99);
+                drawerMask.setBackgroundColor(a << 24);
+            }
+        }
+
+        /** v7.17: 从汉堡栏进入 AI悬浮窗外观设置（快捷栏 / 上方对话框分区）。 */
+        private void openFloatStyle(String section) {
+            try {
+                c.startActivity(new android.content.Intent(c,
+                        ru.queuejw.lumetro.components.freeform.AiFloatStyleActivity.class)
+                        .putExtra(ru.queuejw.lumetro.components.freeform.AiFloatStyleActivity.EXTRA_SECTION, section));
+            } catch (Throwable ignored) {}
+        }
+
+        /** 按底色、不透明度与背景图构造 DIY 背景。 */
+        private android.graphics.drawable.Drawable diyBg(String colorHex, int alpha, String imageKey) {
+            int rgb = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(colorHex) & 0x00FFFFFF;
+            android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+            gd.setColor((Math.round(alpha * 2.55f) << 24) | rgb);
+            android.graphics.drawable.Drawable img = ru.queuejw.lumetro.components.freeform.StyleImageStore.INSTANCE
+                    .background(c, imageKey, alpha);
+            return img == null ? gd : new android.graphics.drawable.LayerDrawable(
+                    new android.graphics.drawable.Drawable[]{gd, img});
+        }
+
+        private void setDiyBackground(View v, android.graphics.drawable.Drawable bg, int cornerDp) {
+            if (v == null) return;
+            if (cornerDp > 0 && bg instanceof android.graphics.drawable.GradientDrawable) {
+                ((android.graphics.drawable.GradientDrawable) bg).setCornerRadius(dp(c, cornerDp));
+            }
+            v.setBackgroundDrawable(bg);
+        }
+
+        /** v7.18: 应用 AI悬浮窗外观 DIY（上方对话框 / 快捷栏 / 顶部标签栏 / 状态栏 / 底部输入栏）。 */
+        public void applyAppearance() {
+            if (chatWrap == null || shortcutScroll == null) return;
+            final ru.queuejw.lumetro.components.freeform.WorkbenchStyle style =
+                    new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(c);
+            final ru.queuejw.lumetro.components.freeform.StyleImageStore store =
+                    ru.queuejw.lumetro.components.freeform.StyleImageStore.INSTANCE;
+
+            // ① 上方对话框（原「AI 栏」）
+            android.graphics.drawable.Drawable chatBg = diyBg(style.getAiBarColor(), 100, store.AI_BAR);
+            chatWrap.setBackgroundDrawable(chatBg);
+            chatScroll.setBackgroundDrawable(chatBg);
+            int chatTextColor = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getAiBarTextColor());
+            applyTextColorTree(chatWrap, chatTextColor);
+            chatWrap.setVisibility(style.getAiBarVisible() ? View.VISIBLE : View.GONE);
+            // 隐藏上方对话框时，快捷栏自动撑满剩余空间，避免留白
+            LinearLayout.LayoutParams slp = (LinearLayout.LayoutParams) shortcutScroll.getLayoutParams();
+            if (slp != null) {
+                slp.height = style.getAiBarVisible()
+                        ? dp(c, style.getKeyboardHeightDp()) : 0;
+                slp.weight = style.getAiBarVisible() ? 0f : 1f;
+                shortcutScroll.setLayoutParams(slp);
+            }
+
+            // ② 顶部状态栏（chatHeader）
+            if (chatHeader != null) {
+                chatHeader.setVisibility(style.getChatHeaderVisible() ? View.VISIBLE : View.GONE);
+                setDiyBackground(chatHeader, diyBg(style.getChatHeaderColor(), 100, store.CHAT_HEADER), 0);
+                int hc = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                        .colorOf(style.getChatHeaderTextColor());
+                applyTextColorTree(chatHeader, hc);
+                for (int i = 0; i < chatHeader.getChildCount(); i++) {
+                    View ch = chatHeader.getChildAt(i);
+                    if (ch instanceof TextView) ((TextView) ch).setTextSize(
+                            TypedValue.COMPLEX_UNIT_SP, style.getChatHeaderTextSizeSp());
+                }
+            }
+            if (chatDivider != null) {
+                chatDivider.setBackgroundColor(ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                        .colorOf(style.getChatHeaderColor()));
+            }
+
+            // ③ 顶部标签栏（tabRow）
+            if (tabRow != null) {
+                tabRow.setVisibility(style.getTopBarVisible() ? View.VISIBLE : View.GONE);
+                setDiyBackground(tabRow, diyBg(style.getTopBarColor(), style.getTopBarAlpha(), store.TOP_BAR),
+                        style.getTopBarCornerDp());
+                LinearLayout.LayoutParams tlp = (LinearLayout.LayoutParams) tabRow.getLayoutParams();
+                if (tlp != null) {
+                    tlp.height = style.getTopBarHeightDp() > 0 ? dp(c, style.getTopBarHeightDp())
+                            : ViewGroup.LayoutParams.WRAP_CONTENT;
+                    tabRow.setLayoutParams(tlp);
+                }
+                for (int i = 0; i < tabRow.getChildCount(); i++) {
+                    View tv = tabRow.getChildAt(i);
+                    if (tv instanceof TextView) ((TextView) tv).setTextSize(
+                            TypedValue.COMPLEX_UNIT_SP, style.getTopBarTextSizeSp());
+                }
+                refreshTabColors();
+            }
+
+            // ④ 底部输入栏与发送按钮
+            if (inputBox != null) {
+                inputBox.setVisibility(style.getInputBarVisible() ? View.VISIBLE : View.GONE);
+                setDiyBackground(inputBox, diyBg(style.getInputBarColor(), style.getInputBarAlpha(), store.INPUT_BAR),
+                        style.getInputBarCornerDp());
+                LinearLayout.LayoutParams ilp = (LinearLayout.LayoutParams) inputBox.getLayoutParams();
+                if (ilp != null) {
+                    ilp.height = style.getInputBarHeightDp() > 0 ? dp(c, style.getInputBarHeightDp())
+                            : ViewGroup.LayoutParams.WRAP_CONTENT;
+                    inputBox.setLayoutParams(ilp);
+                }
+            }
+            if (inputRow != null) inputRow.setGravity(Gravity.CENTER_VERTICAL);
+            input.setTextColor(ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getInputBarTextColor()));
+            input.setHintTextColor(ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getInputBarHintColor()));
+            input.setHint(style.getInputBarHint());
+            input.setTextSize(TypedValue.COMPLEX_UNIT_SP, style.getInputBarTextSizeSp());
+            if (aiSendBtn != null) {
+                aiSendBtn.setVisibility(style.getSendBtnVisible() ? View.VISIBLE : View.GONE);
+                aiSendBtn.setText(style.getSendBtnText());
+                aiSendBtn.setTextColor(ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                        .colorOf(style.getSendBtnTextColor()));
+                aiSendBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, style.getSendBtnTextSizeSp());
+                // v7.19: 发送键图标（写入 sendBtnText）+ 形状可选
+                android.graphics.drawable.GradientDrawable sbg = new android.graphics.drawable.GradientDrawable();
+                android.graphics.drawable.Drawable sendBg = sbg;
+                int sh = style.getSendBtnShape();
+                int bw = ViewGroup.LayoutParams.WRAP_CONTENT, bh = ViewGroup.LayoutParams.WRAP_CONTENT;
+                int btnColor = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                        .colorOf(style.getSendBtnColor());
+                if (sh == 4) {
+                    sbg.setColor(android.graphics.Color.TRANSPARENT);
+                } else {
+                    sbg.setColor(btnColor);
+                    if (sh == 1) { // 圆形
+                        sbg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+                        bw = bh = dp(c, 42);
+                    } else if (sh == 2) { // 胶囊
+                        sbg.setCornerRadius(dp(c, 999));
+                        bh = dp(c, 40);
+                    } else if (sh == 3) { // 菱形（GradientDrawable 无 DIAMOND 形状，自绘）
+                        sendBg = new DiamondDrawable(btnColor);
+                        bw = bh = dp(c, 46);
+                    } else {
+                        sbg.setCornerRadius(dp(c, 10));
+                    }
+                }
+                aiSendBtn.setBackgroundDrawable(sendBg);
+                // v7.21: 发送按钮自定义图标（导入时已自动压缩到 ≤128px PNG）
+                android.graphics.Bitmap iconBm = store.load(c, store.SEND_ICON);
+                if (iconBm != null) {
+                    int iconDp = Math.max(18, Math.min(36, style.getSendBtnTextSizeSp() * 2));
+                    int sz = dp(c, iconDp);
+                    android.graphics.Bitmap scaled = android.graphics.Bitmap.createScaledBitmap(iconBm, sz, sz, true);
+                    android.graphics.drawable.BitmapDrawable icon =
+                            new android.graphics.drawable.BitmapDrawable(c.getResources(), scaled);
+                    icon.setBounds(0, 0, sz, sz);
+                    aiSendBtn.setText("");
+                    aiSendBtn.setCompoundDrawables(icon, null, null, null);
+                    aiSendBtn.setPadding(dp(c, 10), dp(c, 6), dp(c, 10), dp(c, 6));
+                } else {
+                    aiSendBtn.setText(style.getSendBtnText());
+                    aiSendBtn.setCompoundDrawables(null, null, null, null);
+                    aiSendBtn.setPadding(dp(c, 13), dp(c, 9), dp(c, 13), dp(c, 9));
+                }
+                LinearLayout.LayoutParams blp = (LinearLayout.LayoutParams) aiSendBtn.getLayoutParams();
+                if (blp != null) {
+                    blp.width = bw;
+                    blp.height = bh;
+                    aiSendBtn.setLayoutParams(blp);
+                }
+            }
+            renderShortcuts();
+        }
+
+        /** v7.18: 标签栏文字/选中底色随 DIY 变化。 */
+        private void refreshTabColors() {
+            if (tabs == null || tabs[0] == null) return;
+            ru.queuejw.lumetro.components.freeform.WorkbenchStyle style =
+                    new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(c);
+            int normal = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getTopBarTextColor());
+            int active = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getTopBarActiveColor());
+            int activeBg = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getTopBarActiveBgColor());
+            int normalBg = Color.TRANSPARENT;
+            for (int i = 0; i < tabs.length; i++) {
+                if (tabs[i] == null) continue;
+                tabs[i].setTextColor(i == activeTab ? active : normal);
+                tabs[i].setBackgroundColor(i == activeTab ? activeBg : normalBg);
+            }
+        }
+
+        private static void applyTextColorTree(View v, int color) {
+            if (v instanceof TextView) ((TextView) v).setTextColor(color);
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++) applyTextColorTree(g.getChildAt(i), color);
+            }
+        }
+
+        /** v7.11: 原生搜索面板返回键逐级消费：抽屉 → 非默认 tab → 展开的历史区。 */
+        public boolean onBack() {
+            if (drawerOpen) { closeDrawer(); return true; }
+            if (activeTab != 0) { onTab(0); return true; }
+            if (historyExpanded) {
+                historyExpanded = false;
+                if (historyScroll != null) historyScroll.setVisibility(View.GONE);
+                if (historyArrow != null) historyArrow.setText("▸  任务记录");
+                return true;
+            }
+            return false;
+        }
+
+        /** v7.12: 窗内次级弹窗统一走这里——提升窗口属性到 AI 浮层之上，不收起浮层。 */
+        private void showMenuDialog(android.app.AlertDialog.Builder b) {
+            WebConsoleActivity.showFloatingDialog(b);
+        }
 
         public SearchPanel(Context c, Host host) {
             this.c = c;
@@ -265,10 +511,9 @@ public final class SlotPanels {
             root.setOrientation(LinearLayout.VERTICAL);
             root.setBackgroundColor(C_BG);
 
-            // tab 行（v6.66: 左侧加汉堡按钮）
-            LinearLayout tabRow = new LinearLayout(c);
+            // tab 行（v6.66: 左侧加汉堡按钮；v7.18: 外观由 applyAppearance 统一应用）
+            tabRow = new LinearLayout(c);
             tabRow.setOrientation(LinearLayout.HORIZONTAL);
-            tabRow.setBackgroundColor(C_CARD);
             // v6.85: 汉堡按钮改线性三横线（去 emoji ☰），略收紧点击区。
             TextView burger = label(c, "≡", 22, C_TEXT);
             burger.setGravity(Gravity.CENTER);
@@ -306,9 +551,8 @@ public final class SlotPanels {
             chatScroll.setLayoutParams(new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)); // 占大头，填满分配空间
             // v6.72: 日志区标题栏——右上角清空图标移除、文字视觉弱化；标题栏承载模式/速度/提示词
-            LinearLayout chatHeader = new LinearLayout(c);
+            chatHeader = new LinearLayout(c);
             chatHeader.setOrientation(LinearLayout.HORIZONTAL);
-            chatHeader.setBackgroundColor(C_ELEVATED); // v6.85: 与输入栏/键盘同色系
             chatStatus = label(c, "●  手机控制 · 就绪", 12, C_SUB); // v6.85: 去 📱，改状态点
             chatStatus.setSingleLine(true);
             chatStatus.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
@@ -323,8 +567,7 @@ public final class SlotPanels {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             chatWrap.addView(chatScroll);
             // 底部分割线
-            View chatDivider = new View(c);
-            chatDivider.setBackgroundColor(0xFF2A2A30);
+            chatDivider = new View(c);
             chatWrap.addView(chatDivider, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 1));
             // weight=1 占大头；无对话时显示引导语而非隐藏，保持手机控制主页形态。
@@ -339,9 +582,12 @@ public final class SlotPanels {
             shortcutGrid.setGravity(Gravity.TOP);
             shortcutScroll.addView(shortcutGrid, new ScrollView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            // v6.85: 快捷区从固定 132dp 压到 86dp（约两行紧凑条目），把空间让给上方日志区。
+            // v7.16: 快捷区改九键键帽网格，高度直接跟随九键面板「键盘高度」（renderShortcuts 每次同步）。
+            // v7.21: 快捷键区域最小高度 80dp，避免键盘避让时被压扁。
+            shortcutScroll.setMinimumHeight(dp(c, 80));
             root.addView(shortcutScroll, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(c, 86)));
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(c, Math.max(80, new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(c).getKeyboardHeightDp()))));
 
             // 底部搜索框（保持在底部原位）
             input.setHint("输入应用名 / 九键拼音…");
@@ -389,20 +635,15 @@ public final class SlotPanels {
             // 按钮落点仍在框内，不会被误判为框外点击而触清空）。
             // v6.85: 输入栏底色改 C_ELEVATED——与微信输入法深色键盘背景同色，键盘弹起无割裂色带；
             //        发送按钮由高饱和蓝文字块收敛为同色系圆角图标键。
-            FrameLayout inputBox = new FrameLayout(c);
-            inputBox.setBackgroundColor(C_ELEVATED);
-            LinearLayout inputRow = new LinearLayout(c);
+            inputBox = new FrameLayout(c);
+            setPanelAlpha(panelAlpha);
+            inputRow = new LinearLayout(c);
             inputRow.setOrientation(LinearLayout.HORIZONTAL);
             inputRow.setGravity(Gravity.CENTER_VERTICAL);
             inputRow.addView(input, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            TextView aiSendBtn = label(c, "➤", 18, Color.WHITE); // v6.85: 去「AI」文字，图标化
+            aiSendBtn = label(c, "➤", 18, Color.WHITE); // v6.85: 去「AI」文字，图标化
             aiSendBtn.setGravity(Gravity.CENTER);
-            android.graphics.drawable.GradientDrawable sendBg =
-                    new android.graphics.drawable.GradientDrawable();
-            sendBg.setColor(C_ACCENT);
-            sendBg.setCornerRadius(dp(c, 10));
-            aiSendBtn.setBackgroundDrawable(sendBg);
             aiSendBtn.setPadding(dp(c, 13), dp(c, 9), dp(c, 13), dp(c, 9));
             aiSendBtn.setOnClickListener(v -> submitToAiChat());
             inputRow.addView(aiSendBtn, new LinearLayout.LayoutParams(
@@ -420,7 +661,7 @@ public final class SlotPanels {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             buildDrawer();
 
-            renderShortcuts();
+            applyAppearance();
             registerChatListener();
             refreshChat();
             return drawerRoot;
@@ -440,7 +681,7 @@ public final class SlotPanels {
             suppressShortcutRender = false;
             chatWrap.setVisibility(View.VISIBLE);
             try { host.sendDeviceCommand(text); }
-            catch (Throwable t) { Toast.makeText(c, "发送失败：" + t.getMessage(), Toast.LENGTH_SHORT).show(); }
+            catch (Throwable t) { ru.queuejw.lumetro.utils.FloatToast.show(c, "发送失败：" + t.getMessage(), Toast.LENGTH_SHORT); }
         }
 
         /** v6.74: 右侧「➤ AI」按钮——把整句发到 AI对话槽（chat 纯对话）并切到其界面。
@@ -469,7 +710,7 @@ public final class SlotPanels {
                 suppressShortcutRender = false;
             }
             try { host.sendToAiChat(text); }
-            catch (Throwable t) { Toast.makeText(c, "发送失败：" + t.getMessage(), Toast.LENGTH_SHORT).show(); }
+            catch (Throwable t) { ru.queuejw.lumetro.utils.FloatToast.show(c, "发送失败：" + t.getMessage(), Toast.LENGTH_SHORT); }
         }
 
         /** 订阅 AiConsoleClient 消息变化 → 刷新顶部对话区（主线程）。 */
@@ -774,7 +1015,7 @@ public final class SlotPanels {
             long now = System.currentTimeMillis();
             if (now - lastClearTap > 2500L) {
                 lastClearTap = now;
-                android.widget.Toast.makeText(c, "再点一次「清空」确认删除对话记录", android.widget.Toast.LENGTH_SHORT).show();
+                ru.queuejw.lumetro.utils.FloatToast.show(c, "再点一次「清空」确认删除对话记录", android.widget.Toast.LENGTH_SHORT);
                 return;
             }
             lastClearTap = 0L;
@@ -785,7 +1026,7 @@ public final class SlotPanels {
             renderedChatSignatures.clear();
             lastRenderedCurrentSeq = -1;
             showChatEmptyHint();
-            android.widget.Toast.makeText(c, "对话区任务记录已清空", android.widget.Toast.LENGTH_SHORT).show();
+            ru.queuejw.lumetro.utils.FloatToast.show(c, "对话区任务记录已清空", android.widget.Toast.LENGTH_SHORT);
         }
 
         /** 无对话时：日志区显示引导语，保持手机控制主页形态。 */
@@ -839,6 +1080,7 @@ public final class SlotPanels {
 
         /** 侧边汉堡抽屉：内嵌历史面板（折叠展开）/ 手动编程 / 控制台。 */
         private void buildDrawer() {
+            drawerRoot.setTag("lumetro_menu_layer");   // v7.13: 次级图层，主底板遍历跳过
             drawerMask = new View(c);
             drawerMask.setBackgroundColor(0x99000000);
             drawerMask.setVisibility(View.GONE);
@@ -854,6 +1096,25 @@ public final class SlotPanels {
             TextView title = label(c, "快捷入口", 15, C_TEXT); // v6.85: 去 ☰
             title.setPadding(dp(c, 4), dp(c, 4), dp(c, 4), dp(c, 10));
             panel.addView(title);
+
+            // v7.18: AI悬浮窗外观 DIY 直接以折叠分组内嵌汉堡侧边栏（不再跳转 Activity，彻底规避遮挡）
+            final TextView diyArrow = label(c, "▸  AI窗外观 DIY", 14, C_TEXT);
+            diyArrow.setPadding(dp(c, 10), dp(c, 12), dp(c, 10), dp(c, 12));
+            final android.widget.ScrollView diyScroll = new android.widget.ScrollView(c);
+            final LinearLayout diyBox = new LinearLayout(c);
+            diyBox.setOrientation(LinearLayout.VERTICAL);
+            diyScroll.addView(diyBox, new android.widget.ScrollView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            diyScroll.setVisibility(View.GONE);
+            diyArrow.setOnClickListener(v -> {
+                boolean open = diyScroll.getVisibility() != View.VISIBLE;
+                diyScroll.setVisibility(open ? View.VISIBLE : View.GONE);
+                diyArrow.setText((open ? "▾  " : "▸  ") + "AI窗外观 DIY");
+            });
+            panel.addView(diyArrow);
+            panel.addView(diyScroll, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            buildDiyPanel(diyBox);
 
             // v6.67: 历史面板直接内嵌在汉堡栏——点击标题折叠/展开，不再跳到手机控制槽。
             historySection = new LinearLayout(c);
@@ -898,6 +1159,441 @@ public final class SlotPanels {
             panel.setLayoutParams(dp_);
             panel.setTranslationX(-dp(c, 260));
             drawerRoot.addView(panel, dp_);
+            setMenuAlpha(menuAlpha);   // v7.13: 懒加载抽屉立即套用当前次级透明度
+        }
+
+        // ================================================================
+        // v7.18: AI窗外观 DIY（全内嵌汉堡栏，零 Activity 跳转、零遮挡）
+        // ================================================================
+        private void applyDiy() {
+            try { applyAppearance(); } catch (Throwable ignored) {}
+            try { WebConsoleActivity.refreshFloatAppearance(); } catch (Throwable ignored) {}
+        }
+
+        /** 可折叠 DIY 小节，默认收起。 */
+        private LinearLayout diySection(LinearLayout parent, String title) {
+            LinearLayout card = new LinearLayout(c);
+            card.setOrientation(LinearLayout.VERTICAL);
+            android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+            bg.setColor(C_ELEVATED);
+            bg.setCornerRadius(dp(c, 8));
+            card.setBackgroundDrawable(bg);
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cp.setMargins(0, 0, 0, dp(c, 6));
+            card.setLayoutParams(cp);
+            final TextView head = label(c, "▸  " + title, 12, C_ACCENT);
+            head.setPadding(dp(c, 10), dp(c, 10), dp(c, 10), dp(c, 10));
+            final LinearLayout body = new LinearLayout(c);
+            body.setOrientation(LinearLayout.VERTICAL);
+            body.setVisibility(View.GONE);
+            body.setPadding(dp(c, 6), 0, dp(c, 6), dp(c, 6));
+            head.setOnClickListener(v -> {
+                boolean open = body.getVisibility() != View.VISIBLE;
+                body.setVisibility(open ? View.VISIBLE : View.GONE);
+                head.setText((open ? "▾  " : "▸  ") + title);
+            });
+            card.addView(head);
+            card.addView(body);
+            parent.addView(card);
+            return body;
+        }
+
+        private void diySwitch(LinearLayout p, String title, boolean get,
+                               java.util.function.Consumer<Boolean> set) {
+            final android.widget.Switch sw = new android.widget.Switch(c);
+            sw.setChecked(get);
+            sw.setText(title);
+            sw.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            sw.setTextColor(C_TEXT);
+            sw.setPadding(dp(c, 6), dp(c, 6), dp(c, 6), dp(c, 6));
+            sw.setOnCheckedChangeListener((btn, checked) -> { set.accept(checked); applyDiy(); });
+            p.addView(sw, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        private void diySlider(LinearLayout p, String title, int min, int max, int get,
+                               String unit, java.util.function.Consumer<Integer> set) {
+            LinearLayout row = new LinearLayout(c);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(c, 6), dp(c, 4), dp(c, 6), 0);
+            TextView t = label(c, title, 11, C_TEXT);
+            t.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            final TextView val = label(c, get + unit, 11, C_ACCENT);
+            val.setPadding(dp(c, 6), 0, 0, 0);
+            row.addView(t);
+            row.addView(val);
+            p.addView(row, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            android.widget.SeekBar sb = new android.widget.SeekBar(c);
+            sb.setMax(max - min);
+            sb.setProgress(get - min);
+            sb.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(android.widget.SeekBar s, int prog, boolean fromUser) {
+                    if (!fromUser) return;
+                    int v = min + prog;
+                    val.setText(v + unit);
+                    set.accept(v);
+                    applyDiy();
+                }
+                @Override public void onStartTrackingTouch(android.widget.SeekBar s) {}
+                @Override public void onStopTrackingTouch(android.widget.SeekBar s) {}
+            });
+            p.addView(sb, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        /** v7.19: 发送键菱形底板（Android GradientDrawable 无 DIAMOND 常量） */
+        private static final class DiamondDrawable extends android.graphics.drawable.Drawable {
+            private final android.graphics.Paint paint =
+                    new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Path path = new android.graphics.Path();
+            DiamondDrawable(int color) { paint.setColor(color); }
+            @Override public void draw(android.graphics.Canvas canvas) {
+                android.graphics.Rect b = getBounds();
+                if (b.isEmpty()) return;
+                int cx = b.centerX(), cy = b.centerY();
+                path.reset();
+                path.moveTo(cx, b.top);
+                path.lineTo(b.right, cy);
+                path.lineTo(cx, b.bottom);
+                path.lineTo(b.left, cy);
+                path.close();
+                canvas.drawPath(path, paint);
+            }
+            @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }
+            @Override public void setColorFilter(android.graphics.ColorFilter cf) { paint.setColorFilter(cf); }
+            @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+        }
+
+        /** v7.19: 预设色板（调色板选择颜色） */
+        private static final int[] DIY_PALETTE = {
+                0xFFF44336, 0xFFE91E63, 0xFF9C27B0, 0xFF673AB7, 0xFF3F51B5,
+                0xFF2196F3, 0xFF03A9F4, 0xFF00BCD4, 0xFF009688, 0xFF4CAF50,
+                0xFF8BC34A, 0xFFCDDC39, 0xFFFFEB3B, 0xFFFFC107, 0xFFFF9800,
+                0xFFFF5722, 0xFF795548, 0xFF9E9E9E, 0xFF607D8B, 0xFFFFFFFF,
+                0xFF141414, 0xFF1E2023, 0xFF2E2E2E, 0xFF5573E8, 0xFF4A7DFF
+        };
+
+        /** v7.19: 汉堡栏内颜色设置改用调色板（预设色块 + HSV 取色 + 手动 hex），保留原色 alpha。 */
+        private void diyColor(LinearLayout p, String title, java.util.function.Supplier<String> get,
+                              java.util.function.Consumer<String> set) {
+            final TextView[] item = new TextView[1];
+            item[0] = drawerItem(title + "：" + get.get(), () -> showDiyColorPicker(title, get.get(), set, item[0]));
+            p.addView(item[0]);
+        }
+
+        private void showDiyColorPicker(String title, String initialHex,
+                                        java.util.function.Consumer<String> set, TextView item) {
+            final String baseHex = initialHex == null ? "#FFFFFFFF" : initialHex;
+            final int baseColor = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.colorOf(baseHex);
+            final float[] hsv = new float[3];
+            android.graphics.Color.colorToHSV(baseColor, hsv);
+            final int baseAlpha = (baseColor >>> 24) & 0xFF;
+
+            LinearLayout box = new LinearLayout(c);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(c, 12), dp(c, 10), dp(c, 12), dp(c, 10));
+
+            final View preview = new View(c);
+            preview.setBackgroundColor(baseColor);
+            android.graphics.drawable.GradientDrawable pbg = new android.graphics.drawable.GradientDrawable();
+            pbg.setColor(baseColor);
+            pbg.setCornerRadius(dp(c, 6));
+            pbg.setStroke(dp(c, 1), 0x66FFFFFF);
+            preview.setBackgroundDrawable(pbg);
+            final android.widget.EditText et = new android.widget.EditText(c);
+            et.setText(baseHex);
+            et.setTextColor(C_TEXT);
+            et.setSingleLine(true);
+            et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            LinearLayout top = new LinearLayout(c);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            top.addView(preview, new LinearLayout.LayoutParams(dp(c, 34), dp(c, 34)));
+            LinearLayout.LayoutParams etlp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            etlp.leftMargin = dp(c, 8);
+            top.addView(et, etlp);
+            box.addView(top);
+
+            // 预设色板网格
+            LinearLayout palette = new LinearLayout(c);
+            palette.setOrientation(LinearLayout.HORIZONTAL);
+            palette.setGravity(Gravity.CENTER);
+            int col = 0;
+            final java.util.function.Consumer<Integer>[] updateColor = new java.util.function.Consumer[1];
+            for (int color : DIY_PALETTE) {
+                View sw = new View(c);
+                android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+                gd.setColor(color);
+                gd.setCornerRadius(dp(c, 4));
+                gd.setStroke(dp(c, 1), 0x55FFFFFF);
+                sw.setBackgroundDrawable(gd);
+                palette.addView(sw, new LinearLayout.LayoutParams(dp(c, 28), dp(c, 28)));
+                LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) sw.getLayoutParams();
+                lp.setMargins(dp(c, 2), dp(c, 4), dp(c, 2), dp(c, 4));
+                final int c2 = color;
+                sw.setOnClickListener(v -> updateColor[0].accept(c2));
+                if (++col == 5) {
+                    box.addView(palette);
+                    palette = new LinearLayout(c);
+                    palette.setOrientation(LinearLayout.HORIZONTAL);
+                    palette.setGravity(Gravity.CENTER);
+                    col = 0;
+                }
+            }
+            if (col > 0) box.addView(palette);
+
+            // HSV 取色条：色相 / 饱和度 / 明度
+            final android.widget.SeekBar sbH = new android.widget.SeekBar(c);
+            final android.widget.SeekBar sbS = new android.widget.SeekBar(c);
+            final android.widget.SeekBar sbV = new android.widget.SeekBar(c);
+            sbH.setMax(359); sbS.setMax(100); sbV.setMax(100);
+            sbH.setProgress(Math.round(hsv[0]));
+            sbS.setProgress(Math.round(hsv[1] * 100));
+            sbV.setProgress(Math.round(hsv[2] * 100));
+            TextView hLab = label(c, "色相", 11, C_SUB);
+            TextView sLab = label(c, "饱和度", 11, C_SUB);
+            TextView vLab = label(c, "明度", 11, C_SUB);
+            box.addView(hLab); box.addView(sbH);
+            box.addView(sLab); box.addView(sbS);
+            box.addView(vLab); box.addView(sbV);
+
+            final android.widget.SeekBar[] bars = {sbH, sbS, sbV};
+            updateColor[0] = color -> {
+                android.graphics.Color.colorToHSV(color, hsv);
+                sbH.setProgress(Math.round(hsv[0]));
+                sbS.setProgress(Math.round(hsv[1] * 100));
+                sbV.setProgress(Math.round(hsv[2] * 100));
+                String hex = String.format("#%02X%02X%02X",
+                        (color >>> 16) & 0xFF, (color >>> 8) & 0xFF, color & 0xFF);
+                et.setText(hex);
+                pbg.setColor(color);
+                preview.setBackgroundDrawable(pbg);
+            };
+            android.widget.SeekBar.OnSeekBarChangeListener l =
+                    new android.widget.SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(android.widget.SeekBar s, int prog, boolean fromUser) {
+                    if (!fromUser) return;
+                    hsv[0] = sbH.getProgress();
+                    hsv[1] = sbS.getProgress() / 100f;
+                    hsv[2] = sbV.getProgress() / 100f;
+                    int rgb = android.graphics.Color.HSVToColor(hsv);
+                    String hex = String.format("#%02X%02X%02X",
+                            (rgb >>> 16) & 0xFF, (rgb >>> 8) & 0xFF, rgb & 0xFF);
+                    et.setText(hex);
+                    pbg.setColor(rgb);
+                    preview.setBackgroundDrawable(pbg);
+                }
+                @Override public void onStartTrackingTouch(android.widget.SeekBar s) {}
+                @Override public void onStopTrackingTouch(android.widget.SeekBar s) {}
+            };
+            for (android.widget.SeekBar sb : bars) sb.setOnSeekBarChangeListener(l);
+
+            showMenuDialog(new android.app.AlertDialog.Builder(c)
+                    .setTitle(title + "（调色板）")
+                    .setView(box)
+                    .setPositiveButton("确定", (d, w) -> {
+                        String hex = et.getText().toString().trim();
+                        try {
+                            int parsed = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.colorOf(hex);
+                            // 保留原色 alpha，让"不透明度"独立设置继续生效
+                            String merged = String.format("#%02X%02X%02X%02X",
+                                    baseAlpha, (parsed >>> 16) & 0xFF, (parsed >>> 8) & 0xFF, parsed & 0xFF);
+                            set.accept(merged);
+                            if (item != null) item.setText(title + "：" + merged);
+                            applyDiy();
+                        } catch (Throwable ignored) {}
+                    })
+                    .setNegativeButton("取消", null));
+        }
+
+        private void diyText(LinearLayout p, String title, java.util.function.Supplier<String> get,
+                             java.util.function.Consumer<String> set) {
+            p.addView(drawerItem(title + "：" + get.get(), () -> {
+                final android.widget.EditText et = new android.widget.EditText(c);
+                et.setText(get.get());
+                et.setTextColor(C_TEXT);
+                et.setSingleLine(true);
+                showMenuDialog(new android.app.AlertDialog.Builder(c)
+                        .setTitle(title)
+                        .setView(et)
+                        .setPositiveButton("确定", (d, w) -> {
+                            set.accept(et.getText().toString().trim());
+                            applyDiy();
+                        })
+                        .setNegativeButton("取消", null));
+            }));
+        }
+
+        /** v7.19: 选择后即时刷新设置项上显示的风格名（原实现只改样式、不更新文字）。 */
+        private void diyOption(LinearLayout p, String title, int get, String[] names,
+                               java.util.function.Consumer<Integer> set) {
+            final TextView[] item = new TextView[1];
+            item[0] = drawerItem(title + "：" + (names[get] == null ? "" : names[get]), () ->
+                    showMenuDialog(new android.app.AlertDialog.Builder(c)
+                            .setTitle(title)
+                            .setSingleChoiceItems(names, get, (d, which) -> {
+                                set.accept(which);
+                                d.dismiss();
+                                if (item[0] != null) {
+                                    item[0].setText(title + "：" + (names[which] == null ? "" : names[which]));
+                                }
+                                applyDiy();
+                            })
+                            .setNegativeButton("取消", null)));
+            p.addView(item[0]);
+        }
+
+        private void diyImage(LinearLayout p, String title, String key) {
+            LinearLayout row = new LinearLayout(c);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(c, 10), dp(c, 6), dp(c, 10), dp(c, 6));
+            TextView t = label(c, title, 11, C_TEXT);
+            t.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(t);
+            TextView pick = label(c, "选择", 11, C_ACCENT);
+            pick.setPadding(dp(c, 8), dp(c, 4), dp(c, 8), dp(c, 4));
+            pick.setOnClickListener(v -> { try { host.pickStyleImage(key); } catch (Throwable ignored) {} });
+            row.addView(pick);
+            TextView clr = label(c, "清除", 11, C_SUB);
+            clr.setPadding(dp(c, 8), dp(c, 4), dp(c, 4), dp(c, 4));
+            clr.setOnClickListener(v -> {
+                try { host.clearStyleImage(key); } catch (Throwable ignored) {}
+                applyDiy();
+            });
+            row.addView(clr);
+            p.addView(row);
+        }
+
+        private void buildDiyPanel(LinearLayout box) {
+            final ru.queuejw.lumetro.components.freeform.WorkbenchStyle style =
+                    new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(c);
+            final ru.queuejw.lumetro.components.freeform.StyleImageStore store =
+                    ru.queuejw.lumetro.components.freeform.StyleImageStore.INSTANCE;
+
+            // 1. 快捷栏底板
+            LinearLayout s1 = diySection(box, "快捷栏底板");
+            diySlider(s1, "快捷栏高度", 140, 320, style.getKeyboardHeightDp(), "dp", style::setKeyboardHeightDp);
+            diyColor(s1, "快捷栏底色", style::getKeyboardPanelColor, style::setKeyboardPanelColor);
+            diySlider(s1, "快捷栏不透明度", 0, 100, style.getKeyboardPanelAlpha(), "%", style::setKeyboardPanelAlpha);
+            diyImage(s1, "快捷栏背景图片", store.KEYBOARD_PANEL);
+
+            // 2. 快捷栏键帽（含宽高独立）
+            LinearLayout s2 = diySection(box, "快捷栏键帽");
+            diyOption(s2, "键帽风格", style.getKeycapStyle(),
+                    ru.queuejw.lumetro.components.ui.keycap.KeycapDrawable.STYLE_NAMES,
+                    style::setKeycapStyle);
+            diySlider(s2, "键帽圆角", 0, 20, style.getKeycapCornerDp(), "dp", style::setKeycapCornerDp);
+            diySlider(s2, "键帽厚度", 0, 8, style.getKeycapDepthDp(), "dp", style::setKeycapDepthDp);
+            diySlider(s2, "键间距", 0, 10, style.getKeyGapDp(), "dp", style::setKeyGapDp);
+            diySlider(s2, "键位宽度", 32, 120, style.getShortcutKeyWidthDp(), "dp", style::setShortcutKeyWidthDp);
+            diySlider(s2, "键位高度", 32, 120, style.getShortcutKeyHeightDp(), "dp", style::setShortcutKeyHeightDp);
+            diyColor(s2, "按键顶部色", style::getKeyTopColor, style::setKeyTopColor);
+            diyColor(s2, "按键底部色", style::getKeyBottomColor, style::setKeyBottomColor);
+            diyColor(s2, "按下顶部色", style::getKeyPressedTopColor, style::setKeyPressedTopColor);
+            diyColor(s2, "按下底部色", style::getKeyPressedBottomColor, style::setKeyPressedBottomColor);
+            diySwitch(s2, "金属边框贴图", style.getKeycapFrameEnabled(), style::setKeycapFrameEnabled);
+            diySlider(s2, "边框不透明度", 0, 100, style.getKeycapFrameAlpha(), "%", style::setKeycapFrameAlpha);
+            diyImage(s2, "边框图片", store.KEYCAP_FRAME);
+            diyImage(s2, "键帽贴图", store.KEYCAP);
+
+            // 3. 快捷栏文字
+            LinearLayout s3 = diySection(box, "快捷栏文字");
+            diySlider(s3, "数字键字号", 10, 24, style.getDigitTextSizeSp(), "sp", style::setDigitTextSizeSp);
+            diySlider(s3, "功能键字号", 8, 20, style.getFunctionTextSizeSp(), "sp", style::setFunctionTextSizeSp);
+            diySlider(s3, "副文字字号", 6, 14, style.getSubTextSizeSp(), "sp", style::setSubTextSizeSp);
+            diyColor(s3, "主文字颜色", style::getPrimaryTextColor, style::setPrimaryTextColor);
+            diyColor(s3, "副文字颜色", style::getSubTextColor, style::setSubTextColor);
+
+            // 4. 上方对话框（原 AI 栏）
+            LinearLayout s4 = diySection(box, "上方对话框");
+            diySwitch(s4, "显示上方对话框", style.getAiBarVisible(), style::setAiBarVisible);
+            diyColor(s4, "上方对话框底色", style::getAiBarColor, style::setAiBarColor);
+            diyColor(s4, "上方对话框文字色", style::getAiBarTextColor, style::setAiBarTextColor);
+            diyImage(s4, "上方对话框背景图片", store.AI_BAR);
+
+            // 5. 顶部标签栏（AI窗顶部）
+            LinearLayout s5 = diySection(box, "顶部标签栏");
+            diySwitch(s5, "显示顶部标签栏", style.getTopBarVisible(), style::setTopBarVisible);
+            diySlider(s5, "顶部栏高度(0自适应)", 0, 64, style.getTopBarHeightDp(), "dp", style::setTopBarHeightDp);
+            diyColor(s5, "顶部栏底色", style::getTopBarColor, style::setTopBarColor);
+            diySlider(s5, "顶部栏不透明度", 0, 100, style.getTopBarAlpha(), "%", style::setTopBarAlpha);
+            diySlider(s5, "顶部栏圆角", 0, 24, style.getTopBarCornerDp(), "dp", style::setTopBarCornerDp);
+            diySlider(s5, "顶部栏字号", 8, 22, style.getTopBarTextSizeSp(), "sp", style::setTopBarTextSizeSp);
+            diyColor(s5, "未选中文字色", style::getTopBarTextColor, style::setTopBarTextColor);
+            diyColor(s5, "选中文字色", style::getTopBarActiveColor, style::setTopBarActiveColor);
+            diyColor(s5, "选中底色", style::getTopBarActiveBgColor, style::setTopBarActiveBgColor);
+            diyImage(s5, "顶部栏背景图片", store.TOP_BAR);
+
+            // 6. 顶部状态栏（对话区标题栏）
+            LinearLayout s6 = diySection(box, "顶部状态栏");
+            diySwitch(s6, "显示顶部状态栏", style.getChatHeaderVisible(), style::setChatHeaderVisible);
+            diyColor(s6, "状态栏底色", style::getChatHeaderColor, style::setChatHeaderColor);
+            diyColor(s6, "状态栏文字色", style::getChatHeaderTextColor, style::setChatHeaderTextColor);
+            diySlider(s6, "状态栏字号", 8, 20, style.getChatHeaderTextSizeSp(), "sp", style::setChatHeaderTextSizeSp);
+            diyImage(s6, "状态栏背景图片", store.CHAT_HEADER);
+
+            // 7. 底部输入栏与发送按钮
+            LinearLayout s7 = diySection(box, "底部输入栏");
+            diySwitch(s7, "显示底部输入栏", style.getInputBarVisible(), style::setInputBarVisible);
+            diySlider(s7, "输入栏高度(0自适应)", 0, 96, style.getInputBarHeightDp(), "dp", style::setInputBarHeightDp);
+            diyColor(s7, "输入栏底色", style::getInputBarColor, style::setInputBarColor);
+            diySlider(s7, "输入栏不透明度", 0, 100, style.getInputBarAlpha(), "%", style::setInputBarAlpha);
+            diySlider(s7, "输入栏圆角", 0, 24, style.getInputBarCornerDp(), "dp", style::setInputBarCornerDp);
+            diyColor(s7, "输入文字色", style::getInputBarTextColor, style::setInputBarTextColor);
+            diyColor(s7, "提示文字色", style::getInputBarHintColor, style::setInputBarHintColor);
+            diySlider(s7, "输入字号", 9, 24, style.getInputBarTextSizeSp(), "sp", style::setInputBarTextSizeSp);
+            diyText(s7, "输入框提示", style::getInputBarHint, style::setInputBarHint);
+            diyImage(s7, "输入栏背景图片", store.INPUT_BAR);
+            diySwitch(s7, "显示发送按钮", style.getSendBtnVisible(), style::setSendBtnVisible);
+            diyOption(s7, "发送按钮图标",
+                    Math.max(0, java.util.Arrays.asList(ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                            .getSEND_ICON_OPTIONS()).indexOf(style.getSendBtnText())),
+                    ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.getSEND_ICON_OPTIONS(),
+                    which -> style.setSendBtnText(ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                            .getSEND_ICON_OPTIONS()[which]));
+            diyOption(s7, "发送按钮形状", style.getSendBtnShape(),
+                    ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.getSEND_SHAPE_OPTIONS(),
+                    style::setSendBtnShape);
+            diyImage(s7, "发送按钮自定义图标（自动压缩）", store.SEND_ICON);
+            diyText(s7, "发送按钮文字", style::getSendBtnText, style::setSendBtnText);
+            diyColor(s7, "发送按钮底色", style::getSendBtnColor, style::setSendBtnColor);
+            diyColor(s7, "发送按钮文字色", style::getSendBtnTextColor, style::setSendBtnTextColor);
+            diySlider(s7, "发送按钮字号", 9, 24, style.getSendBtnTextSizeSp(), "sp", style::setSendBtnTextSizeSp);
+
+            // 8. 输入框下方的底部槽切换栏（v7.19）
+            LinearLayout s8 = diySection(box, "底部槽切换栏");
+            diySwitch(s8, "显示底部槽切换栏", style.getSlotBarVisible(), style::setSlotBarVisible);
+            diySlider(s8, "底部栏高度(0自适应)", 0, 64, style.getSlotBarHeightDp(), "dp", style::setSlotBarHeightDp);
+            diyColor(s8, "底部栏底色", style::getSlotBarColor, style::setSlotBarColor);
+            diySlider(s8, "底部栏不透明度", 0, 100, style.getSlotBarAlpha(), "%", style::setSlotBarAlpha);
+            diySlider(s8, "底部栏圆角", 0, 24, style.getSlotBarCornerDp(), "dp", style::setSlotBarCornerDp);
+            diySlider(s8, "底部栏字号", 8, 20, style.getSlotBarTextSizeSp(), "sp", style::setSlotBarTextSizeSp);
+            diyColor(s8, "未选中文字色", style::getSlotBarTextColor, style::setSlotBarTextColor);
+            diyColor(s8, "选中文字色", style::getSlotBarActiveColor, style::setSlotBarActiveColor);
+            diyColor(s8, "选中底色", style::getSlotBarActiveBgColor, style::setSlotBarActiveBgColor);
+            diyColor(s8, "未选中底色", style::getSlotBarInactiveBgColor, style::setSlotBarInactiveBgColor);
+            diyImage(s8, "底部栏背景图片", store.SLOT_BAR);
+
+            box.addView(drawerItem("恢复外观默认", () ->
+                    confirmAction("恢复 AI 窗外观默认？", "将清空所有 DIY 外观与导入的图片。", () -> {
+                        style.reset();
+                        for (String k : new String[]{
+                                store.KEYBOARD_PANEL, store.AI_BAR, store.WORKBENCH,
+                                store.KEYCAP, store.KEYCAP_FRAME,
+                                store.TOP_BAR, store.CHAT_HEADER, store.INPUT_BAR, store.SLOT_BAR,
+                                store.SEND_ICON}) {
+                            try { host.clearStyleImage(k); } catch (Throwable ignored) {}
+                        }
+                        applyDiy();
+                        ru.queuejw.lumetro.utils.FloatToast.show(c, "已恢复默认外观", Toast.LENGTH_SHORT);
+                    })));
         }
 
         /** v6.67: 折叠/展开内嵌任务记录面板；展开时读取最新 Store/经验/开关重建。 */
@@ -1054,11 +1750,10 @@ public final class SlotPanels {
         /** 二次确认弹窗（复用宿主 Context，通常是 Activity） */
         private void confirmAction(String title, String msg, Runnable onYes) {
             try {
-                new android.app.AlertDialog.Builder(c)
+                showMenuDialog(new android.app.AlertDialog.Builder(c)
                         .setTitle(title).setMessage(msg)
                         .setNegativeButton("取消", null)
-                        .setPositiveButton("确定", (d, w) -> onYes.run())
-                        .show();
+                        .setPositiveButton("确定", (d, w) -> onYes.run()));
             } catch (Throwable t) {
                 // Context 非 Activity 时降级：直接执行
                 onYes.run();
@@ -1109,7 +1804,7 @@ public final class SlotPanels {
                     if (isFail) ru.queuejw.lumetro.web.FailedTaskStore.getInstance(c).remove(id);
                     else ru.queuejw.lumetro.web.TaskReplayStore.getInstance(c).remove(id);
                     refreshHistoryList();
-                    Toast.makeText(c, "已删除", Toast.LENGTH_SHORT).show();
+                    ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除", Toast.LENGTH_SHORT);
                 } catch (Throwable ignored) {}
             }));
             row.addView(ops);
@@ -1202,10 +1897,7 @@ public final class SlotPanels {
 
         private void onTab(int idx) {
             activeTab = idx;
-            for (int i = 0; i < tabs.length; i++) {
-                tabs[i].setTextColor(i == idx ? Color.WHITE : C_SUB);
-                tabs[i].setBackgroundColor(i == idx ? C_ACCENT : C_CARD);
-            }
+            refreshTabColors();
             // v6.68: 手机控制主页只在「快捷」tab；其余 tab 用提示占位，隐藏压缩快捷栏。
             if (idx == 0) {
                 shortcutScroll.setVisibility(View.VISIBLE);
@@ -1232,186 +1924,205 @@ public final class SlotPanels {
         public void renderShortcuts(String filter) {
             shortcutGrid.removeAllViews();
 
-            // 顶部标题 + 设置入口（新增/编辑无限快捷、收藏任务管理）
+            // v7.16: 快捷栏由列表改为「之前的九键」键帽网格——不再具备搜索/筛选能力，
+            // 仅放置快捷键；键帽皮肤、底板、键间距、键盘高度、键位尺寸全部复用
+            // 启动器设置里的九键面板 UI 设置（WorkbenchStyle / StyleImageStore）。
+            final ru.queuejw.lumetro.components.freeform.WorkbenchStyle style =
+                    new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(c);
+            final int keyWidthPx = dp(c, style.getShortcutKeyWidthDp());
+            final int keyHeightPx = dp(c, style.getShortcutKeyHeightDp());
+            final int gapPx = dp(c, style.getKeyGapDp());
+
+            // 快捷区高度跟随「快捷栏高度」，最小 80dp；内部网格超出可纵向滚动，键位数不限。
+            if (shortcutScroll != null) {
+                shortcutScroll.setMinimumHeight(dp(c, 80));
+                LinearLayout.LayoutParams slp = (LinearLayout.LayoutParams) shortcutScroll.getLayoutParams();
+                if (slp != null) {
+                    slp.height = dp(c, Math.max(80, style.getKeyboardHeightDp()));
+                    slp.weight = 0f;
+                    shortcutScroll.setLayoutParams(slp);
+                }
+                int kbA = style.getKeyboardPanelAlpha();
+                int kbRgb = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                        .colorOf(style.getKeyboardPanelColor()) & 0x00FFFFFF;
+                android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+                gd.setColor((Math.round(kbA * 2.55f) << 24) | kbRgb);
+                android.graphics.drawable.Drawable bgImg = ru.queuejw.lumetro.components.freeform.StyleImageStore.INSTANCE
+                        .background(c, ru.queuejw.lumetro.components.freeform.StyleImageStore.KEYBOARD_PANEL, kbA);
+                shortcutScroll.setBackgroundDrawable(bgImg == null ? gd
+                        : new android.graphics.drawable.LayerDrawable(
+                                new android.graphics.drawable.Drawable[]{gd, bgImg}));
+            }
+
+            // 顶部标题 + 「新增」入口（快捷键增删编辑统一在新增页面进行）
             LinearLayout headRow = new LinearLayout(c);
             headRow.setOrientation(LinearLayout.HORIZONTAL);
             headRow.setGravity(Gravity.CENTER_VERTICAL);
-            headRow.setPadding(dp(c, 12), dp(c, 6), dp(c, 12), dp(c, 4));
-            TextView head = label(c, filter == null || filter.isEmpty()
-                    ? "快捷（点触发 · 长按管理）" : "匹配结果 · " + filter, 12, C_SUB);
+            headRow.setPadding(dp(c, 10), dp(c, 4), dp(c, 10), dp(c, 2));
+            TextView head = label(c, "快捷键 · 点按 / 长按双快捷", style.getSubTextSizeSp(),
+                    ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                            .colorOf(style.getSubTextColor()));
             head.setLayoutParams(new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             headRow.addView(head);
-            TextView setup = label(c, "＋新增", 11, C_SUB); // v6.72: 视觉弱化，不喧宾夺主
+            TextView setup = label(c, "＋新增", style.getFunctionTextSizeSp(),
+                    ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                            .colorOf(style.getPrimaryTextColor()));
             setup.setPadding(dp(c, 10), dp(c, 4), dp(c, 4), dp(c, 4));
             setup.setOnClickListener(v -> host.openShortcutEditor());
             headRow.addView(setup);
             shortcutGrid.addView(headRow);
 
+            final KeycapGridLayout keyGrid = new KeycapGridLayout(c, keyWidthPx, keyHeightPx, gapPx);
+
             // ---- 构建统一条目：数字快捷 + 自由快捷 ----
             // v5.3: 归档任务已从快捷栏移除，改由手机控制槽「历史记录」面板管理。
             // 每个快捷条目携带长按菜单（重命名/编辑/删除），原右侧 × 按钮隐藏。
+            // v7.18: 老版九键「点击 / 长按」双快捷——每个键帽两套独立绑定；
+            // 原长按编辑菜单（重命名/编辑/删除）全部迁至「新增」页面的次级列表。
             final class Item {
-                String name; String kind;   // "任务" | "快捷"
-                String matchName;           // v5.6: 纯名称（去「快捷·」前缀），供九键/首字母匹配打分
-                String key;                 // 积分 key（稳定）
-                Runnable click;             // 点击：任务=直接执行流程；快捷=触发绑定
-                Runnable rename;            // 长按-重命名
-                Runnable edit;              // 长按-编辑
-                Runnable review;            // 长按-流程审查（仅任务，可为 null）
-                Runnable del;               // 长按-删除
-                Item(String n, String m, String k, String key) { name = n; matchName = m; kind = k; this.key = key; }
+                String name;
+                String longLabel;
+                String key;
+                Runnable click;
+                Runnable longClick;
+                Item(String n, String lng, String key) { name = n; longLabel = lng; this.key = key; }
             }
             final java.util.List<Item> items = new java.util.ArrayList<>();
             final android.content.SharedPreferences sp =
                     c.getSharedPreferences("quick_click_history", android.content.Context.MODE_PRIVATE);
+            final ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings kb =
+                    ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Companion.getInstance(c);
 
-            // v5.3: 归档/收藏任务不再进快捷栏——统一在手机控制槽「历史记录」面板管理。
-            // 数字键快捷
-            for (final java.util.Map.Entry<String, ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding> e
-                    : ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Companion
-                            .getInstance(c).getAllBindings().entrySet()) {
-                final String digit = e.getKey();
-                final ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b = e.getValue();
-                String nm = b.getLabel().isEmpty() ? b.getType().name() : b.getLabel();
-                // v5.7: 去「快捷·」前缀，纯名称显示；AI_TASK 类型用★标为任务、其余⚡常规快捷。
-                String kind = b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK ? "任务" : "快捷";
-                Item it = new Item(nm, nm, kind, "sc:key_" + digit);
+            // 数字键快捷（固定 0→9 顺序，保证九键网格位置稳定）
+            for (int d = 0; d <= 9; d++) {
+                final String digit = String.valueOf(d);
+                final ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b =
+                        kb.getBinding(digit, false);
+                final ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding lb =
+                        kb.getBinding(digit, true);
+                if (b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.NONE
+                        && lb.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.NONE)
+                    continue;
+                String nm = b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.NONE
+                        ? ("长按:" + labelOf(lb)) : labelOf(b);
+                String lng = lb.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.NONE
+                        ? "" : labelOf(lb);
+                Item it = new Item(nm, lng, "sc:key_" + digit);
                 it.click = () -> {
+                    if (b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.NONE) return;
                     bumpClick(sp, it.key);
-                    // v5.6: AI_TASK 快捷点击直接真实执行流程（与历史面板点条目一致），
-                    // 不再走对话回放弹窗；收藏至快捷的历史任务因此可一点即跑。
-                    if (b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK)
-                        host.executeTaskFlow(b.getValue());
-                    else executeBinding(b);
+                    runShortcutBinding(b);
                 };
-                it.rename = () -> showRenameDialog("重命名快捷", nm, newTitle -> {
-                    host.renameShortcut(digit, false, newTitle);
-                    renderShortcuts(filter);
-                });
-                it.edit = () -> host.openShortcutEditor(); // 快捷「编辑」= 打开快捷设置
-                it.del = () -> {
-                    ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Companion
-                            .getInstance(c).clearBinding(digit);
-                    renderShortcuts(filter);
+                it.longClick = () -> {
+                    if (lb.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.NONE) {
+                        ru.queuejw.lumetro.utils.FloatToast.show(c, digit + " 键未设置长按快捷，可在「新增」中配置", Toast.LENGTH_SHORT);
+                        return;
+                    }
+                    bumpClick(sp, it.key);
+                    runShortcutBinding(lb);
                 };
-                // v6.8: 快捷任务专属微调——数字键绑定的 AI_TASK 直接编辑自身烘焙的步骤。
-                if (b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK)
-                    it.review = () -> host.tuneShortcutFlow(digit, false);
                 items.add(it);
             }
             // 自由快捷（无限）
-            for (final ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b
-                    : ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Companion
-                            .getInstance(c).listFree()) {
-                String nm = b.getLabel().isEmpty() ? b.getType().name() : b.getLabel();
-                // v5.7: 去「快捷·」前缀，纯名称显示；收藏的历史任务(AI_TASK)标★，常规快捷标⚡。
-                String kind = b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK ? "任务" : "快捷";
+            for (final ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b : kb.listFree()) {
+                final ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding lb = b.getLongBinding();
                 final String fid = b.getId();
-                final String curLabel = nm;
-                Item it = new Item(nm, nm, kind, "sc:" + fid);
+                Item it = new Item(labelOf(b), lb == null ? "" : labelOf(lb), "sc:" + fid);
                 it.click = () -> {
                     bumpClick(sp, it.key);
-                    // v5.6: AI_TASK 快捷点击直接真实执行流程（与历史面板点条目一致），
-                    // 不再走对话回放弹窗；收藏至快捷的历史任务因此可一点即跑。
-                    if (b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK)
-                        host.executeTaskFlow(b.getValue());
-                    else executeBinding(b);
+                    runShortcutBinding(b);
                 };
-                it.rename = () -> showRenameDialog("重命名快捷", curLabel, newTitle -> {
-                    host.renameShortcut(fid, true, newTitle);
-                    renderShortcuts(filter);
-                });
-                it.edit = () -> host.openShortcutEditor();
-                it.del = () -> {
-                    ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Companion
-                            .getInstance(c).removeFree(fid);
-                    renderShortcuts(filter);
+                it.longClick = () -> {
+                    if (lb == null) {
+                        ru.queuejw.lumetro.utils.FloatToast.show(c, "未设置长按快捷，可在「新增」中配置", Toast.LENGTH_SHORT);
+                        return;
+                    }
+                    bumpClick(sp, it.key);
+                    runShortcutBinding(lb);
                 };
-                // v6.8: 快捷任务专属微调——自由快捷的 AI_TASK 直接编辑自身烘焙的步骤。
-                if (b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK)
-                    it.review = () -> host.tuneShortcutFlow(fid, true);
                 items.add(it);
             }
 
-            // ---- 排序：无 filter 按名称升序；有 filter 用分支匹配分（含积分）降序 ----
-            final String q = filter == null ? "" : filter;
-            final android.content.SharedPreferences qsp = sp;
-            java.util.Collections.sort(items, (x, y) -> {
-                if (!q.isEmpty()) {
-                    // v5.6: 用纯名称打分——此前用带「快捷·」前缀的 name，首字母变 kj·wx，
-                    // 输 wx/99 恒为 0 分，九键/首字母匹配形同虚设。
-                    int sx = ru.queuejw.lumetro.web.QuickMatcher.INSTANCE.score(x.matchName, q, qsp.getInt(x.key, 0));
-                    int sy = ru.queuejw.lumetro.web.QuickMatcher.INSTANCE.score(y.matchName, q, qsp.getInt(y.key, 0));
-                    if (sx != sy) return Integer.compare(sy, sx);
+            // v7.18: 快捷栏不搜索、不排序、不按输入过滤——数字键 0-9 在前，自由快捷按添加顺序排列。
+
+            // 键帽背景完全复用九键面板外观设置（风格/圆角/厚度/配色/边框/贴图）
+            final android.graphics.drawable.Drawable keycapBg =
+                    ru.queuejw.lumetro.components.ui.keycap.KeycapHelper.INSTANCE.create(
+                            c,
+                            style.getKeycapCornerDp(),
+                            style.getKeycapDepthDp(),
+                            null,
+                            ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                                    .colorOf(style.getKeyPressedTopColor()),
+                            ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                                    .colorOf(style.getKeyTopColor()),
+                            ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                                    .colorOf(style.getKeyBottomColor()),
+                            ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                                    .colorOf(style.getKeyPressedTopColor()),
+                            ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                                    .colorOf(style.getKeyPressedBottomColor()),
+                            0x18FFFFFF,
+                            true,
+                            style.getKeycapFrameEnabled(),
+                            ru.queuejw.lumetro.components.freeform.StyleImageStore.INSTANCE
+                                    .load(c, ru.queuejw.lumetro.components.freeform.StyleImageStore.KEYCAP),
+                            ru.queuejw.lumetro.components.freeform.StyleImageStore.INSTANCE
+                                    .load(c, ru.queuejw.lumetro.components.freeform.StyleImageStore.KEYCAP_FRAME),
+                            style.getKeycapFrameAlpha() * 255 / 100,
+                            style.getKeycapStyle()
+                    );
+            final int textColor = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getPrimaryTextColor());
+
+            final int longColor = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getSubTextColor());
+            for (final Item it : items) {
+                LinearLayout key = new LinearLayout(c);
+                key.setOrientation(LinearLayout.VERTICAL);
+                key.setGravity(Gravity.CENTER);
+                key.setPadding(dp(c, 2), dp(c, 2), dp(c, 2), dp(c, 2));
+                key.setBackground(keycapBg.getConstantState() != null
+                        ? keycapBg.getConstantState().newDrawable().mutate() : keycapBg);
+                TextView main = label(c, it.name, style.getFunctionTextSizeSp(), textColor);
+                main.setGravity(Gravity.CENTER);
+                main.setMaxLines(2);
+                main.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                key.addView(main, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                if (!it.longLabel.isEmpty()) {
+                    TextView sub = label(c, "长按:" + it.longLabel, style.getSubTextSizeSp(), longColor);
+                    sub.setGravity(Gravity.CENTER);
+                    sub.setSingleLine(true);
+                    sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    key.addView(sub, new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
                 }
-                return x.name.compareTo(y.name);
-            });
-
-            if (items.isEmpty()) {
-                TextView hint = label(c, q.isEmpty()
-                        ? "尚无快捷\n点右上「＋新增」添加快捷"
-                        : "无匹配项", 13, C_SUB);
-                hint.setGravity(Gravity.CENTER);
-                hint.setPadding(dp(c, 12), dp(c, 36), dp(c, 12), dp(c, 36));
-                shortcutGrid.addView(hint);
-                return;
+                key.setOnClickListener(v -> it.click.run());
+                key.setOnLongClickListener(v -> { it.longClick.run(); return true; });
+                keyGrid.addView(key);
             }
+            shortcutGrid.addView(keyGrid, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
 
-            // v5.6: 从下往上排列——输入框在界面底部，最高匹配/名称最前的条目必须贴着输入框。
-            // items 已按「高分在前、名称升序」排好（items[0]=最高），倒序渲染使其落在列表最底部。
-            for (int idx = items.size() - 1; idx >= 0; idx--) {
-                final Item it = items.get(idx);
-                LinearLayout row = new LinearLayout(c);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setBackgroundColor(C_CARD);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(dp(c, 12), dp(c, 8), dp(c, 8), dp(c, 8)); // v6.85: 行高压紧
-                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                rlp.setMargins(dp(c, 6), dp(c, 3), dp(c, 6), 0);
-                row.setLayoutParams(rlp);
+        /** v7.18: 绑定显示名——AI_TASK 用 ★ 标记，其它用绑定标签/类型名。 */
+        private static String labelOf(ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b) {
+            if (b == null || b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.NONE)
+                return "";
+            String nm = b.getLabel().isEmpty() ? b.getType().name() : b.getLabel();
+            return b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK
+                    ? "★ " + nm : nm;
+        }
 
-                TextView tag = label(c, "任务".equals(it.kind) ? "★" : "⚡", 13, C_ACCENT);
-                tag.setPadding(0, 0, dp(c, 8), 0);
-                row.addView(tag);
-
-                TextView name = label(c, it.name, 13, C_TEXT);
-                name.setSingleLine(true);
-                name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                name.setLayoutParams(new LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                name.setOnClickListener(v -> it.click.run());
-                // v5.2: 长按弹菜单（任务：流程审查/编辑标题/删除；快捷：重命名/编辑/删除）。
-                name.setOnLongClickListener(v -> {
-                    final boolean isTask = "任务".equals(it.kind);
-                    java.util.List<String> acts = new java.util.ArrayList<>();
-                    java.util.List<Runnable> runs = new java.util.ArrayList<>();
-                    // v6.85: 去 emoji，纯文字菜单
-                    if (isTask && it.review != null) { acts.add("微调流程（删步骤/减等待/加速）"); runs.add(it.review); }
-                    if (it.rename != null) { acts.add("重命名"); runs.add(it.rename); }
-                    if (it.edit != null) { acts.add("编辑"); runs.add(it.edit); }
-                    if (it.del != null) { acts.add("删除"); runs.add(it.del); }
-                    final Runnable[] runArr = runs.toArray(new Runnable[0]);
-                    new android.app.AlertDialog.Builder(c)
-                            .setTitle(it.name)
-                            .setItems(acts.toArray(new String[0]), (d, which) -> {
-                                if (which >= 0 && which < runArr.length) runArr[which].run();
-                            })
-                            .setNegativeButton("取消", null)
-                            .show();
-                    return true;
-                });
-                row.addView(name);
-                // v5.2: 原右侧 × 删除按钮隐藏，删除统一走长按菜单。
-
-                shortcutGrid.addView(row);
-            }
-
-            // v5.6: 倒序后最高匹配在底部——滚动到底让它贴着输入框可见。
-            if (shortcutScroll != null) {
-                shortcutScroll.post(() -> shortcutScroll.fullScroll(android.view.View.FOCUS_DOWN));
-            }
+        /** v7.18: 执行一个点按或长按绑定（AI_TASK 直接跑烘焙流程）。 */
+        private void runShortcutBinding(ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b) {
+            // v7.21: 点击快捷键先同步收起 AI 悬浮窗，再执行绑定动作
+            try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
+            if (b.getType() == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK)
+                host.executeTaskFlow(b.getValue());
+            else executeBinding(b);
         }
 
         /** v5.2: 重命名输入框（AlertDialog + EditText），回调新标题。 */
@@ -1422,15 +2133,14 @@ public final class SlotPanels {
             et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
             et.setTextColor(C_TEXT);
             et.setSingleLine(true);
-            new android.app.AlertDialog.Builder(c)
+            showMenuDialog(new android.app.AlertDialog.Builder(c)
                     .setTitle(title)
                     .setView(et)
                     .setPositiveButton("确定", (d, w) -> {
                         String v = et.getText().toString().trim();
                         if (!v.isEmpty()) onOk.accept(v);
                     })
-                    .setNegativeButton("取消", null)
-                    .show();
+                    .setNegativeButton("取消", null));
         }
 
         private void bumpClick(android.content.SharedPreferences sp, String key) {
@@ -1464,7 +2174,7 @@ public final class SlotPanels {
         /** v4.8: 把一个收藏任务绑定到数字键（AI_TASK 类型）。v6.7.9: value 改为自包含烘焙数据。 */
         private void bindTaskToDigit(final ru.queuejw.lumetro.web.TaskReplayStore.TaskReplay tr) {
             final String[] digits = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"};
-            new android.app.AlertDialog.Builder(c)
+            showMenuDialog(new android.app.AlertDialog.Builder(c)
                     .setTitle("绑定收藏任务到数字键")
                     .setItems(digits, (d, which) -> {
                         String digit = digits[which];
@@ -1473,11 +2183,10 @@ public final class SlotPanels {
                                 .setBinding(digit, new ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding(
                                         ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK,
                                         ru.queuejw.lumetro.web.TaskReplayStore.packForShortcut(tr), tr.getTitle(), ""));
-                        Toast.makeText(c, digit + " 键已绑定：" + tr.getTitle(), Toast.LENGTH_SHORT).show();
+                        ru.queuejw.lumetro.utils.FloatToast.show(c, digit + " 键已绑定：" + tr.getTitle(), Toast.LENGTH_SHORT);
                         renderShortcuts();
                     })
-                    .setNegativeButton("取消", null)
-                    .show();
+                    .setNegativeButton("取消", null));
         }
     }
 
@@ -1690,6 +2399,53 @@ public final class SlotPanels {
             final String name;
             final JSONObject skill;
             ShortcutItem(String name, JSONObject skill) { this.name = name; this.skill = skill; }
+        }
+    }
+
+    /**
+     * v7.17: 快捷栏键帽网格——按「键位宽度 / 键位高度 / 键间距」自动按宽度换行，
+     * 宽高独立可调，键位数不受限制，超出部分由外层 ScrollView 滚动。
+     */
+    private static final class KeycapGridLayout extends ViewGroup {
+        private final int keyWidth;
+        private final int keyHeight;
+        private final int gap;
+        private int columns = 1;
+
+        KeycapGridLayout(Context c, int keyWidthPx, int keyHeightPx, int gapPx) {
+            super(c);
+            this.keyWidth = keyWidthPx;
+            this.keyHeight = keyHeightPx;
+            this.gap = gapPx;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int width = MeasureSpec.getSize(widthMeasureSpec);
+            int avail = Math.max(keyWidth, width - getPaddingLeft() - getPaddingRight());
+            columns = Math.max(1, (avail + gap) / (keyWidth + gap));
+            int count = getChildCount();
+            for (int i = 0; i < count; i++) {
+                getChildAt(i).measure(MeasureSpec.makeMeasureSpec(keyWidth, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(keyHeight, MeasureSpec.EXACTLY));
+            }
+            int rows = (count + columns - 1) / columns;
+            int height = getPaddingTop() + rows * keyHeight + Math.max(0, rows - 1) * gap + getPaddingBottom();
+            setMeasuredDimension(width, height);
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            int count = getChildCount();
+            int used = columns * keyWidth + Math.max(0, columns - 1) * gap;
+            int offsetX = Math.max(0, ((r - l) - used) / 2);
+            for (int i = 0; i < count; i++) {
+                int col = i % columns;
+                int row = i / columns;
+                int x = offsetX + col * (keyWidth + gap);
+                int y = getPaddingTop() + row * (keyHeight + gap);
+                getChildAt(i).layout(x, y, x + keyWidth, y + keyHeight);
+            }
         }
     }
 }

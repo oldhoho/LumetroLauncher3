@@ -90,6 +90,6 @@ internal class ScreenContentController(
     }
 
     private fun toast(message: String) {
-        Toast.makeText(service, message, Toast.LENGTH_SHORT).show()
+        ru.queuejw.lumetro.utils.FloatToast.show(service, message, Toast.LENGTH_SHORT)
     }
 }

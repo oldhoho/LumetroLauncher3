@@ -242,7 +242,7 @@ class WebAiChatWindow(
     }
 
     private fun toast(msg: String) {
-        handler.post { Toast.makeText(ctx.applicationContext, msg, Toast.LENGTH_SHORT).show() }
+        handler.post { ru.queuejw.lumetro.utils.FloatToast.show(ctx.applicationContext, msg, Toast.LENGTH_SHORT) }
     }
 
     /**

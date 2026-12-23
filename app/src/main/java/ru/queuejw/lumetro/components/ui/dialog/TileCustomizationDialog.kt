@@ -120,10 +120,10 @@ class TileCustomizationDialog(
                 this.setOnLongClickListener {
                     // Icon reset
                     dialogInterface.onTileIconReset(entity, this)
-                    Toast.makeText(
+                    ru.queuejw.lumetro.utils.FloatToast.show(
                         this.context, this.context.resources.getString(android.R.string.ok),
                         Toast.LENGTH_SHORT
-                    ).show()
+                    )
                     return@setOnLongClickListener true
                 }
             }

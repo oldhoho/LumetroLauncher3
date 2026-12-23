@@ -755,7 +755,7 @@ class KeycapDrawable private constructor(
         const val STYLE_CHAMPAGNE = 15
         const val STYLE_COUNT = 16
 
-        val STYLE_NAMES = arrayOf(
+        @JvmField val STYLE_NAMES = arrayOf(
             "冷光玻璃", "薄雾玻璃", "新拟物", "极简分层", "重画金属",
             "深空哑光", "霓虹描边", "水晶透明", "胶囊软键", "双色台阶",
             "凹槽托盘", "柔和凸起", "聚光展台", "皮革软垫", "陶瓷釉面", "香槟拉丝"

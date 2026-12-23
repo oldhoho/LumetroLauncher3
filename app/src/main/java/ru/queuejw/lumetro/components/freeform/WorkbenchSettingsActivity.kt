@@ -37,11 +37,12 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ru.queuejw.lumetro.web.WebConsoleActivity.applyFloatCompat(this)
         settings = WorkbenchSettings(this)
 
         val service = SidebarAccessibilityService.getInstance()
         if (service == null) {
-            Toast.makeText(this, "无障碍服务未启动，无法调整手势条", Toast.LENGTH_LONG).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(this, "无障碍服务未启动，无法调整手势条", Toast.LENGTH_LONG)
             finish()
             return
         }
@@ -54,7 +55,7 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
         gestureAlpha = (settings.gestureStripAlpha * 100).toInt()
 
         setContentView(CodexUi.root(this) {
-            title("启动器设置", "工作台 · 手势 · AI 窗，全部与悬浮层实时同步")
+            title("启动器设置", "工作台 · 手势 · AI悬浮窗，全部与悬浮层实时同步")
 
             section("工作台") {
                 settingsSwitch("启用工作台", settings.enabled) {
@@ -76,10 +77,12 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
                 row { button("应用手势设置") { applyGesture() } }
             }
 
-            section("AI 窗") {
+            section("AI悬浮窗") {
                 // v6.95: 移除「主界面悬浮模式」开关。v6.93 起 UI 已搬进系统浮层，关闭开关
                 // 会 removeView 掉全部 UI（含设置入口），导致「关闭后进不去设置」。浮层恒挂载。
-                hint("主界面（搜索/对话/模式）为标准悬浮窗；下列参数控制尺寸/圆角/透明度/窗外收起，改完返回主界面即生效")
+                // v7.17: 主页「九键面板」更名为「AI悬浮窗」；其底板/键帽/文字与上方对话框
+                // 外观已迁至 AI 悬浮窗汉堡侧边栏，按「快捷栏 / 上方对话框」分区调整。
+                hint("快捷栏与上方对话框的外观在 AI悬浮窗左侧汉堡栏内调整，改动实时生效")
                 settingsSlider("面板宽度", 50, 100, (settings.appListWidthRatio * 100).toInt(), "%") {
                     settings.appListWidthRatio = it / 100f
                     workbenchManager?.hideAppsList()
@@ -100,9 +103,19 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
                     settings.appListDimAlpha = it / 100f * 0.9f
                     workbenchManager?.hideAppsList()
                 }
-                // v6.88: 窗口自身透明度——越小越透，可透视桌面壁纸（区别于背景暗度）
+                // v6.88 / v7.08: 只调底板与 WebView 背景透明度，文字/图标始终保持不透明
                 settingsSlider("窗口透明度", 30, 100, (settings.appListPanelAlpha * 100).toInt(), "%") {
                     settings.appListPanelAlpha = it / 100f
+                    workbenchManager?.hideAppsList()
+                }
+                // v7.11: 次级菜单/弹窗图层独立透明度，与主底板解耦
+                settingsSlider("窗内次级菜单透明度", 30, 100, (settings.aiPanelMenuAlpha * 100).toInt(), "%") {
+                    settings.aiPanelMenuAlpha = it / 100f
+                    workbenchManager?.hideAppsList()
+                }
+                // v7.08: 面板矩形背景虚化（Android 12+，独立不可触摸模糊窗口，不影响键盘避让）
+                settingsSwitch("AI悬浮窗背景虚化", settings.aiPanelBackgroundBlur) {
+                    settings.aiPanelBackgroundBlur = it
                     workbenchManager?.hideAppsList()
                 }
                 // v6.98: 「点窗外自动收起」开关已移除——收起改为恒定行为：
@@ -114,7 +127,7 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
             }
 
             section("子设置") {
-                settingsActionCard("键盘与工作台外观", "键帽十种预设、工作台独立键帽、图标裁切样式、AI 栏与配色",
+                settingsActionCard("工作台外观", "工作条、应用图标与工作台独立键帽（快捷栏/对话框外观见 AI悬浮窗汉堡栏）",
                     "打开") { open(KeyboardStyleActivity::class.java) }
                 settingsActionCard("屏幕取字与 Pin 池", "OCR 优先级、取字确认、显示模式与自动保存策略",
                     "打开") { open(InspireSettingsActivity::class.java) }
@@ -161,7 +174,7 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
         settings.gestureStripHeight = gestureHeight
         settings.gestureStripOffset = gestureOffset
         settings.gestureStripAlpha = gestureAlpha / 100f
-        Toast.makeText(this, "手势设置已应用", Toast.LENGTH_SHORT).show()
+        ru.queuejw.lumetro.utils.FloatToast.show(this, "手势设置已应用", Toast.LENGTH_SHORT)
     }
 
     override fun onDestroy() {

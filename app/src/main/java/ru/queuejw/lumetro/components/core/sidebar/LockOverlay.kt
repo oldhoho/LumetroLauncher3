@@ -66,7 +66,7 @@ class LockOverlay(private val context: Context) {
             windowManager = wm
             isLocked = true
         } catch (e: Exception) {
-            android.widget.Toast.makeText(context, "无法创建锁定图层: ${e.message}", android.widget.Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "无法创建锁定图层: ${e.message}", android.widget.Toast.LENGTH_SHORT)
         }
     }
     

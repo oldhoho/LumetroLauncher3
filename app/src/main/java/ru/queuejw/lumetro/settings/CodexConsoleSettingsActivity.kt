@@ -36,7 +36,7 @@ import ru.queuejw.lumetro.web.WebConsoleActivity
  */
 class CodexConsoleSettingsActivity : AppCompatActivity() {
 
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    private fun toast(msg: String) = ru.queuejw.lumetro.utils.FloatToast.show(this, msg, Toast.LENGTH_SHORT)
 
     private var prepared: PayloadUpdater.Prepared? = null
     private var updateMsg = ""

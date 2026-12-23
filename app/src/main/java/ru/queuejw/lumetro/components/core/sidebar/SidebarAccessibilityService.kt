@@ -64,7 +64,7 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
             private set
         private var instance: SidebarAccessibilityService? = null
 
-        fun getInstance(): SidebarAccessibilityService? = instance
+        @JvmStatic fun getInstance(): SidebarAccessibilityService? = instance
 
         fun startScreenContent(): Boolean {
             val service = instance ?: return false
@@ -190,6 +190,22 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
     private var isFullscreen = false
     private var fullscreenCheckHandler = Handler(Looper.getMainLooper())
     private var fullscreenCheckRunnable: Runnable? = null
+
+    // ===== v7.06: AI 浮层层级让出——窗口列表快照差集 =====
+    // 不依赖 AccessibilityEvent 的 packageName/windowId 归属（AI 窗内触发的
+    // 弹窗/粘贴栏、不发包名变化事件的浮窗都会漏判），直接对无障碍窗口列表
+    // 做差集：只要出现呼出之后才注册的非本包新窗口，就立刻收起 AI 窗。
+    private val floatYieldSnapshot = mutableSetOf<Int>()
+    private var floatYieldSnapshotAt = 0L
+    private val floatYieldHandler = Handler(Looper.getMainLooper())
+    private var floatYieldScanRunnable: Runnable? = null
+    // v7.10: 浮层自身窗口的子窗口（长按菜单/文本选择/粘贴栏）。
+    // 这类窗口必须留在 AI 浮层之上，否则一并收起浮层会让菜单随父窗口消失。
+    private val floatAttachedMenuIds = mutableSetOf<Int>()
+    private var floatAttachedMenuActiveUntil = 0L
+
+    fun isFloatAttachedMenuActive(): Boolean =
+        floatAttachedMenuIds.isNotEmpty() && System.currentTimeMillis() < floatAttachedMenuActiveUntil
     private var screenContentController: ScreenContentController? = null
     private val screenshotExecutor: ExecutorService =
         ThreadPoolExecutor(1, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(10))
@@ -300,6 +316,193 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
     /** 系统感知模块读取当前前台包名（sense foreground）。 */
     fun currentForegroundPackage(): String = lastPackage
 
+    /** v7.06: AI 浮层 addView 成功后拍下当前窗口 ID 基线，并启动 120ms 差集扫描。 */
+    fun snapshotWindowsForFloatYield() {
+        floatYieldSnapshot.clear()
+        windows?.forEach { floatYieldSnapshot.add(it.id) }
+        floatYieldSnapshotAt = System.currentTimeMillis()
+        startFloatYieldScan()
+        ExternalLogger.log("FloatYield", "snapshot size=${floatYieldSnapshot.size} lastPkg=$lastPackage")
+    }
+
+    fun clearFloatYieldSnapshot() {
+        floatYieldSnapshot.clear()
+        floatYieldSnapshotAt = 0L
+        floatAttachedMenuIds.clear()
+        floatAttachedMenuActiveUntil = 0L
+    }
+
+    private fun startFloatYieldScan() {
+        if (floatYieldScanRunnable != null) return
+        val r = object : Runnable {
+            override fun run() {
+                try {
+                    if (ru.queuejw.lumetro.web.WebConsoleActivity.isFloatShown()) {
+                        maybeYieldFloatForNewWindows("poll")
+                    }
+                } catch (e: Exception) {
+                    ExternalLogger.log("FloatYield", "scan err: ${e.message}")
+                }
+                floatYieldHandler.postDelayed(this, 120)
+            }
+        }
+        floatYieldScanRunnable = r
+        floatYieldHandler.post(r)
+    }
+
+    /**
+     * v7.12: 只针对「外部应用新窗口」让出 AI 浮层层级。
+     * 本包窗口不再一律收浮层——浮层内菜单/弹窗改为提升自身窗口属性到
+     * TYPE_APPLICATION_OVERLAY（showFloatingDialog），原生 Activity 由工作台
+     * 明确外部动作入口主动收浮层；旧的「任何基线外窗口即 collapseFloat」
+     * 会误伤浮层内 ➤ 发送到 AI 对话、快捷栏新增/长按管理等正常流程。
+     * 排除：键盘本体（TYPE_INPUT_METHOD）、输入法包名窗口、常驻系统栏。
+     */
+    private fun maybeYieldFloatForNewWindows(reason: String) {
+        if (!ru.queuejw.lumetro.web.WebConsoleActivity.isFloatShown()) return
+        val selfPkg = applicationContext.packageName
+        val ws = windows ?: return
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
+        val now = System.currentTimeMillis()
+        val imePkg = runCatching {
+            android.provider.Settings.Secure.getString(contentResolver, "default_input_method")
+                ?.substringBefore('/') ?: ""
+        }.getOrDefault("")
+        // v7.10: 先定位 AI 浮层自身全屏根窗 ID，用于识别挂在它上面的子窗口
+        // （长按菜单 / 文本选择 / 上下文菜单 / 粘贴栏都是浮层窗口的子窗口）。
+        val aiFloatWindowId = findAiFloatWindowId(ws, selfPkg, screenW, screenH)
+        val newForeign = mutableListOf<String>()
+        val keptMenus = mutableListOf<String>()
+        for (w in ws) {
+            if (w.id in floatYieldSnapshot) continue
+            val type = getWindowType(w)
+            if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+            val pkg = runCatching { w.root?.packageName?.toString() }.getOrDefault(null) ?: continue
+            // 输入法窗口（键盘/候选栏/粘贴栏）不收 AI 窗——收起会把正在输入的
+            // 输入框一起关掉；键盘面板已避让到键盘之上，键盘区触摸直达 IME。
+            if (imePkg.isNotEmpty() && pkg == imePkg) continue
+            if (pkg.contains("inputmethod", ignoreCase = true)) continue
+            // v7.07: 呼出后 1s 内的本包窗口（AI 浮层 addView 后无障碍窗口列表可能
+            // 尚未同步，以及宿主 Activity/工作台）先纳入基线，避免浮层把自身收掉。
+            if (pkg == selfPkg && now - floatYieldSnapshotAt < 1000L) {
+                floatYieldSnapshot.add(w.id)
+                continue
+            }
+            // 呼出后 1s 内、属于当前前台应用的主窗口：注册延迟，纳入基线不误收
+            if (now - floatYieldSnapshotAt < 1000L
+                && type == AccessibilityWindowInfo.TYPE_APPLICATION && pkg == lastPackage) {
+                floatYieldSnapshot.add(w.id)
+                continue
+            }
+            // 常驻系统栏（状态栏 / 导航栏）不算新弹窗
+            if (type == AccessibilityWindowInfo.TYPE_SYSTEM) {
+                val b = android.graphics.Rect()
+                w.getBoundsInScreen(b)
+                if (b.height() < 120.dpToPx() && (b.top <= 0 || b.bottom >= screenH - 8)) continue
+            }
+            // v7.10: 浮层自身触发的附属菜单不收起 AI 窗——菜单是浮层窗口的子窗口，
+            // 收起浮层会连菜单一起销毁；且子窗口 z-order 本就在浮层之上，无需让出。
+            if (isFloatAttachedMenu(w, type, pkg, aiFloatWindowId, selfPkg, screenW, screenH)) {
+                floatYieldSnapshot.add(w.id)
+                floatAttachedMenuIds.add(w.id)
+                floatAttachedMenuActiveUntil = now + 3000L
+                keptMenus.add("id=${w.id} type=$type pkg=$pkg")
+                continue
+            }
+            // v7.13: 本包窗口按类型区分——
+            // ① 浮层内菜单/弹窗已提升为 TYPE_APPLICATION_OVERLAY(2038)，不是 TYPE_APPLICATION；
+            //    纳入基线不收浮层，保住 ➤ 发送、快捷栏新增/长按管理等流程。
+            // ② 本包「启动器设置」等独立 Activity 窗口为 TYPE_APPLICATION(1) 且大面积，
+            //    层级低于 2038 的 AI 浮层，必须让出，否则设置页被挡住。
+            if (pkg == selfPkg) {
+                if (isSelfSettingsActivity(w, type, screenW, screenH)) {
+                    newForeign.add("SETTINGS=${w.id} type=$type pkg=$pkg")
+                } else {
+                    floatYieldSnapshot.add(w.id)
+                }
+                continue
+            }
+            newForeign.add("id=${w.id} type=$type pkg=$pkg")
+        }
+        // 菜单已关闭则清掉活跃标记，不无限压制"点窗外收起"
+        val aliveIds = ws.map { it.id }.toSet()
+        floatAttachedMenuIds.retainAll(aliveIds)
+        if (keptMenus.isNotEmpty()) {
+            ExternalLogger.log("FloatYield", "$reason keep=[${keptMenus.joinToString("; ")}]")
+        }
+        if (newForeign.isNotEmpty()) {
+            ExternalLogger.log("FloatYield", "$reason new=[${newForeign.joinToString("; ")}] -> collapseFloat")
+            ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat()
+            floatYieldSnapshot.clear()
+        }
+    }
+
+    /** v7.10: 找到 AI 浮层自身的全屏根窗（本包 + TYPE_APPLICATION_OVERLAY + 近全屏）。 */
+    private fun findAiFloatWindowId(
+        ws: List<AccessibilityWindowInfo>, selfPkg: String, screenW: Int, screenH: Int
+    ): Int {
+        for (w in ws) {
+            if (getWindowType(w) != android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) continue
+            val pkg = runCatching { w.root?.packageName?.toString() }.getOrDefault("") ?: continue
+            if (pkg != selfPkg) continue
+            val b = android.graphics.Rect()
+            w.getBoundsInScreen(b)
+            if (b.width() >= screenW * 9 / 10 && b.height() >= screenH * 9 / 10) return w.id
+        }
+        return -1
+    }
+
+    /**
+     * v7.10: 判定是否为浮层自身触发的附属菜单窗口。
+     * 1) parent 指向 AI 浮层根窗：PopupWindow/Editor 长按菜单、文本选择菜单的最强证据；
+     * 2) 本包小尺寸 PANEL / SUB_PANEL / ABOVE_SUB_PANEL：部分 ROM 不回填 parent 时的兜底。
+     * 刻意不把 TYPE_APPLICATION（启动器设置）与 ATTACHED_DIALOG（二次确认弹窗）
+     * 归入此类，保住 v7.07 的"新窗口即让出层级"修复。
+     */
+    private fun isFloatAttachedMenu(
+        w: AccessibilityWindowInfo, type: Int, pkg: String?,
+        aiFloatWindowId: Int, selfPkg: String, screenW: Int, screenH: Int
+    ): Boolean {
+        val b = android.graphics.Rect()
+        w.getBoundsInScreen(b)
+        val area = b.width().toLong() * b.height().toLong()
+        val screenArea = screenW.toLong() * screenH.toLong()
+        if (area <= 0L || area > screenArea * 55 / 100) return false
+        if (aiFloatWindowId >= 0 && runCatching { w.parent?.id }.getOrDefault(-1) == aiFloatWindowId) {
+            return true
+        }
+        if (pkg != selfPkg) return false
+        if (type == 1000       // WindowManager.LayoutParams.TYPE_APPLICATION_PANEL
+            || type == 1002    // TYPE_APPLICATION_SUB_PANEL
+            || type == 1009    // TYPE_APPLICATION_ABOVE_SUB_PANEL
+        ) return true
+        // 兜底：部分 ROM 把长按菜单/自绘弹出层上报为 2038 小浮窗。
+        // 仅放行「紧随浮层内触摸 1.5s 内出现、面积 < 40% 屏」的本包小浮窗；
+        // 启动器设置与二次确认弹窗均为 TYPE_APPLICATION/ATTACHED_DIALOG，不受此兜底影响。
+        return type == android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                && area <= screenArea * 40 / 100
+                && System.currentTimeMillis() - ru.queuejw.lumetro.web.WebConsoleActivity.lastFloatTouchAt() < 1500L
+    }
+
+    /** v7.13: 本包独立设置 Activity（启动器设置及子设置页）判定。
+     *  它们挂在 Activity 窗口(type=1)，z-order 低于 2038 的 AI 浮层，必须让出；
+     *  浮层内菜单/弹窗已提升为 2038 overlay，不会命中本判据。 */
+    private fun isSelfSettingsActivity(
+        w: AccessibilityWindowInfo, type: Int, screenW: Int, screenH: Int
+    ): Boolean {
+        if (type != AccessibilityWindowInfo.TYPE_APPLICATION) return false
+        val b = android.graphics.Rect()
+        w.getBoundsInScreen(b)
+        val area = b.width().toLong() * b.height().toLong()
+        val screenArea = screenW.toLong() * screenH.toLong()
+        if (area < screenArea * 55 / 100) return false
+        val cls = runCatching { w.root?.className?.toString() ?: "" }.getOrDefault("")
+        if (cls.contains("WebConsoleActivity")) return false
+        return cls.isEmpty() || cls.contains("Settings")
+                || cls.contains("StyleActivity") || cls.contains("PickerActivity")
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         try {
             if (event == null) return
@@ -315,6 +518,20 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
                 AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                     try {
                         val packageName = event.packageName?.toString() ?: return
+                        val selfPkg = applicationContext.packageName
+                        val winType = windows?.firstOrNull { it.id == event.windowId }?.type ?: -1
+                        val clsName = event.className?.toString() ?: ""
+                        val isImeWindow = winType == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+                                || (winType < 0 && (clsName.contains("InputMethod", ignoreCase = true)
+                                    || clsName.contains("ImeService", ignoreCase = true)))
+
+                        // v7.06: 即时走窗口差集扫描（不依赖事件包名/窗口归属），
+                        // 覆盖所有新窗口/弹窗/新浮窗，避免 v7.05 按 event.packageName 漏判。
+                        maybeYieldFloatForNewWindows("windowState pkg=$packageName")
+
+                        // 前台应用跟踪只认真实应用窗口，避免键盘/系统浮窗把 lastPackage 污染成输入法包名
+                        if (packageName == selfPkg || isImeWindow) return
+                        if (winType >= 0 && winType != AccessibilityWindowInfo.TYPE_APPLICATION) return
                         if (packageName != lastPackage) {
                             lastPackage = packageName
                             updateForegroundApp(packageName)
@@ -428,20 +645,38 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
         try {
             val shown = ru.queuejw.lumetro.web.WebConsoleActivity.isFloatShown()
             if (!shown) return false
+            // v7.10: 浮层内长按菜单开着时，返回键先交给菜单关闭，不收 AI 浮层
+            if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK && isFloatAttachedMenuActive()) {
+                return false
+            }
+            // v7.12: 上层提升后的 Dialog 或 IME 持有焦点时，返回键交给它们，
+            // 无障碍服务不越权拦截，否则会把 AI 浮层连同菜单一起收掉。
+            if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK
+                && !ru.queuejw.lumetro.web.WebConsoleActivity.isFloatFocused()) {
+                return false
+            }
             when (event.action) {
                 android.view.KeyEvent.ACTION_DOWN -> {
+                    if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK) {
+                        // v7.11: 返回键走统一逐级消费链（窗内次级层先关闭，无次级层才收浮层）
+                        ru.queuejw.lumetro.web.WebConsoleActivity.handleFloatBack()
+                        return true
+                    }
                     when (event.keyCode) {
-                        android.view.KeyEvent.KEYCODE_BACK,
                         android.view.KeyEvent.KEYCODE_VOLUME_UP,
                         android.view.KeyEvent.KEYCODE_VOLUME_DOWN,
                         android.view.KeyEvent.KEYCODE_HOME,
                         android.view.KeyEvent.KEYCODE_POWER -> {
                             ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat()
                             Log.d(TAG, "onKeyEvent key=${event.keyCode} -> collapseFloat")
-                            // 返回键消费，其余放行保留系统行为
-                            return event.keyCode == android.view.KeyEvent.KEYCODE_BACK
+                            return false
                         }
                     }
+                }
+                android.view.KeyEvent.ACTION_UP -> {
+                    // v7.03: 返回键 UP 同样消费，避免 DOWN 收浮层后 UP 穿透到下层应用；
+                    // v7.10: 菜单活跃时 DOWN/UP 一并放行
+                    if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK && !isFloatAttachedMenuActive()) return true
                 }
             }
         } catch (e: Exception) {

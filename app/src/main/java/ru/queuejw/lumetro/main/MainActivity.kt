@@ -116,6 +116,8 @@ private fun checkAndReloadApps() {
         fitsSystemWindows = false
         addView(wallpaperView)
         setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        // v7.04: 保持非 clickable——让触摸冒泡到 Activity.onTouchEvent 处理主页手势；
+        // 若设为 clickable，View 树会消费 DOWN，Activity.onTouchEvent 反而收不到。
     }
     setContentView(rootLayout)
 
@@ -141,7 +143,7 @@ private fun checkAndReloadApps() {
         // 1. 管理文件权限（Android 11+）
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (!android.os.Environment.isExternalStorageManager()) {
-                Toast.makeText(this, "需要管理所有文件权限", Toast.LENGTH_SHORT).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(this, "需要管理所有文件权限", Toast.LENGTH_SHORT)
                 val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
                     .setData(Uri.parse("package:${packageName}"))
                 startActivity(intent)
@@ -151,7 +153,7 @@ private fun checkAndReloadApps() {
 
         // 2. 悬浮窗权限
         if (!Settings.canDrawOverlays(this)) {
-            Toast.makeText(this, "需要悬浮窗权限", Toast.LENGTH_SHORT).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(this, "需要悬浮窗权限", Toast.LENGTH_SHORT)
             val intent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:${packageName}")
@@ -162,7 +164,7 @@ private fun checkAndReloadApps() {
 
         // 3. 使用情况访问权限
         if (!hasUsageStatsPermission()) {
-            Toast.makeText(this, "需要使用情况访问权限", Toast.LENGTH_LONG).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(this, "需要使用情况访问权限", Toast.LENGTH_LONG)
             startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
             return
         }
@@ -171,7 +173,7 @@ private fun checkAndReloadApps() {
         if (!SidebarAccessibilityService.isServiceEnabled(this)) {
             // v6.59: 设置里彻底没声明 → 先试 Shizuku 静默恢复；失败再引导手动开。
             AccessibilityRecovery.scheduleIfNeeded(this, "check-permission")
-            Toast.makeText(this, "正在尝试自动恢复无障碍权限，若未恢复请手动开启", Toast.LENGTH_LONG).show()
+            ru.queuejw.lumetro.utils.FloatToast.show(this, "正在尝试自动恢复无障碍权限，若未恢复请手动开启", Toast.LENGTH_LONG)
             Handler(Looper.getMainLooper()).postDelayed({
                 if (!SidebarAccessibilityService.isServiceEnabled(this)) {
                     try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (e: Exception) {}
@@ -212,7 +214,7 @@ private fun checkAndReloadApps() {
 
         Handler(Looper.getMainLooper()).postDelayed({
             if (!SidebarAccessibilityService.isServiceEnabled(this)) {
-                Toast.makeText(this, "请开启无障碍服务", Toast.LENGTH_LONG).show()
+                ru.queuejw.lumetro.utils.FloatToast.show(this, "请开启无障碍服务", Toast.LENGTH_LONG)
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
         }, 1000)
@@ -352,6 +354,8 @@ private fun checkAndReloadApps() {
                 startY = event.rawY
                 isDragging = false
                 touchCount = event.pointerCount
+                // v7.04: 必须消费 DOWN 才能持续收到 MOVE/UP，否则手势无法完成
+                return true
             }
             MotionEvent.ACTION_MOVE -> {
                 val diffX = event.rawX - startX
@@ -395,15 +399,30 @@ private fun checkAndReloadApps() {
                         return true
                     }
                     isVertical && diffY < -80 -> {
+                        // v7.04: 主页空白区上滑 = 呼出 AI 悬浮窗并复位到搜索页（与搜索键/工作台上滑一致）
                         try {
-                            WorkbenchManager.getInstance()?.showAppsList()
+                            val summoned = ru.queuejw.lumetro.web.WebConsoleActivity.summonFloat(0)
+                            if (summoned != true) {
+                                val intent = Intent(
+                                    this,
+                                    ru.queuejw.lumetro.web.WebConsoleActivity::class.java
+                                )
+                                    .putExtra(
+                                        ru.queuejw.lumetro.web.WebConsoleActivity.EXTRA_GOTO_SLOT,
+                                        0
+                                    )
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                startActivity(intent)
+                            }
                         } catch (e: Exception) {
                             e.printStackTrace()
-                            SidebarAccessibilityService.sidebarManager?.showAppsPanel()
+                            try { WorkbenchManager.getInstance()?.showAppsList() } catch (ignored: Exception) {}
                         }
                         return true
                     }
                     isVertical && diffY > 80 -> {
+                        // v7.04: 下滑先收浮层再拉通知栏（下拉信息栏）
+                        try { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloatIfShown() } catch (e: Exception) {}
                         SidebarAccessibilityService.getInstance()?.performGlobalAction(
                             android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS
                         )

@@ -134,11 +134,11 @@ object InspireHelperUtils {
             Log.w("InspireHelperUtils", "Failed to copy image to clipboard")
             // The baseline always reported copy failures, even when the success toast was muted.
             withContext(Dispatchers.Main) {
-                Toast.makeText(
+                ru.queuejw.lumetro.utils.FloatToast.show(
                     context,
                     context.getString(R.string.inspire_clipboard_image_copy_failed),
                     Toast.LENGTH_SHORT
-                ).show()
+                )
             }
             return
         }
@@ -158,11 +158,11 @@ object InspireHelperUtils {
         }
         if (showToast) {
             withContext(Dispatchers.Main) {
-                Toast.makeText(
+                ru.queuejw.lumetro.utils.FloatToast.show(
                     context,
                     context.getString(R.string.inspire_clipboard_image_copied),
                     Toast.LENGTH_SHORT
-                ).show()
+                )
             }
         }
     }
