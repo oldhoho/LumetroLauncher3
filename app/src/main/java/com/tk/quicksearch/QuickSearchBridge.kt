@@ -58,7 +58,11 @@ object QuickSearchBridge {
     /** v7.28: 「全局」tab 统一检索（不含文件，文件已单独迁移到「文件」tab）。 */
     @JvmStatic
     fun query(context: Context, raw: String, limit: Int = 24): List<Row> {
-        val q = raw.trim()
+        // v7.33: 自定义别名（前缀/后缀）与触发词优先解析；定向引擎直接返回该引擎
+        val (q, aliasTarget) = QuickSearchCustomization.resolveAlias(context, raw)
+        if (aliasTarget != null && aliasTarget.startsWith("ENGINE:")) {
+            return QuickSearchSources.searchEngineByName(aliasTarget.substring(7), q)
+        }
         if (q.isEmpty()) return emptyList()
         val out = ArrayList<Row>(limit + 8)
 
@@ -141,7 +145,39 @@ object QuickSearchBridge {
             }
         }
 
-        return out.sortedByDescending { it.score }
+        // 9c) v7.33: 自然语言提醒（本地 SP + AlarmManager）
+        runCatching {
+            for (r in QuickSearchReminders.query(context, q, 8)) {
+                out.add(Row("REMINDER", r.title, QuickSearchReminders.formatSubtitle(r), "reminder:${r.id}", 265))
+            }
+        }
+        // 9d) v7.33: 通知历史（本地有界日志）
+        runCatching {
+            for (e in QuickSearchNotificationHistory.query(context, q, 6)) {
+                out.add(Row(
+                    "NOTIF", e.title.ifBlank { e.text.take(40) },
+                    QuickSearchNotificationHistory.formatSubtitle(e), "notif:${e.postTime}", 175,
+                ))
+            }
+        }
+        // 9e) v7.33: 汇率 / 天气 / 世界时钟 / 颜色可视化（公开 HTTP + 本地缓存，零 token）
+        runCatching { out.addAll(QuickSearchToolsExtra.query(context, q)) }
+
+        var result = out.sortedByDescending { it.score }
+        if (aliasTarget != null && aliasTarget.startsWith("SECTION:")) {
+            val section = aliasTarget.substring(8)
+            result = result.filter { it.kind == section }
+        }
+        // v7.33: Top Matches / 触发词直达：最高分结果置顶为强调卡
+        val triggerAction = QuickSearchCustomization.matchTrigger(context, q)
+        val topRow = if (triggerAction != null) {
+            Row("TOP", "触发词直达 · $q", "点按打开已绑定的结果", "trigger:$triggerAction", 100000)
+        } else {
+            result.firstOrNull { it.kind != "HISTORY" && !it.action.startsWith("copy:") }?.let {
+                Row("TOP", "最佳匹配 · ${it.title}", it.subtitle, it.action, 99999)
+            }
+        }
+        return if (topRow != null) listOf(topRow) + result else result
     }
 
     /** v7.31: 「全局」tab 空输入时的建议区：搜索历史 + 最近打开 + 常用书签。 */
@@ -162,6 +198,12 @@ object QuickSearchBridge {
             for (n in QuickSearchNotes.suggestions(context, 5)) {
                 val snippet = n.content.replace(Regex("\\s+"), " ").trim().take(60)
                 out.add(Row("NOTE", n.title, snippet.ifBlank { "笔记" }, "note:${n.id}", 0))
+            }
+            for (r in QuickSearchReminders.suggestions(context, 4)) {
+                out.add(Row("REMINDER", r.title, QuickSearchReminders.formatSubtitle(r), "reminder:${r.id}", 0))
+            }
+            if (!QuickSearchNotificationHistory.isEnabled(context)) {
+                out.add(Row("PERM", "开启通知历史检索", "点此授予通知使用权", "notifperm", 0))
             }
         }
         return out
@@ -575,6 +617,74 @@ object QuickSearchBridge {
                 }
                 "history", "note" -> {
                     // 由 SlotPanels 拦截回填输入框 / 打开笔记编辑弹窗；此处仅兜底。
+                    true
+                }
+                "trigger" -> execute(context, payload)
+                "notifperm" -> QuickSearchNotificationHistory.openSettings(context)
+                "notifclear" -> {
+                    QuickSearchNotificationHistory.clearAll(context)
+                    true
+                }
+                "notif" -> {
+                    val entry = QuickSearchNotificationHistory.list(context)
+                        .firstOrNull { it.postTime.toString() == payload }
+                    val pkg = entry?.packageName
+                    val launch = pkg?.let { context.packageManager.getLaunchIntentForPackage(it) }
+                    if (launch == null) {
+                        lastError = "找不到通知来源应用"
+                        return false
+                    }
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(launch)
+                    true
+                }
+                "reminder" -> {
+                    when {
+                        payload.startsWith("add:") -> {
+                            val created = QuickSearchReminders.add(context, payload.substring(4))
+                            if (created == null) lastError = "未识别提醒时间（如：明天下午3点 开会）"
+                            created != null
+                        }
+                        payload.startsWith("done:") ->
+                            QuickSearchReminders.toggleDone(context, payload.substring(5).toLongOrNull() ?: -1L)
+                        payload.startsWith("delete:") -> {
+                            QuickSearchReminders.remove(context, payload.substring(7).toLongOrNull() ?: -1L)
+                            true
+                        }
+                        else -> QuickSearchReminders.toggleDone(
+                            context, payload.toLongOrNull() ?: -1L,
+                        )
+                    }
+                }
+                "contactapp" -> {
+                    val sep = payload.indexOf('|')
+                    if (sep <= 0) {
+                        lastError = "联系人动作无效"
+                        return false
+                    }
+                    val kind = payload.substring(0, sep)
+                    val num = payload.substring(sep + 1)
+                    val clean = num.replace(Regex("[\\s\\-+()]"), "")
+                    val intent: Intent = when (kind) {
+                        "whatsapp_msg" -> Intent(Intent.ACTION_VIEW,
+                            Uri.parse("https://wa.me/" + clean.removePrefix("+"))).setPackage("com.whatsapp")
+                        "whatsapp_call" -> Intent(Intent.ACTION_VIEW,
+                            Uri.parse("https://wa.me/" + clean.removePrefix("+") + "?call=true")).setPackage("com.whatsapp")
+                        "telegram_msg" -> Intent(Intent.ACTION_VIEW,
+                            Uri.parse("tg://resolve?phone=" + Uri.encode(clean))).setPackage("org.telegram.messenger")
+                        "telegram_call" -> Intent(Intent.ACTION_VIEW,
+                            Uri.parse("tg://resolve?phone=" + Uri.encode(clean) + "&call=1")).setPackage("org.telegram.messenger")
+                        "signal_msg" -> Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + clean))
+                            .setPackage("org.signal")
+                        "meet_call" -> Intent("com.google.android.apps.tachyon.action.CALL")
+                            .setData(Uri.parse("tel:" + clean)).setPackage("com.google.android.apps.tachyon")
+                        else -> {
+                            lastError = "不支持的联系人动作"
+                            return false
+                        }
+                    }
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(intent)
                     true
                 }
                 else -> {

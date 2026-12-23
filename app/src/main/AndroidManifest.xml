@@ -9,6 +9,8 @@
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <!-- v7.31: Quick Search 本地日历事件检索 -->
     <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <!-- v7.33: Quick Search 通知历史检索（由用户手动授予通知使用权） -->
+    <uses-permission android:name="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -153,6 +155,20 @@
         <activity
             android:name=".components.core.error.CriticalErrorActivity"
             android:exported="true" />
+
+        <!-- v7.33: Quick Search 本地提醒到点广播 + 通知历史监听服务（纯本地，零 token） -->
+        <receiver
+            android:name="com.tk.quicksearch.QuickSearchReminderReceiver"
+            android:exported="false" />
+
+        <service
+            android:name="com.tk.quicksearch.QuickSearchNotifListener"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
 
         <service
             android:name=".components.core.sidebar.SidebarAccessibilityService"

@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-23 17:11**，当前版本 **v7.32-engines-notes-icon-fix / versionCode 270**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.32；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32 本地已提交待推送。
+> 最后更新：**2026-12-23 18:45**，当前版本 **v7.33-quicksearch-full-tools / versionCode 271**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.33；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32/v7.33 本地已提交待推送。
 
 ---
 
@@ -11,18 +11,26 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.32，已构建）
+### 当前交付状态（v7.33，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.32-engines-notes-icon-fix.apk` |
-| 大小 / MD5 | 190,337,050 字节 / `35179623cfd376472c5ebd8309ae0b0c` |
-| 版本 | versionCode 270 / `7.32-engines-notes-icon-fix` |
+| APK | `/workspace/Lumetro-v7.33-quicksearch-full-tools.apk` |
+| 大小 / MD5 | 190,370,306 字节 / `98dd83a5cf6a1c3a8f6fc84bb2907c1d` |
+| 版本 | versionCode 271 / `7.33-quicksearch-full-tools` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底；v7.31 16:49 已推成功 |
-| 旧包 | v7.31 及更早 `/workspace/*.apk` 已归档清理，只留 v7.32 |
-| WORKLOG | 已记录到 v7.32 |
+| 分享卡 | v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底；v7.31 16:49 已推成功；v7.33 未推 |
+| 旧包 | v7.32 及更早 `/workspace/*.apk` 已归档清理，只留 v7.33 |
+| WORKLOG | 已记录到 v7.33 |
+
+### v7.33 关键实现要点
+- **移植规模**：66 文件 / 10,512 行（上游 `com.tk.quicksearch` 1,116 文件 / 61,149 行 Kotlin）。
+- **提醒**：`NaturalLanguageScheduleParser` / `ReminderNaturalLanguageParser` / `ReminderInfo` 原样移植 + `QuickSearchReminders.kt` 中文时间转换与 SP JSON + `QuickSearchReminderReceiver` AlarmManager 本地通知；中文上下午仅「下午/傍晚」+12（实跑修复）。
+- **通知历史**：`QuickSearchNotifListener` + 300 条有界 SP 日志；工具条「通知授权」跳系统设置，用户授权后才能搜历史。
+- **即时工具**：`CurrencyConversionIntentParser` / `WeatherIntentParser` + `QuickSearchToolsExtra.kt`（汇率 4h 缓存+断网基准回退、天气 Open-Meteo 10min 缓存、世界时钟 16 城市离线、颜色 HEX/RGB/HSL），全部 `copy:` 零 token。
+- **别名/触发器/Top Matches/联系人动作**：`QuickSearchCustomization.kt` 前缀/后缀别名与触发词；`QuickSearchBridge.query()` 前置别名并置顶 `TOP` 最佳匹配；`QuickSearchSources.contactActions` 列已安装 WhatsApp/Telegram/Signal/Meet；`SlotPanels` 分区 15 类、长按菜单动态化并支持「设置触发词」、工具条两行 8 项。
+- **未做（用户跳过的「可选」档）**：网页搜索建议、Screen Time、APK 文件图标。
 
 ### v7.32 关键实现要点
 - **移植规模**：57 文件 / 8,607 行（原仓 1,112 文件 / 234,849 行，约 3.7%）。

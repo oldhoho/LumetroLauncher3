@@ -1,5 +1,30 @@
 # 工作日志
 
+## 2026-12-23 18:45 · v7.33-quicksearch-full-tools（提醒 + 通知历史 + 汇率天气世界时钟颜色 + 别名触发器 Top Matches 联系人多动作）
+
+**用户诉求**：「除了可选，其他4条一起做」——即对上一轮诊断中「还值得移植的」前四档全量落地，跳过「可选」档（网页搜索建议 / Screen Time / APK 文件图标）。
+
+**改动（纯原生 + 轻量 Kotlin，零红线改动）**：
+1. **自然语言提醒**：移植上游 `NaturalLanguageScheduleParser.kt` / `ReminderNaturalLanguageParser.kt` / `ReminderInfo.kt`（去 NotedItem），新增 `QuickSearchReminders.kt`（SharedPreferences JSON 替代 Room/Flow/Glance，200 条上限）+ `QuickSearchReminderReceiver` + AlarmManager 本地通知；中文时间表达转换（相对时长/今天明天后天/上下午点分/月日/星期/周期），工具条「＋提醒」新增，点结果切换完成态，长按完成/删除/设触发词。
+2. **通知历史检索**：新增 `QuickSearchNotificationHistory.kt`（有界 SP 日志 300 条）+ `QuickSearchNotifListener : NotificationListenerService`，Manifest 补 `BIND_NOTIFICATION_LISTENER_SERVICE` 与 service 注册；输入精确命中通知标题/正文/应用名时出 NOTIF 分区，工具条「通知授权」跳转系统授权页，长按可打开来源应用/清空历史。
+3. **即时工具扩展**：移植上游 `CurrencyConversionIntentParser.kt` / `WeatherIntentParser.kt`，新增 `QuickSearchToolsExtra.kt`——汇率（jsDelivr currency-api + 镜像 + 4h SP 缓存 + 断网基准汇率回退）、天气（Open-Meteo geocoding + forecast，10min SP 缓存，WMO 中文描述）、世界时钟（16 城市 ZoneId 离线换算）、颜色可视化（HEX/RGB → HEX/RGB/HSL）；均走 `copy:` 不收浮层，零模型 token。
+4. **别名 / 触发器 / Top Matches / 联系人多动作**：新增 `QuickSearchCustomization.kt`（移植上游 `AliasParser` 前缀/后缀检测语义，SP JSON 存自定义别名与触发词），`QuickSearchSources` 补 `engineAliasTarget` / `searchEngineByName` / `contactActions`（WhatsApp/Telegram/Signal/Google Meet，仅列已安装应用）；`QuickSearchBridge.query()` 前置别名解析与触发词匹配，结果置顶 `TOP`「最佳匹配」强调卡；`execute()` 补 `trigger:`/`reminder:`/`notif:`/`notifperm:`/`notifclear:`/`contactapp:`；`SlotPanels` 分区扩至 15 类，长按菜单改动态 `List<Runnable>` 并支持「设置触发词」，建议区工具条改两行 8 项。
+
+**逻辑实证（编译产物 JVM 直跑）**：
+- 中文提醒 10 例：`洗衣 2小时后 → 今天 20:45`、`明天下午3点 开会 → 明天 15:00`、`后天上午9点半 复诊 → 后天 9:30`、`每周五 18:30 交周报 → 12月25日 18:30 · 重复`、`下周一 14:00 例会 → 12月28日 14:00`、`普通搜索词 → NULL`。首次实跑发现「上午」被误加 12 小时（9:30→21:30），已修为仅「下午/傍晚」+12 并重测通过。
+- 世界时钟：`世界时钟 → 北京 18:45 · 东京 19:45 · 伦敦 10:45 · 纽约 05:45 · 悉尼 21:45`；颜色：`#4BB58C / rgb(75,181,140) → #4BB58C · RGB(75,181,140) · HSL(156°,41%,50%)`。
+- 公开接口真实可用：currency-api 返回 `{"date":"2026-12-22","eur":{...}}`，Open-Meteo geocoding/forecast 字段与解析一致。
+
+**红线/缓存**：`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 源码与包内一致；汇率/天气外网请求不含任何模型 token，未触碰 system 前缀与缓存命中率。
+
+**验证**：BUILD SUCCESSFUL（R8 mapping 确认 8 个新类全部打入）；`aapt versionCode=271 / versionName=7.33-quicksearch-full-tools`；签名 SHA-256 前缀 `d1bb29c2`（一致，可直接覆盖安装）；包内红线 ALL PASS；整包 190,370,306 字节 / MD5 `98dd83a5cf6a1c3a8f6fc84bb2907c1d`。
+
+**移植规模**：66 文件 / 10,512 行（上游 `com.tk.quicksearch` 1,116 文件 / 61,149 行 Kotlin）。
+
+**版本号**：270→271，versionName `7.33-quicksearch-full-tools`。
+**交付**：`/workspace/Lumetro-v7.33-quicksearch-full-tools.apk`（裸 apk）；旧 v7.32 已清理。
+**待实机验收**：①「＋提醒」输入「明天下午3点 开会」能到点发本地通知；②「通知授权」授予后搜通知正文出 NOTIF 分区；③搜「100美元兑人民币」/「北京天气」/「东京时间」/「#4BB58C」出 TOOL 卡且点击复制；④长按结果设触发词、输入触发词置顶 TOP 卡；⑤长按联系人出现已安装通讯应用动作；⑥搜索/日历/书签/笔记/文件/31 引擎零回归。
+
 ## 2026-12-23 17:11 · v7.32-engines-notes-icon-fix（31 引擎 alias + 本地笔记 + 应用图标错位修复）
 
 **用户诉求**：「继续扩引擎 alias，笔记也一起补上。顺便修复应用图标显示问题（图标和名字错位并且图标占位太大）」。

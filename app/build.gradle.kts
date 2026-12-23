@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 270
-        versionName = "7.32-engines-notes-icon-fix"
+        versionCode = 271
+        versionName = "7.33-quicksearch-full-tools"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

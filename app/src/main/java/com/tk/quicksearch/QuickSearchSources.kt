@@ -266,6 +266,57 @@ object QuickSearchSources {
         }
     }
 
+    /** v7.33: 自定义别名后缀/前缀定向到某个引擎。 */
+    @JvmStatic
+    fun engineAliasTarget(alias: String): String? {
+        val lower = alias.lowercase(Locale.ROOT)
+        val hit = engines.firstOrNull { e -> e.aliases.any { it.equals(lower, ignoreCase = true) } }
+            ?: return null
+        return "ENGINE:" + hit.name
+    }
+
+    /** v7.33: 别名定向到指定引擎（仅返回该引擎，不返回默认三引擎）。 */
+    @JvmStatic
+    fun searchEngineByName(name: String, query: String): List<QuickSearchBridge.Row> {
+        val engine = engines.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: return emptyList()
+        val terms = query.trim()
+        if (terms.isEmpty()) return emptyList()
+        val enc = runCatching { URLEncoder.encode(terms, "UTF-8") }.getOrDefault(terms)
+        return listOf(QuickSearchBridge.Row(
+            "WEB", "${engine.name} 搜索「$terms」", engine.host,
+            "web:${engine.url.replace("%s", enc)}", 9500,
+        ))
+    }
+
+    /**
+     * v7.33: 上游 ContactActionHandler / WhatsAppActions / TelegramActions / SignalActions /
+     * GoogleMeetActions 的意图构造，仅列出本机已安装的通讯应用。
+     * 返回 Pair(菜单标签, "contactapp:<kind>|<清洗后的号码>")。
+     */
+    @JvmStatic
+    fun contactActions(context: Context, number: String): List<Pair<String, String>> {
+        val clean = number.replace(Regex("[\\s\\-+()]"), "")
+        if (clean.isEmpty()) return emptyList()
+        val pm = context.packageManager
+        fun installed(pkg: String) = runCatching { pm.getPackageInfo(pkg, 0) != null }.getOrDefault(false)
+        val out = ArrayList<Pair<String, String>>()
+        if (installed("com.whatsapp")) {
+            out.add("WhatsApp 消息" to "contactapp:whatsapp_msg|$clean")
+            out.add("WhatsApp 通话" to "contactapp:whatsapp_call|$clean")
+        }
+        if (installed("org.telegram.messenger")) {
+            out.add("Telegram 消息" to "contactapp:telegram_msg|$clean")
+            out.add("Telegram 通话" to "contactapp:telegram_call|$clean")
+        }
+        if (installed("org.signal")) {
+            out.add("Signal 消息" to "contactapp:signal_msg|$clean")
+        }
+        if (installed("com.google.android.apps.tachyon")) {
+            out.add("Google Meet 视频通话" to "contactapp:meet_call|$clean")
+        }
+        return out
+    }
+
     private fun s(
         id: String, title: String, action: String,
         keywords: String = "", data: String? = null, minSdk: Int = Build.VERSION_CODES.BASE,

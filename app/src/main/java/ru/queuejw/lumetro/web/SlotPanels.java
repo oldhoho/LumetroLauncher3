@@ -2011,14 +2011,14 @@ public final class SlotPanels {
 
         /** 按 Quick Search 原项目的结果分区顺序与默认可见条数（ExpandableResultsCard 语义）。 */
         private static final String[] SECTION_KINDS = {
-                "HISTORY", "TOOL", "APP", "SHORTCUT", "SETTING", "CONTACT",
-                "EVENT", "NOTE", "BOOKMARK", "FILE", "WEB", "PERM"
+                "TOP", "HISTORY", "TOOL", "APP", "SHORTCUT", "SETTING", "CONTACT",
+                "EVENT", "REMINDER", "NOTE", "BOOKMARK", "NOTIF", "FILE", "WEB", "PERM"
         };
         private static final String[] SECTION_TITLES = {
-                "搜索历史", "即时工具", "应用", "应用快捷方式", "系统设置", "联系人",
-                "日历", "笔记", "书签", "文件", "网页搜索", "权限"
+                "最佳匹配", "搜索历史", "即时工具", "应用", "应用快捷方式", "系统设置", "联系人",
+                "日历", "提醒", "笔记", "书签", "通知历史", "文件", "网页搜索", "权限"
         };
-        private static final int[] SECTION_COLLAPSED_LIMIT = {5, 3, 8, 3, 3, 3, 4, 4, 4, 6, 2, 2};
+        private static final int[] SECTION_COLLAPSED_LIMIT = {1, 5, 3, 8, 3, 3, 3, 4, 4, 4, 4, 4, 6, 2, 2};
 
         /** v7.28: 渲染「全局」/「文件」tab 检索结果，按类型分组并支持折叠/展开。 */
         private void renderGlobalResults(String q, int tab) {
@@ -2040,7 +2040,7 @@ public final class SlotPanels {
                     if (suggestionsHeader != null) chatList.addView(suggestionsHeader);
                 }
                 TextView hint = label(c, tab == 1
-                                ? "Quick Search 统一检索\n应用 · 快捷 · 设置 · 联系人 · 日历 · 笔记 · 书签 · 工具 · 网页\n文件请切到「文件」标签"
+                                ? "Quick Search 统一检索\n应用 · 快捷 · 设置 · 联系人 · 日历 · 提醒 · 笔记 · 书签 · 通知 · 工具 · 网页\n文件请切到「文件」标签"
                                 : "Quick Search 文件检索\n输入文件名关键词，或 ext:pdf 按扩展名过滤",
                         13, C_SUB);
                 hint.setGravity(Gravity.CENTER);
@@ -2090,6 +2090,7 @@ public final class SlotPanels {
 
         private static int sectionColor(String kind) {
             switch (kind) {
+                case "TOP": return 0xFFE0A13A;
                 case "TOOL": return 0xFF4BB58C;
                 case "APP": return 0xFF5573E8;
                 case "SHORTCUT": return 0xFF4FA3A5;
@@ -2097,8 +2098,10 @@ public final class SlotPanels {
                 case "CONTACT": return 0xFF9B7BD4;
                 case "FILE": return 0xFFD08A4A;
                 case "EVENT": return 0xFF4C9A76;
+                case "REMINDER": return 0xFFD4735A;
                 case "NOTE": return 0xFFC9935B;
                 case "BOOKMARK": return 0xFFD49A3A;
+                case "NOTIF": return 0xFF6E86C9;
                 case "HISTORY": return 0xFF6E8FA8;
                 case "PERM": return 0xFFC95858;
                 default: return 0xFFB56A8C;
@@ -2107,6 +2110,7 @@ public final class SlotPanels {
 
         private static String sectionGlyph(String kind, String title) {
             switch (kind) {
+                case "TOP": return "★";
                 case "TOOL": return "=";
                 case "APP": return "应";
                 case "SHORTCUT": return "捷";
@@ -2114,8 +2118,10 @@ public final class SlotPanels {
                 case "CONTACT": return title == null || title.isEmpty() ? "人" : title.substring(0, 1);
                 case "FILE": return "档";
                 case "EVENT": return "历";
+                case "REMINDER": return "醒";
                 case "NOTE": return "记";
                 case "BOOKMARK": return "藏";
+                case "NOTIF": return "通";
                 case "HISTORY": return "史";
                 case "PERM": return "权";
                 default: return "搜";
@@ -2332,6 +2338,16 @@ public final class SlotPanels {
                 showAddNoteDialog(id);
                 return;
             }
+            // v7.33: 提醒结果点按标记完成/恢复，纯本地不收浮层
+            if (action.startsWith("reminder:") && !action.startsWith("reminder:add:")) {
+                long id = 0L;
+                try { id = Long.parseLong(action.substring(9)); } catch (Throwable ignored) {}
+                if (id > 0 && com.tk.quicksearch.QuickSearchReminders.toggleDone(c, id)) {
+                    renderGlobalResults(lastGlobalQuery, activeTab);
+                    ru.queuejw.lumetro.utils.FloatToast.show(c, "已更新提醒状态", Toast.LENGTH_SHORT);
+                }
+                return;
+            }
             // v7.28: 即时工具结果（计算/换算）点击直接复制，不收浮层
             if (action.startsWith("copy:")) {
                 String val = action.substring(5);
@@ -2354,95 +2370,170 @@ public final class SlotPanels {
                     Toast.LENGTH_SHORT);
         }
 
-        private boolean onRowLongClick(com.tk.quicksearch.QuickSearchBridge.Row r) {
+        /** v7.33: 动态长按菜单——联系人多动作、提醒/通知管理、触发词绑定。 */
+        private boolean onRowLongClick(final com.tk.quicksearch.QuickSearchBridge.Row r) {
             final String kind = r.getKind();
             final String action = r.getAction();
-            final boolean isContact = "CONTACT".equals(kind) && action.startsWith("contact:tel:");
-            final boolean isHistoryQuery = "HISTORY".equals(kind) && action.startsWith("history:");
-            final boolean isHistoryOpened = "HISTORY".equals(kind) && !isHistoryQuery;
-            final boolean isBookmark = "BOOKMARK".equals(kind);
-            final boolean isNote = "NOTE".equals(kind) && action.startsWith("note:");
-            final String[] items;
-            if (isContact) items = new String[]{"拨号", "发短信", "复制号码", "复制姓名"};
-            else if (isHistoryQuery) items = new String[]{"重新检索", "删除记录", "复制关键词"};
-            else if (isHistoryOpened) items = new String[]{"重新打开", "删除记录", "复制标题"};
-            else if (isBookmark) items = new String[]{"打开书签", "删除书签", "复制网址"};
-            else if (isNote) items = new String[]{"编辑笔记", "删除笔记", "复制正文"};
-            else items = new String[]{"复制标题", "复制动作/路径"};
+            final ArrayList<String> items = new ArrayList<>();
+            final ArrayList<Runnable> handlers = new ArrayList<>();
+            final Runnable copyTitle = () -> copyText(r.getTitle(), "已复制标题");
+            final Runnable copyAction = () -> copyText(action, "已复制动作/路径");
+
+            if ("CONTACT".equals(kind) && action.startsWith("contact:tel:")) {
+                final String num = action.substring("contact:tel:".length());
+                items.add("拨号");
+                handlers.add(() -> { try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {} com.tk.quicksearch.QuickSearchBridge.execute(c, action); });
+                items.add("发短信");
+                handlers.add(() -> {
+                    try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
+                    android.content.Intent sms = new android.content.Intent(
+                            android.content.Intent.ACTION_SENDTO, android.net.Uri.parse("smsto:" + num));
+                    sms.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try { c.startActivity(sms); }
+                    catch (Throwable t) { ru.queuejw.lumetro.utils.FloatToast.show(c, "无法打开短信", Toast.LENGTH_SHORT); }
+                });
+                items.add("复制号码");
+                handlers.add(() -> copyText(num, "已复制号码"));
+                items.add("复制姓名");
+                handlers.add(copyTitle);
+                // v7.33: 上游 WhatsApp / Telegram / Signal / Google Meet 联系人动作
+                for (final kotlin.Pair<String, String> ca : com.tk.quicksearch.QuickSearchSources.contactActions(c, num)) {
+                    items.add(ca.getFirst());
+                    handlers.add(() -> {
+                        try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
+                        boolean ok = com.tk.quicksearch.QuickSearchBridge.execute(c, ca.getSecond());
+                        if (!ok) ru.queuejw.lumetro.utils.FloatToast.show(c,
+                                "无法打开：" + com.tk.quicksearch.QuickSearchBridge.getLastError(), Toast.LENGTH_SHORT);
+                    });
+                }
+            } else if ("HISTORY".equals(kind) && action.startsWith("history:")) {
+                final String q = action.substring(8);
+                items.add("重新检索");
+                handlers.add(() -> activateRow(r));
+                items.add("删除记录");
+                handlers.add(() -> {
+                    com.tk.quicksearch.QuickSearchHistory.deleteQuery(c, q);
+                    renderGlobalResults(lastGlobalQuery, activeTab);
+                    ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除历史", Toast.LENGTH_SHORT);
+                });
+                items.add("复制关键词");
+                handlers.add(() -> copyText(q, "已复制"));
+            } else if ("HISTORY".equals(kind)) {
+                items.add("重新打开");
+                handlers.add(() -> activateRow(r));
+                items.add("删除记录");
+                handlers.add(() -> {
+                    com.tk.quicksearch.QuickSearchHistory.deleteOpened(c, action);
+                    renderGlobalResults(lastGlobalQuery, activeTab);
+                    ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除记录", Toast.LENGTH_SHORT);
+                });
+                items.add("复制标题");
+                handlers.add(copyTitle);
+            } else if ("BOOKMARK".equals(kind)) {
+                final String url = action.startsWith("bookmark:") ? action.substring(9) : action;
+                items.add("打开书签");
+                handlers.add(() -> activateRow(r));
+                items.add("删除书签");
+                handlers.add(() -> {
+                    long bid = com.tk.quicksearch.QuickSearchBookmarks.findIdByUrl(c, url);
+                    if (bid > 0) com.tk.quicksearch.QuickSearchBookmarks.remove(c, bid);
+                    renderGlobalResults(lastGlobalQuery, activeTab);
+                    ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除书签", Toast.LENGTH_SHORT);
+                });
+                items.add("复制网址");
+                handlers.add(() -> copyText(url, "已复制"));
+                items.add("设置触发词");
+                handlers.add(() -> showTriggerDialog(action, r.getTitle()));
+            } else if ("NOTE".equals(kind) && action.startsWith("note:")) {
+                final long nid = parseLongOrZero(action.substring(5));
+                items.add("编辑笔记");
+                handlers.add(() -> showAddNoteDialog(nid));
+                items.add("删除笔记");
+                handlers.add(() -> {
+                    com.tk.quicksearch.QuickSearchNotes.remove(c, nid);
+                    renderGlobalResults(lastGlobalQuery, activeTab);
+                    ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除笔记", Toast.LENGTH_SHORT);
+                });
+                items.add("复制正文");
+                handlers.add(() -> {
+                    com.tk.quicksearch.QuickSearchNotes.Note n = com.tk.quicksearch.QuickSearchNotes.get(c, nid);
+                    copyText(n == null ? r.getTitle() : n.getContent(), "已复制");
+                });
+                items.add("设置触发词");
+                handlers.add(() -> showTriggerDialog(action, r.getTitle()));
+            } else if ("REMINDER".equals(kind) && action.startsWith("reminder:")) {
+                final long rid = parseLongOrZero(action.substring(9));
+                items.add("标记完成/恢复");
+                handlers.add(() -> { activateRow(r); });
+                items.add("删除提醒");
+                handlers.add(() -> {
+                    com.tk.quicksearch.QuickSearchReminders.remove(c, rid);
+                    renderGlobalResults(lastGlobalQuery, activeTab);
+                    ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除提醒", Toast.LENGTH_SHORT);
+                });
+                items.add("复制标题");
+                handlers.add(copyTitle);
+                items.add("设置触发词");
+                handlers.add(() -> showTriggerDialog(action, r.getTitle()));
+            } else if ("NOTIF".equals(kind) && action.startsWith("notif:")) {
+                items.add("打开来源应用");
+                handlers.add(() -> activateRow(r));
+                items.add("清空通知历史");
+                handlers.add(() -> {
+                    com.tk.quicksearch.QuickSearchNotificationHistory.clearAll(c);
+                    renderGlobalResults(lastGlobalQuery, activeTab);
+                    ru.queuejw.lumetro.utils.FloatToast.show(c, "已清空通知历史", Toast.LENGTH_SHORT);
+                });
+                items.add("复制通知正文");
+                handlers.add(() -> copyText(r.getSubtitle(), "已复制"));
+            } else {
+                items.add("复制标题");
+                handlers.add(copyTitle);
+                items.add("复制动作/路径");
+                handlers.add(copyAction);
+                if (!"TOP".equals(kind) && !action.startsWith("copy:") && !action.startsWith("perm:")) {
+                    items.add("设置触发词");
+                    handlers.add(() -> showTriggerDialog(action, r.getTitle()));
+                }
+            }
             showMenuDialog(new android.app.AlertDialog.Builder(c)
                     .setTitle(r.getTitle())
-                    .setItems(items, (d, which) -> {
-                        String val;
-                        if (isContact) {
-                            String num = action.substring("contact:tel:".length());
-                            if (which == 0) {
-                                try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
-                                com.tk.quicksearch.QuickSearchBridge.execute(c, action);
-                                return;
-                            }
-                            if (which == 1) {
-                                try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
-                                android.content.Intent sms = new android.content.Intent(
-                                        android.content.Intent.ACTION_SENDTO, android.net.Uri.parse("smsto:" + num));
-                                sms.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                                try { c.startActivity(sms); }
-                                catch (Throwable t) { ru.queuejw.lumetro.utils.FloatToast.show(c, "无法打开短信", Toast.LENGTH_SHORT); }
-                                return;
-                            }
-                            val = which == 2 ? num : r.getTitle();
-                        } else if (isHistoryQuery) {
-                            String q = action.substring(8);
-                            if (which == 0) { activateRow(r); return; }
-                            if (which == 1) {
-                                com.tk.quicksearch.QuickSearchHistory.deleteQuery(c, q);
-                                renderGlobalResults(lastGlobalQuery, activeTab);
-                                ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除历史", Toast.LENGTH_SHORT);
-                                return;
-                            }
-                            val = q;
-                        } else if (isHistoryOpened) {
-                            if (which == 0) { activateRow(r); return; }
-                            if (which == 1) {
-                                com.tk.quicksearch.QuickSearchHistory.deleteOpened(c, action);
-                                renderGlobalResults(lastGlobalQuery, activeTab);
-                                ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除记录", Toast.LENGTH_SHORT);
-                                return;
-                            }
-                            val = r.getTitle();
-                        } else if (isBookmark) {
-                            String url = action.startsWith("bookmark:") ? action.substring(9) : action;
-                            if (which == 0) { activateRow(r); return; }
-                            if (which == 1) {
-                                // 书签主键以 createdAtMillis 编码在 sort/score 之外，按 URL 反查删除
-                                long bid = com.tk.quicksearch.QuickSearchBookmarks.findIdByUrl(c, url);
-                                if (bid > 0) com.tk.quicksearch.QuickSearchBookmarks.remove(c, bid);
-                                renderGlobalResults(lastGlobalQuery, activeTab);
-                                ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除书签", Toast.LENGTH_SHORT);
-                                return;
-                            }
-                            val = url;
-                        } else if (isNote) {
-                            long nid = 0L;
-                            try { nid = Long.parseLong(action.substring(5)); } catch (Throwable ignored) {}
-                            com.tk.quicksearch.QuickSearchNotes.Note n =
-                                    com.tk.quicksearch.QuickSearchNotes.get(c, nid);
-                            if (which == 0) { showAddNoteDialog(nid); return; }
-                            if (which == 1) {
-                                com.tk.quicksearch.QuickSearchNotes.remove(c, nid);
-                                renderGlobalResults(lastGlobalQuery, activeTab);
-                                ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除笔记", Toast.LENGTH_SHORT);
-                                return;
-                            }
-                            val = n == null ? r.getTitle() : n.getContent();
-                        } else {
-                            val = which == 0 ? r.getTitle() : action;
-                        }
-                        android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                                c.getSystemService(Context.CLIPBOARD_SERVICE);
-                        if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("QuickSearch", val));
-                        ru.queuejw.lumetro.utils.FloatToast.show(c, "已复制", Toast.LENGTH_SHORT);
+                    .setItems(items.toArray(new String[0]), (d, which) -> {
+                        if (which >= 0 && which < handlers.size()) handlers.get(which).run();
                     }));
             return true;
+        }
+
+        private long parseLongOrZero(String s) {
+            try { return Long.parseLong(s); } catch (Throwable t) { return 0L; }
+        }
+
+        private void copyText(String val, String toast) {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    c.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("QuickSearch", val == null ? "" : val));
+            ru.queuejw.lumetro.utils.FloatToast.show(c, toast, Toast.LENGTH_SHORT);
+        }
+
+        /** v7.33: 为任意结果绑定触发词（逗号分隔，输入即置顶可达）。 */
+        private void showTriggerDialog(final String action, final String title) {
+            final EditText input = new EditText(c);
+            input.setHint("触发词，逗号分隔，如：wx,微信");
+            input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            input.setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 8));
+            android.app.AlertDialog d = new android.app.AlertDialog.Builder(c)
+                    .setTitle("设置触发词 · " + title)
+                    .setMessage("在全局搜索框输入触发词，该结果将置顶显示")
+                    .setView(input)
+                    .setPositiveButton("保存", (dlg, which) -> {
+                        com.tk.quicksearch.QuickSearchCustomization.setTrigger(
+                                c, action, title, input.getText().toString());
+                        ru.queuejw.lumetro.utils.FloatToast.show(c, "已保存触发词", Toast.LENGTH_SHORT);
+                    })
+                    .setNegativeButton("取消", null)
+                    .create();
+            WebConsoleActivity.prepareInputDialog(d);
+            d.show();
         }
 
         /** v7.31: 空输入建议区顶部工具条：书签管理、历史清空、日历授权提示。 */
@@ -2458,30 +2549,50 @@ public final class SlotPanels {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             bp.topMargin = dp(c, 4);
             wrap.addView(bar, bp);
-            String[] actions = {"＋书签", "＋笔记", "导入HTML", "导出HTML", "清空历史"};
-            for (int i = 0; i < actions.length; i++) {
-                final int idx = i;
-                TextView btn = label(c, actions[i], 10, i <= 1 ? C_TEXT : C_SUB);
-                btn.setGravity(Gravity.CENTER);
-                btn.setPadding(dp(c, 2), dp(c, 4), dp(c, 2), dp(c, 4));
-                btn.setOnClickListener(v -> {
-                    if (idx == 0) showAddBookmarkDialog();
-                    else if (idx == 1) showAddNoteDialog(-1L);
-                    else if (idx == 2) showImportBookmarksDialog();
-                    else if (idx == 3) {
-                        String html = com.tk.quicksearch.QuickSearchBookmarks.exportHtml(c);
-                        android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                                c.getSystemService(Context.CLIPBOARD_SERVICE);
-                        if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("QuickSearchBookmarks", html));
-                        ru.queuejw.lumetro.utils.FloatToast.show(c, "已复制书签 HTML", Toast.LENGTH_SHORT);
-                    } else {
-                        com.tk.quicksearch.QuickSearchHistory.clearAll(c);
-                        renderGlobalResults("", activeTab);
-                        ru.queuejw.lumetro.utils.FloatToast.show(c, "已清空搜索历史", Toast.LENGTH_SHORT);
-                    }
-                });
-                bar.addView(btn, new LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            // v7.33: 扩展为两行 8 项，新增提醒 / 别名触发器 / 通知授权
+            String[][] actionRows = {
+                    {"＋书签", "＋笔记", "＋提醒", "导入HTML"},
+                    {"导出HTML", "清空历史", "别名/触发", "通知授权"}
+            };
+            for (int row = 0; row < actionRows.length; row++) {
+                LinearLayout line = new LinearLayout(c);
+                line.setOrientation(LinearLayout.HORIZONTAL);
+                line.setGravity(Gravity.CENTER_VERTICAL);
+                for (int col = 0; col < actionRows[row].length; col++) {
+                    final int idx = row * 4 + col;
+                    TextView btn = label(c, actionRows[row][col], 10, idx <= 2 ? C_TEXT : C_SUB);
+                    btn.setGravity(Gravity.CENTER);
+                    btn.setPadding(dp(c, 2), dp(c, 4), dp(c, 2), dp(c, 4));
+                    btn.setOnClickListener(v -> {
+                        if (idx == 0) showAddBookmarkDialog();
+                        else if (idx == 1) showAddNoteDialog(-1L);
+                        else if (idx == 2) showAddReminderDialog();
+                        else if (idx == 3) showImportBookmarksDialog();
+                        else if (idx == 4) {
+                            String html = com.tk.quicksearch.QuickSearchBookmarks.exportHtml(c);
+                            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                                    c.getSystemService(Context.CLIPBOARD_SERVICE);
+                            if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("QuickSearchBookmarks", html));
+                            ru.queuejw.lumetro.utils.FloatToast.show(c, "已复制书签 HTML", Toast.LENGTH_SHORT);
+                        } else if (idx == 5) {
+                            com.tk.quicksearch.QuickSearchHistory.clearAll(c);
+                            renderGlobalResults("", activeTab);
+                            ru.queuejw.lumetro.utils.FloatToast.show(c, "已清空搜索历史", Toast.LENGTH_SHORT);
+                        } else if (idx == 6) showCustomizationDialog();
+                        else {
+                            if (com.tk.quicksearch.QuickSearchNotificationHistory.isEnabled(c)) {
+                                ru.queuejw.lumetro.utils.FloatToast.show(c, "通知使用权已开启", Toast.LENGTH_SHORT);
+                            } else {
+                                try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
+                                com.tk.quicksearch.QuickSearchNotificationHistory.openSettings(c);
+                            }
+                        }
+                    });
+                    line.addView(btn, new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                }
+                bar.addView(line, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             }
             if (!com.tk.quicksearch.QuickSearchCalendar.hasPermission(c)) {
                 TextView perm = label(c, "日历权限未开启 · 点此前往授权", 11, C_SUB);
@@ -2502,6 +2613,92 @@ public final class SlotPanels {
                 wrap.addView(perm, pp);
             }
             return wrap;
+        }
+
+        /** v7.33: 自然语言新增提醒（上游 ReminderNaturalLanguageParser 中文适配）。 */
+        private void showAddReminderDialog() {
+            final EditText input = new EditText(c);
+            input.setHint("如：明天下午3点 开会 / 洗衣 2小时后 / 每周五 18:30 交周报");
+            input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            input.setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 8));
+            android.app.AlertDialog d = new android.app.AlertDialog.Builder(c)
+                    .setTitle("新增本地提醒")
+                    .setMessage("到点后由系统时钟发本地通知，零模型请求")
+                    .setView(input)
+                    .setPositiveButton("保存", (dlg, which) -> {
+                        com.tk.quicksearch.QuickSearchReminders.Reminder r =
+                                com.tk.quicksearch.QuickSearchReminders.add(c, input.getText().toString());
+                        renderGlobalResults("", activeTab);
+                        ru.queuejw.lumetro.utils.FloatToast.show(c,
+                                r == null ? "未识别时间，请试试「明天下午3点 开会」"
+                                        : "已设提醒：" + r.getTitle() + " · " + com.tk.quicksearch.QuickSearchReminders.formatSubtitle(r),
+                                Toast.LENGTH_SHORT);
+                    })
+                    .setNegativeButton("取消", null)
+                    .create();
+            WebConsoleActivity.prepareInputDialog(d);
+            d.show();
+        }
+
+        /** v7.33: 自定义别名（前缀/后缀）与触发词管理。 */
+        private void showCustomizationDialog() {
+            showMenuDialog(new android.app.AlertDialog.Builder(c)
+                    .setTitle("自定义别名 / 触发词")
+                    .setItems(new String[]{"＋前缀别名（如 ggl → ENGINE:Google）",
+                            "＋后缀别名（如 app → SECTION:APP）", "查看 / 删除已配置项"},
+                            (dlg, which) -> {
+                                if (which == 0) promptAlias(false);
+                                else if (which == 1) promptAlias(true);
+                                else showCustomizationList();
+                            }));
+        }
+
+        private void promptAlias(final boolean suffix) {
+            final EditText input = new EditText(c);
+            input.setHint("代码|目标，如 " + (suffix ? "app|SECTION:APP" : "ggl|ENGINE:Google"));
+            input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            input.setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 8));
+            android.app.AlertDialog d = new android.app.AlertDialog.Builder(c)
+                    .setTitle(suffix ? "新增后缀别名" : "新增前缀别名")
+                    .setMessage("目标可填 SECTION:APP/NOTE/REMINDER 等，或 ENGINE:引擎名")
+                    .setView(input)
+                    .setPositiveButton("保存", (dlg, which) -> {
+                        String[] parts = input.getText().toString().split("\\|", 2);
+                        boolean ok = parts.length == 2 && com.tk.quicksearch.QuickSearchCustomization
+                                .addAlias(c, parts[0], parts[1], suffix);
+                        ru.queuejw.lumetro.utils.FloatToast.show(c, ok ? "已保存别名" : "格式应为：代码|目标", Toast.LENGTH_SHORT);
+                    })
+                    .setNegativeButton("取消", null)
+                    .create();
+            WebConsoleActivity.prepareInputDialog(d);
+            d.show();
+        }
+
+        private void showCustomizationList() {
+            final ArrayList<String> labels = new ArrayList<>();
+            final ArrayList<Runnable> removes = new ArrayList<>();
+            for (final com.tk.quicksearch.QuickSearchCustomization.Alias a :
+                    com.tk.quicksearch.QuickSearchCustomization.listAliases(c)) {
+                labels.add("别名 " + (a.getSuffix() ? "[后缀] " : "[前缀] ") + a.getCode() + " → " + a.getTarget());
+                removes.add(() -> com.tk.quicksearch.QuickSearchCustomization.removeAlias(c, a.getCode(), a.getSuffix()));
+            }
+            for (final com.tk.quicksearch.QuickSearchCustomization.Trigger t :
+                    com.tk.quicksearch.QuickSearchCustomization.listTriggers(c)) {
+                labels.add("触发词 " + t.getTitle() + " · " + t.getWords());
+                removes.add(() -> com.tk.quicksearch.QuickSearchCustomization.setTrigger(c, t.getAction(), t.getTitle(), ""));
+            }
+            if (labels.isEmpty()) {
+                ru.queuejw.lumetro.utils.FloatToast.show(c, "暂无自定义别名或触发词", Toast.LENGTH_SHORT);
+                return;
+            }
+            showMenuDialog(new android.app.AlertDialog.Builder(c)
+                    .setTitle("点按删除配置项")
+                    .setItems(labels.toArray(new String[0]), (dlg, which) -> {
+                        if (which >= 0 && which < removes.size()) {
+                            removes.get(which).run();
+                            ru.queuejw.lumetro.utils.FloatToast.show(c, "已删除", Toast.LENGTH_SHORT);
+                        }
+                    }));
         }
 
         /** v7.32: 新建（noteId<0）或编辑（noteId>=0）本地笔记。 */
@@ -2625,15 +2822,18 @@ public final class SlotPanels {
                             + "文件名关键词：合同 / IMG_2026 / 1（单字符可用）\n"
                             + "扩展名过滤：ext:pdf / ext:jpg 合同\n"
                             + "点结果打开文件，长按复制路径；点分类标题可折叠/展开"
-                            : "全局检索：应用/快捷/设置/联系人/日历/笔记/书签/工具/网页\n"
+                            : "全局检索：最佳匹配/应用/快捷/设置/联系人/日历/提醒/笔记/书签/通知/工具/网页\n"
                             + "应用以 4 列图标网格展示；缩写：yt → YouTube\n"
                             + "31 引擎别名：g/ggl 谷歌 · yt/ytb · b/bng 必应 · ddg · bd 百度 · cgpt · gmi · ppx · gpl · mps · wki 维基 · tr 翻译 等\n"
                             + "中文计算：100乘25加30 / 80的20% / 80打8折\n"
-                            + "中文换算：10公里换算英里 / 100摄氏度转华氏度\n"
+                            + "中文换算：10公里换算英里 / 100摄氏度转华氏度 / 100美元兑人民币\n"
                             + "日期时间：3天前 / 2025年3月2日到2026年1月1日 / 9点到17点30\n"
                             + "闹钟计时：7:30 / 25分钟（点按打开系统时钟）\n"
-                            + "日历/笔记/书签：搜标题或正文；空输入工具条「＋书签 / ＋笔记 / 导入HTML / 导出HTML / 清空历史」\n"
-                            + "历史：回车提交记入搜索历史，点结果记入最近打开；长按可单删/编辑\n"
+                            + "天气/世界时钟/颜色：北京天气 / 东京时间 / #4BB58C\n"
+                            + "自然语言提醒：明天下午3点 开会 / 洗衣 2小时后 / 每周五 18:30 交周报\n"
+                            + "通知历史：授权后搜已收通知正文；长按联系人可用 WhatsApp/Telegram/Signal/Meet\n"
+                            + "别名与触发词：前缀 app/note/remind，空输入工具条管理；长按任意结果设触发词\n"
+                            + "空输入工具条：＋书签 / ＋笔记 / ＋提醒 / 导入导出HTML / 清空历史 / 别名触发 / 通知授权\n"
                             + "文件请切到「文件」标签；点分类标题可折叠/展开")
                     .setPositiveButton("知道了", null));
         }
