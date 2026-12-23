@@ -10,7 +10,7 @@
 3. **跳转不再被 AI 窗遮挡**：`buildGlobalRow` 点击行与长按菜单「拨号 / 发短信」执行前先 `WebConsoleActivity.collapseFloat()`（与 v7.21 快捷键行为一致），再启动外部界面；复制类菜单保持浮层不动。
 4. **快捷方式启动三级回退**：`QuickSearchSources` 快捷方式动作由缓存索引 `shortcut:#idx` 改为稳定的 `shortcut:pkg/id`；启动依次尝试 `LauncherApps.hasShortcutHostPermission()` + `startShortcut(pkg,id,...)` → `ShortcutInfo.intents` 直接 `startActivity` → 宿主应用 `getLaunchIntentForPackage`，并给出可读原因。`QuickSearchBridge` 新增 `getLastError/setLastError`，`execute` 对 file 分支不再强制 `setDataAndType`（由 ContentResolver 推断 MIME），失败时 UI 显示精确原因（如「无启动权限（需默认启动器）」「无匹配应用」）。
 
-**验证**：versionCode 265 / `7.27-quick-search-fixes`；190,300,886 字节；MD5 `cae9a3d10ee2e0e08874a4bb9f02304a`；签名 SHA-256 前缀 `d1bb29c2`；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`（包内=源码，零 cache miss）；dex 复核 `getLastError`、`hasShortcutHostPermission`、`lumetro_search_active_tab` 均入包。分享卡 12:44 推送成功；`/workspace` 只留 v7.27，v7.26 已归档。
+**验证**：versionCode 265 / `7.27-quick-search-fixes`；190,300,886 字节；MD5 `cae9a3d10ee2e0e08874a4bb9f02304a`；签名 SHA-256 前缀 `d1bb29c2`；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`（包内=源码，零 cache miss）；dex 复核 `getLastError`、`hasShortcutHostPermission`、`lumetro_search_active_tab` 均入包。分享卡 12:44 推送成功、12:46 按用户要求复推成功；`/workspace` 只留 v7.27，v7.26 已归档。
 
 ## 2026-12-23 12:31 · v7.26-quick-search-unified-sources（全局 tab 本地数据源补全）
 
