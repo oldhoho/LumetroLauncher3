@@ -20,7 +20,7 @@ LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 Co
 | 版本 | versionCode 267 / `7.29-file-search-fix-grid-results` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | v7.28 分享卡 14:59 已重推成功；v7.29 尚未推分享卡 |
+| 分享卡 | v7.29 分享卡 15:33 已推送成功（v7.28 14:59 已重推） |
 | 旧包 | v7.28 及更早 `/workspace/*.apk` 已归档清理，只留 v7.29 |
 | WORKLOG | 已记录到 v7.29 |
 

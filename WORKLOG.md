@@ -18,6 +18,8 @@
 
 **验证**：versionCode 267 / `7.29-file-search-fix-grid-results`；190,307,126 字节；MD5 `7893f6a3b2237c64ebdb3f36c8afec35`；签名 SHA-256 前缀 `d1bb29c2`（同 v7.02–v7.28，可直接覆盖安装）；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`（包内=源码，零 cache miss）；源码 `sortOrder LIMIT` 残留 0；dex 字符串复核「单字符可用」「4 列图标网格」「展开更多」「文件检索语法」均入包；`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore）。v7.28 已归档至临时 artifact 目录，`/workspace` 只留 v7.29。
 
+**分享卡**：2026-12-23 15:33 推送成功（`shared to user-selected app`）。
+
 **待实机验收**：①「文件」tab 输入 `1` / 文件名 / `ext:pdf` 均有结果、不再报 `Invalid token LIMIT`；②「全局」tab 应用以 4 列图标网格显示、默认折叠、点标题与「展开更多」正常；③联系人搜索恢复；④点击/长按结果、复制、跳转不收/先收浮层行为无回归；⑤后端红线零 cache miss。
 
 ## 2026-12-23 13:13 · v7.28-file-tab-grouped-zh-tools（指示块颜色修正 + 文件独立 tab + 分类折叠 + 中文工具）
