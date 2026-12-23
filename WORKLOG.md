@@ -23,6 +23,7 @@
 
 **版本号**：270→271，versionName `7.33-quicksearch-full-tools`。
 **交付**：`/workspace/Lumetro-v7.33-quicksearch-full-tools.apk`（裸 apk）；旧 v7.32 已清理。
+**分享卡**：2026-12-23 19:06 已推送成功（`shared to user-selected app`）。
 **待实机验收**：①「＋提醒」输入「明天下午3点 开会」能到点发本地通知；②「通知授权」授予后搜通知正文出 NOTIF 分区；③搜「100美元兑人民币」/「北京天气」/「东京时间」/「#4BB58C」出 TOOL 卡且点击复制；④长按结果设触发词、输入触发词置顶 TOP 卡；⑤长按联系人出现已安装通讯应用动作；⑥搜索/日历/书签/笔记/文件/31 引擎零回归。
 
 ## 2026-12-23 17:11 · v7.32-engines-notes-icon-fix（31 引擎 alias + 本地笔记 + 应用图标错位修复）
