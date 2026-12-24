@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 286
-        versionName = "7.48-seamless-pager-keycap-gaps-statusbar-clamp"
+        versionCode = 287
+        versionName = "7.49-legacy-height-migration-landscape-half-screen"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

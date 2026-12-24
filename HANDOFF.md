@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-24 22:09**，当前版本 **v7.48-seamless-pager-keycap-gaps-statusbar-clamp / versionCode 286**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40–v7.42 移植 DailyHot 到「新闻」tab；v7.43 按用户偏好收敛为「关注 + 跨平台聚合」主线，修复键盘态点击冲突与问 AI 交互/联网裸连一次性会话；v7.44 新闻页改为顶部下拉刷新并移除刷新按钮；v7.45 卡片拖拽切页、筛选保滚动、移除问 AI、状态行整合与聚合修复；v7.46 小选择卡保横向滚动、状态文字弱化、关闭 AI 窗全复位、切换卡片新闻回主页；v7.47 新闻序号/排序对齐原项目、阅读器存活时禁收 AI 浮层、切页去回弹；v7.48 切页 1:1 跟手 + 邻接页预览整页衔接、工作台键帽上下左右四向间距、AI 窗高度上限锁状态栏下沿（含垂直偏移）**，当前交付 v7.48；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.47 本地已提交待推送。
+> 最后更新：**2026-12-24 22:21**，当前版本 **v7.49-legacy-height-migration-landscape-half-screen / versionCode 287**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40–v7.42 移植 DailyHot 到「新闻」tab；v7.43 按用户偏好收敛为「关注 + 跨平台聚合」主线，修复键盘态点击冲突与问 AI 交互/联网裸连一次性会话；v7.44 新闻页改为顶部下拉刷新并移除刷新按钮；v7.45 卡片拖拽切页、筛选保滚动、移除问 AI、状态行整合与聚合修复；v7.46 小选择卡保横向滚动、状态文字弱化、关闭 AI 窗全复位、切换卡片新闻回主页；v7.47 新闻序号/排序对齐原项目、阅读器存活时禁收 AI 浮层、切页去回弹；v7.48 切页 1:1 跟手 + 邻接页预览整页衔接、工作台键帽上下左右四向间距、AI 窗高度上限锁状态栏下沿（含垂直偏移）；v7.49 迁移旧 100% 高度遗留 + 以浮层根真实高度二次校准、横屏左半屏 AI 窗 + 右半屏九键键盘联动**，当前交付 v7.49；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.47 本地已提交待推送。
 
 ---
 
@@ -11,18 +11,22 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.48，已构建）
+### 当前交付状态（v7.49，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.48-seamless-pager-keycap-gaps-statusbar-clamp.apk` |
-| 大小 / MD5 | 190,403,602 字节 / `e16477cc42e3c5e15182771e312d4131` |
-| 版本 | versionCode 286 / `7.48-seamless-pager-keycap-gaps-statusbar-clamp` |
+| APK | `/workspace/Lumetro-v7.49-legacy-height-migration-landscape-half-screen.apk` |
+| 大小 / MD5 | 190,404,718 字节 / `701680c286e100bd1ed9eb353c964a83` |
+| 版本 | versionCode 287 / `7.49-legacy-height-migration-landscape-half-screen` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致；`chat.html` 仅加新闻问 AI 可选参数，包内=源码 `bf8834de…` |
-| 分享卡 | v7.48 22:09 推送成功；v7.47 15:38 重推成功、15:39 用户指定 app 再推成功（前两次 `-32001 Request timed out`，曾用文件卡片兜底）；v7.46 14:27 重推成功（前两次 `-32001 Request timed out`，曾用文件卡片兜底）；v7.45 已推送成功；v7.44 13:16 已推送成功；v7.43 推送被用户中断；v7.42 12:26 已推送成功；v7.41 12:13 `-32603 user cancelled`，已用文件卡片兜底；v7.40 12:04 已推送成功；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
-| 旧包 | v7.47 及更早 `/workspace/*.apk` 已归档清理，只留 v7.48 |
-| WORKLOG | 已记录到 v7.48 |
+| 分享卡 | v7.49 22:21 推送成功；v7.48 22:09 推送成功；v7.47 15:38 重推成功、15:39 用户指定 app 再推成功（前两次 `-32001 Request timed out`，曾用文件卡片兜底）；v7.46 14:27 重推成功（前两次 `-32001 Request timed out`，曾用文件卡片兜底）；v7.45 已推送成功；v7.44 13:16 已推送成功；v7.43 推送被用户中断；v7.42 12:26 已推送成功；v7.41 12:13 `-32603 user cancelled`，已用文件卡片兜底；v7.40 12:04 已推送成功；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
+| 旧包 | v7.48 及更早 `/workspace/*.apk` 已归档清理，只留 v7.49 |
+| WORKLOG | 已记录到 v7.49 |
+
+### v7.49 关键实现要点
+- **旧 100% 高度迁移**：`ai_height_migrated_v749` 一次性把遗留 `app_list_height_ratio>=0.99` 写回 `0.90`；`aiStatusBarHeight()` 多来源取最大；高度上限改以 `aiFloatRoot.getHeight()` 为基准、`safeTop = rootH>=screenH-2 ? statusBarH : 0`；`clampPanelToSafeTop()` 布局后二次校准并同步 `aiPanelBaseHeight`/模糊窗。
+- **横屏半屏**：`screenW>screenH` 时 AI 窗 `w=screenW/2`、gravity `BOTTOM|START`、贴底满高；`LandscapeWorkbenchOverlay` 面板与遮罩均 50% 右半屏，呼出 AI 窗自动展开右半屏九键键盘、竖屏收起；点右半屏不触发收起浮层；`onConfigurationChanged` 重算。
 
 ### v7.48 关键实现要点
 - **丝滑衔接切页**：`SlotPanels` 新增 `neighborPreview`（同配色 tab 行 + 页状态标题）置于 `drawerRoot` 底层；1:1 跟手 ±整页宽、邻接页紧贴从边缘滑入；松手 20% 宽或 0.35px/ms 触发同步滑至整页，终点预览落到 0 位后 `onTab(target,true)` 换真实页归零，消除旧「滑出 85% → 切页淡入」割裂。

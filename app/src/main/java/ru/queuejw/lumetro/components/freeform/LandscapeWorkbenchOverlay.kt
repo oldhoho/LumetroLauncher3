@@ -226,6 +226,9 @@ class LandscapeWorkbenchOverlay(
     }
     
     fun isShowing(): Boolean = isShowing
+
+    /** v7.49: 右半屏九键键盘是否已展开（供 AI 窗横屏联动） */
+    fun isKeyboardShowing(): Boolean = isAppListShowing
     
     fun showAppList() {
         if (isAppListShowing) {
@@ -325,8 +328,10 @@ class LandscapeWorkbenchOverlay(
         
         val windowType = getWindowType()
         
+        // v7.49: 横屏右半屏键盘；背景遮罩只覆盖右半屏，避免拦截左半屏 AI 窗的点击
+        val halfWidth = dm.widthPixels / 2
         backgroundParamsRef = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
+            halfWidth,
             WindowManager.LayoutParams.MATCH_PARENT,
             windowType,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -336,12 +341,12 @@ class LandscapeWorkbenchOverlay(
                     WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
+            gravity = Gravity.TOP or Gravity.END
             x = 0
             y = 0
         }
-        
-        val panelWidth = (dm.widthPixels * 0.4f).toInt()
+
+        val panelWidth = halfWidth
         
         appListParams = WindowManager.LayoutParams(
             panelWidth,

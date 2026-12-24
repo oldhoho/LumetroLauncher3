@@ -994,6 +994,11 @@ public class WebConsoleActivity extends Activity {
                         insidePanel = x >= aiFloatPanel.getLeft() && x <= aiFloatPanel.getRight()
                                 && y >= aiFloatPanel.getTop() && y <= aiFloatPanel.getBottom();
                     }
+                    // v7.49: 横屏右半屏九键键盘与左半屏 AI 窗同属一个工作区，点键盘不收浮层
+                    android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+                    if (dm.widthPixels > dm.heightPixels && ev.getX() >= dm.widthPixels / 2f) {
+                        insidePanel = true;
+                    }
                     if (!insidePanel) {
                         logD(TAG_AI_FLOAT, "outside tap -> collapse");
                         collapseAiFloat();
@@ -1064,6 +1069,18 @@ public class WebConsoleActivity extends Activity {
 
             float wRatio = sp.getFloat("app_list_width_ratio", 0.85f);
             float hRatio = sp.getFloat("app_list_height_ratio", 0.9f);
+            // v7.49: 一次性迁移上版本遗留的 100% 高度——旧数据不再把汉堡顶进状态栏。
+            // 用户之后主动调回 100% 时仍有运行时安全上限兜底。
+            if (!sp.getBoolean("ai_height_migrated_v749", false)) {
+                android.content.SharedPreferences.Editor ed = sp.edit()
+                        .putBoolean("ai_height_migrated_v749", true);
+                if (hRatio >= 0.99f) {
+                    hRatio = 0.90f;
+                    ed.putFloat("app_list_height_ratio", 0.90f);
+                    logD(TAG_AI_FLOAT, "migrate legacy 100% height -> 90%");
+                }
+                ed.apply();
+            }
             int vOffset = sp.getInt("app_list_vertical_offset", 0);
             int radius = sp.getInt("app_list_corner_radius", 24);
             float panelAlpha = Math.min(Math.max(sp.getFloat("app_list_panel_alpha", 1.0f), 0.3f), 1.0f);
@@ -1083,23 +1100,37 @@ public class WebConsoleActivity extends Activity {
             android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
             int screenW = dm.widthPixels;
             int screenH = dm.heightPixels;
-            int wPx = Math.max(1, (int) (screenW * Math.min(Math.max(wRatio, 0.5f), 1.0f)));
-            int hPx = Math.max(1, (int) (screenH * Math.min(Math.max(hRatio, 0.1f), 1.0f)));
-            // v7.48: 面板高度上限锁在状态栏下沿（含垂直偏移）——「面板高度 100%」时顶边不进状态栏，
-            // 顶部汉堡按钮始终可见可点；不改 aiFloatLp/FLAG_LAYOUT_NO_LIMITS，键盘避让零回归。
+            boolean landscape = screenW > screenH;
             int statusBarH = aiStatusBarHeight();
-            int maxH = Math.max(1, screenH - statusBarH - dp(vOffset));
-            if (hPx > maxH) {
-                logD(TAG_AI_FLOAT, "height clamped by status bar: " + hPx + " -> " + maxH);
-                hPx = maxH;
-            }
+            // v7.49: 以浮层根实际高度为准（首次未 layout 时退回 screenH）；
+            // 若 root 覆盖全屏才需额外扣状态栏，否则 root 本身已在状态栏下沿，避免双重扣减/漏扣。
+            int rootH = (aiFloatRoot != null && aiFloatRoot.getHeight() > 0)
+                    ? aiFloatRoot.getHeight() : screenH;
+            int safeTop = rootH >= screenH - 2 ? statusBarH : 0;
+            int bottomPx = landscape ? 0 : dp(vOffset);
+            int maxH = Math.max(1, rootH - safeTop - bottomPx);
 
-            // v7.07: 面板卡片贴底居中，垂直偏移把面板从底部往上顶；
-            // 键盘避让只改 aiFloatPanel 的 height + bottomMargin（v7.01/v7.05 已验证）
+            int wPx, hPx, gravity;
+            if (landscape) {
+                // v7.49: 横屏左半屏 AI 窗，右半屏留给九键键盘
+                wPx = Math.max(1, screenW / 2);
+                hPx = maxH;
+                gravity = android.view.Gravity.BOTTOM | android.view.Gravity.START;
+            } else {
+                // v7.07: 面板卡片贴底居中，垂直偏移把面板从底部往上顶；
+                // 键盘避让只改 aiFloatPanel 的 height + bottomMargin（v7.01/v7.05 已验证）
+                wPx = Math.max(1, (int) (screenW * Math.min(Math.max(wRatio, 0.5f), 1.0f)));
+                hPx = Math.max(1, (int) (screenH * Math.min(Math.max(hRatio, 0.1f), 1.0f)));
+                gravity = android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL;
+                if (hPx > maxH) {
+                    logD(TAG_AI_FLOAT, "height clamped by status bar: " + hPx + " -> " + maxH);
+                    hPx = maxH;
+                }
+            }
             android.widget.FrameLayout.LayoutParams pp =
                     new android.widget.FrameLayout.LayoutParams(wPx, hPx);
-            pp.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL;
-            pp.bottomMargin = dp(vOffset);
+            pp.gravity = gravity;
+            pp.bottomMargin = bottomPx;
             aiFloatPanel.setLayoutParams(pp);
             // v7.08: 绝不对整个面板容器 setAlpha——那会让文字一起变淡。
             // alpha 只作用于底板背景色与 WebView 页面背景，前景文字/图标保持 100% 不透明。
@@ -1111,11 +1142,20 @@ public class WebConsoleActivity extends Activity {
             applyNativeMenuAlpha(menuAlpha);
             installNativeAlphaHierarchyWatcher();
             if (searchPanel != null) searchPanel.setPanelAlpha(panelAlpha);
-            ensureAiBlurWindow(blurEnabled, wPx, hPx, dp(vOffset));
+            ensureAiBlurWindow(blurEnabled, wPx, hPx, bottomPx, landscape);
             consoleFloatingApplied = true;
-            installImeAwarePanel(wPx, hPx, vOffset);
-            logD(TAG_AI_FLOAT, "apply w=" + wPx + " h=" + hPx + " bottom=" + dp(vOffset)
-                    + " r=" + radius + " alpha=" + panelAlpha + " blur=" + blurEnabled);
+            installImeAwarePanel(wPx, hPx, landscape ? 0 : vOffset);
+            // 首次调用时 root 可能尚未 layout，布局完成后用真实高度二次校准
+            if (aiFloatRoot != null) aiFloatRoot.post(this::clampPanelToSafeTop);
+            // 横屏自动配右半屏九键键盘，竖屏自动收起
+            try {
+                ru.queuejw.lumetro.components.freeform.WorkbenchManager mgr =
+                        ru.queuejw.lumetro.components.freeform.WorkbenchManager.Companion.getInstance();
+                if (landscape) mgr.showLandscapeKeyboard(); else mgr.hideLandscapeKeyboard();
+            } catch (Throwable ignored) {}
+            logD(TAG_AI_FLOAT, "apply w=" + wPx + " h=" + hPx + " bottom=" + bottomPx
+                    + " landscape=" + landscape + " r=" + radius + " alpha=" + panelAlpha
+                    + " blur=" + blurEnabled);
         } catch (Throwable t) {
             logD(TAG_AI_FLOAT, "applyFloatingWindow err=" + t);
         }
@@ -1129,13 +1169,19 @@ public class WebConsoleActivity extends Activity {
             if (win == null) return;
             android.view.WindowManager.LayoutParams lp = win.getAttributes();
             android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-            int wPx = Math.max(1, (int) (dm.widthPixels * Math.min(Math.max(wRatio, 0.5f), 1.0f)));
-            int hPx = Math.max(1, (int) (dm.heightPixels * Math.min(Math.max(hRatio, 0.1f), 1.0f)));
-            int maxH = Math.max(1, dm.heightPixels - aiStatusBarHeight() - dp(vOffset));
+            boolean landscape = dm.widthPixels > dm.heightPixels;
+            int bottomPx = landscape ? 0 : dp(vOffset);
+            int wPx = landscape ? Math.max(1, dm.widthPixels / 2)
+                    : Math.max(1, (int) (dm.widthPixels * Math.min(Math.max(wRatio, 0.5f), 1.0f)));
+            int hPx = landscape ? dm.heightPixels
+                    : Math.max(1, (int) (dm.heightPixels * Math.min(Math.max(hRatio, 0.1f), 1.0f)));
+            int maxH = Math.max(1, dm.heightPixels - aiStatusBarHeight() - bottomPx);
             if (hPx > maxH) hPx = maxH;
             lp.width = wPx; lp.height = hPx;
-            lp.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL;
-            lp.x = 0; lp.y = -dp(vOffset);
+            lp.gravity = landscape
+                    ? (android.view.Gravity.BOTTOM | android.view.Gravity.START)
+                    : (android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
+            lp.x = 0; lp.y = -bottomPx;
             lp.dimAmount = 0f;
             lp.flags &= ~android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND;
             // v7.08: 回退窗口也不整体 setAlpha，底板颜色由 applyRootCorners 单独 alpha 化
@@ -1156,17 +1202,42 @@ public class WebConsoleActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
-    /** v7.48: 读取状态栏高度（API30+ WindowInsets，低版本走 dimen 资源），失败返回 0。 */
+    /** v7.49: 状态栏高度多来源取最大值（避免浮层 Context 下 WindowInsets 返回 0 导致漏扣）。 */
     private int aiStatusBarHeight() {
+        int h = 0;
         try {
-            int h = ru.queuejw.lumetro.utils.ScreenUtil.INSTANCE.getStatusBarHeight(this, true);
-            return Math.max(0, h);
-        } catch (Throwable t) {
-            try {
-                int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
-                return id > 0 ? getResources().getDimensionPixelSize(id) : 0;
-            } catch (Throwable ignored) { return 0; }
-        }
+            h = ru.queuejw.lumetro.utils.ScreenUtil.INSTANCE.getStatusBarHeight(this, false);
+        } catch (Throwable ignored) {}
+        try {
+            int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+            if (id > 0) h = Math.max(h, getResources().getDimensionPixelSize(id));
+        } catch (Throwable ignored) {}
+        return Math.max(0, h);
+    }
+
+    /** v7.49: 布局完成后用浮层根真实高度二次校准安全上限，杜绝旧 100% 数据顶进状态栏。 */
+    private void clampPanelToSafeTop() {
+        try {
+            if (aiFloatRoot == null || aiFloatPanel == null) return;
+            int rootH = aiFloatRoot.getHeight();
+            if (rootH <= 0) return;
+            int screenH = getResources().getDisplayMetrics().heightPixels;
+            int safeTop = rootH >= screenH - 2 ? aiStatusBarHeight() : 0;
+            android.widget.FrameLayout.LayoutParams pp =
+                    (android.widget.FrameLayout.LayoutParams) aiFloatPanel.getLayoutParams();
+            if (pp == null) return;
+            int maxH = Math.max(1, rootH - safeTop - pp.bottomMargin);
+            if (pp.height <= maxH) return;
+            logD(TAG_AI_FLOAT, "post-layout clamp " + pp.height + " -> " + maxH
+                    + " rootH=" + rootH + " safeTop=" + safeTop + " bottom=" + pp.bottomMargin);
+            pp.height = maxH;
+            aiFloatPanel.setLayoutParams(pp);
+            aiPanelBaseHeight = maxH;
+            if (aiBlurLp != null && aiBlurView != null) {
+                aiBlurLp.height = maxH;
+                try { aiWm.updateViewLayout(aiBlurView, aiBlurLp); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
     }
 
     /**
@@ -1951,7 +2022,7 @@ public class WebConsoleActivity extends Activity {
 
     /** v7.08: 独立面板矩形模糊窗口——z-order 低于 AI 窗，只虚化面板背后内容，
      *  绝不改 aiFloatLp（避免 v7.04/v7.06 的键盘回避下移回归）。 */
-    private void ensureAiBlurWindow(boolean enabled, int wPx, int hPx, int baseBottom) {
+    private void ensureAiBlurWindow(boolean enabled, int wPx, int hPx, int baseBottom, boolean landscape) {
         if (android.os.Build.VERSION.SDK_INT < 31 || aiWm == null) enabled = false;
         boolean systemBlur = false;
         if (enabled) {
@@ -1984,7 +2055,9 @@ public class WebConsoleActivity extends Activity {
                             | android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                             | android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND,
                     android.graphics.PixelFormat.TRANSLUCENT);
-            aiBlurLp.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL;
+            aiBlurLp.gravity = landscape
+                    ? (android.view.Gravity.BOTTOM | android.view.Gravity.START)
+                    : (android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
             aiBlurLp.softInputMode = android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
         }
         // v7.09: AOSP 要求模糊窗口必须有半透明 background 才绘制模糊；
@@ -1993,6 +2066,9 @@ public class WebConsoleActivity extends Activity {
         aiBlurLp.width = wPx;
         aiBlurLp.height = hPx;
         aiBlurLp.y = -baseBottom;
+        aiBlurLp.gravity = landscape
+                ? (android.view.Gravity.BOTTOM | android.view.Gravity.START)
+                : (android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
         aiBlurLp.setBlurBehindRadius(72);
         if (mounted) {
             try { aiWm.updateViewLayout(aiBlurView, aiBlurLp); } catch (Throwable ignored) {}
@@ -5388,6 +5464,13 @@ public class WebConsoleActivity extends Activity {
             int cut = text.length() - 60000;
             if (cut > 0) text.delete(0, cut);
         });
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // v7.49: 横竖屏切换后重算半屏布局（横屏左半屏 AI 窗 + 右半屏九键键盘）
+        try { if (aiFloatShown) applyFloatingWindow(); } catch (Throwable ignored) {}
     }
 
     @Override

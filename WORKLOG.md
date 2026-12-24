@@ -1,5 +1,22 @@
 # 工作日志
 
+## 2026-12-24 22:21 · v7.49-legacy-height-migration-landscape-half-screen（迁移旧 100% 高度 + 横屏左右半屏适配）
+
+**用户反馈**：① 上版本设的窗口高度 100% 造成汉堡被遮挡，v7.48 更新后旧数据遗留依旧遮挡；② 横屏 AI 窗没适配，建议「右半屏键盘、左半屏窗口」。
+
+**诊断**：v7.48 仅用 `dm.heightPixels − statusBarH − dp(vOffset)` 限高，但两处会漏：
+1. 浮层 Context 下 `ScreenUtil.getStatusBarHeight` 可能返回 0（`maximumWindowMetrics` insets 为 0）→ 完全不扣状态栏；
+2. `aiFloatRoot` 的实际高度常小于 `dm.heightPixels`（系统栏已排除），以 `screenH` 为基准会与真实 root 高度错位，且首次 `applyFloatingWindow()` 时 root 尚未 layout（height=0）；
+3. 旧 `app_list_height_ratio=1.0` 留在 `workbench_settings` 中，每次呼出都重新要求 100%。
+
+**改动（纯原生、零新依赖、零模型 token、红线未动）**：
+1. **旧数据一次性迁移 + 稳健安全上限**（`WebConsoleActivity.java`）：`ai_height_migrated_v749` 标记首次迁移，若旧 `app_list_height_ratio >= 0.99f` 写回 `0.90f`（之后用户主动调 100% 不再改写）；`aiStatusBarHeight()` 改多来源取最大值（`ScreenUtil(useCache=false)` + `status_bar_height` dimen）；`applyFloatingWindow()` 改以 `rootH = aiFloatRoot.getHeight()>0 ? : screenH` 为基准，`safeTop = rootH>=screenH-2 ? statusBarH : 0`，`maxH = rootH - safeTop - bottomPx`；新增 `clampPanelToSafeTop()` 在 root 布局完成后用真实高度二次校准并同步 `aiPanelBaseHeight` 与模糊窗口；兜底窗口同步横屏分支。
+2. **横屏左窗口 / 右键盘**（`WebConsoleActivity.java` + `LandscapeWorkbenchOverlay.kt` + `WorkbenchOverlay.kt` + `WorkbenchManager.kt`）：横屏（`screenW>screenH`）时 `aiFloatPanel` 宽 `screenW/2`、gravity `BOTTOM|START`、贴底满高（扣 safeTop），竖屏维持原比例；`aiFloatRoot` 点窗外判定把右半屏视为同一工作区，点键盘不收浮层；新增 `onConfigurationChanged` 重算半屏布局；模糊窗口同步左半屏 gravity。`LandscapeWorkbenchOverlay.showAppList()` 面板宽 40%→50% 右半屏、背景遮罩也改为右半屏避免拦截左半屏点击；新增 `isKeyboardShowing()` + `WorkbenchOverlay`/`WorkbenchManager` 幂等 `showLandscapeKeyboard()/hideLandscapeKeyboard()`，横屏呼出 AI 窗自动展开右半屏九键键盘、竖屏自动收起。
+
+**实证（几何/迁移脚本，ALL PASS）**：旧 100% 迁移一次到 90% 且之后手动 100% 保留；5 组 `(screenH,rootH,sb,ratio,offset)` 组合全部 `top >= safeTop`（含 rootH<screenH、statusBarH=0、100%+100dp 偏移边界）；横屏 2400×1080 下 AI 窗 `[0,1200] h=1048 top=32`、右半屏键盘 `[1200,2400] w=1200`，零重叠。红线 3 文件包内=源码；dex `ai_height_migrated_v749`/`migrate legacy 100% height`/`post-layout clamp` 各 1 处，「✦ 问 AI」0 处；javap 确认 `clampPanelToSafeTop`/`aiStatusBarHeight`/`onConfigurationChanged`/`ensureAiBlurWindow(boolean,int,int,int,boolean)`。
+
+**校验**：`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore）；versionCode 287 / `7.49-legacy-height-migration-landscape-half-screen`；签名 SHA-256 前缀 `d1bb29c2`；190,404,718 字节 / MD5 `701680c286e100bd1ed9eb353c964a83`；旧 v7.48 已清理，`/workspace` 只留 v7.49；分享卡 22:21 推送成功。
+
 ## 2026-12-24 22:09 · v7.48-seamless-pager-keycap-gaps-statusbar-clamp（丝滑衔接切页 + 工作台键帽四向间距 + AI 窗状态栏高度限制）
 
 **用户反馈**：① 左右滑动翻页更丝滑，现在有些割裂，左右拖动应衔接下一页；② 工作台外观设置里增加键帽上下左右间距；③ AI 窗高度调到 100% 时汉堡按钮被状态栏遮住（二选一：窗口覆盖状态栏，或高度限制）。
