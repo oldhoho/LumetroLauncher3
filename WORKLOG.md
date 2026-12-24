@@ -9,7 +9,7 @@
 2. `SlotPanels.java`：新闻 tab 时 `globalClearBtn.setVisibility(GONE)` 且 `newsPullRefresh.setPullEnabled(true)`；其它 tab 恢复按钮显示并关闭下拉；`applyAppearance()` 同步下拉提示条背景与文字 DIY 颜色。
 3. `NewsTabController.java`：`activate()` 不再设置「刷新」按钮文字、保持 GONE；`refresh()` 成功/失败回调均触发 `notifyRefreshFinished()`；标题栏刷新时间显示不变。
 
-**校验**：`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468` 包内=源码；versionCode 282；签名前缀 `d1bb29c2`；190,401,178 字节 / MD5 `79ecb25df168bbaeddd195a9de601c95`；javap 确认 `NewsPullRefresh.setPullEnabled/finishRefresh/setOnRefreshListener` 与 `NewsTabController.setOnRefreshFinished/refresh(boolean)`；dex 含三条下拉提示文案。v7.43 分享卡推送被用户中断，本版替代交付。
+**校验**：`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468` 包内=源码；versionCode 282；签名前缀 `d1bb29c2`；190,401,178 字节 / MD5 `79ecb25df168bbaeddd195a9de601c95`；javap 确认 `NewsPullRefresh.setPullEnabled/finishRefresh/setOnRefreshListener` 与 `NewsTabController.setOnRefreshFinished/refresh(boolean)`；dex 含三条下拉提示文案。v7.43 分享卡推送被用户中断，本版替代交付；v7.44 分享卡 13:16 已推送成功。
 
 ## 2026-12-24 13:03 · v7.43-news-click-askai-online-ephemeral-refresh-time（新闻点击/问 AI/联网裸连一次性会话/刷新时间/收敛到关注+聚合）
 
