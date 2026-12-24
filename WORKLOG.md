@@ -10,7 +10,7 @@
 3. **关闭 AI 窗全复位**（`SlotPanels.SearchPanel.resetOnCollapse()` + `WebConsoleActivity.collapseAiFloat()/ensureAiFloatShown()`）：关闭浮层后复位 top tab 到「快捷」并写回 `PREF_SEARCH_TAB=0`、新闻回主页、清空输入框与 `lastTypedText`、关闭抽屉并复位历史区/各折叠组/搜索分区折叠态、`chatScroll`/`shortcutScroll` 回顶、下拉刷新提示条收起、拖拽 translationX 归零；`restoreTab()` 也固定回「快捷」，覆盖非浮层模式 `moveTaskToBack` 路径。
 4. **切换卡片新闻回主页**（`SlotPanels.onTab()` + `NewsTabController.resetToHome()/activate()`）：离开新闻 tab 时立即复位「全部」筛选、清空输入与滚动；再进入新闻 tab 时 `activate()` 复位并渲染缓存；不再持久化 `PREF_FILTER`，每次进入都是新闻主页（与「点击小标签保滚动/保横向位置」不冲突）。
 
-**校验**：`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore）；versionCode 284 / `7.46-news-chip-scroll-collapse-reset`；签名 SHA-256 前缀 `d1bb29c2`；190,401,818 字节 / MD5 `a302332025fcf899536fa546183b8cbd`；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468` 包内=源码；javap 确认 `resetOnCollapse`/`restoreTab`/`resetToHome`/`updateStatusHeader`/`buildFilterBar` 均入包；dex「✦ 问 AI」0 处、「今日热榜」「六源正常」「下拉刷新」各 1 处。旧 v7.45 已清理，`/workspace` 只留 v7.46。
+**校验**：`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore）；versionCode 284 / `7.46-news-chip-scroll-collapse-reset`；签名 SHA-256 前缀 `d1bb29c2`；190,401,818 字节 / MD5 `a302332025fcf899536fa546183b8cbd`；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468` 包内=源码；javap 确认 `resetOnCollapse`/`restoreTab`/`resetToHome`/`updateStatusHeader`/`buildFilterBar` 均入包；dex「✦ 问 AI」0 处、「今日热榜」「六源正常」「下拉刷新」各 1 处。旧 v7.45 已清理，`/workspace` 只留 v7.46。分享卡首次两次 `-32001 Request timed out` 用文件卡片兜底，14:27 按用户要求重推成功。
 
 ## 2026-12-24 13:47 · v7.45-card-drag-tabs-keep-scroll-cluster-fix（卡片拖拽切页 + 筛选保滚动 + 移除问 AI + 状态行整合 + 聚合修复）
 
