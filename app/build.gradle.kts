@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 278
-        versionName = "7.40-shortcut-height-40-fix-dailyhot-news"
+        versionCode = 279
+        versionName = "7.41-dailyhot-app-links-webview-reader"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

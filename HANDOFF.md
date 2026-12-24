@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-24 12:03**，当前版本 **v7.40-shortcut-height-40-fix-dailyhot-news / versionCode 278**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40 移植 DailyHot 到「新闻」tab**，当前交付 v7.40；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.40 本地已提交待推送。
+> 最后更新：**2026-12-24 12:12**，当前版本 **v7.41-dailyhot-app-links-webview-reader / versionCode 279**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40–v7.41 移植 DailyHot 到「新闻」tab（含官方 App 跳转与内嵌 WebView 阅读器）**，当前交付 v7.41；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.41 本地已提交待推送。
 
 ---
 
@@ -11,18 +11,23 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.40，已构建）
+### 当前交付状态（v7.41，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.40-shortcut-height-40-fix-dailyhot-news.apk` |
-| 大小 / MD5 | 190,390,186 字节 / `9cc5ac36c13ee12650b6baa63a0a46a7` |
-| 版本 | versionCode 278 / `7.40-shortcut-height-40-fix-dailyhot-news` |
+| APK | `/workspace/Lumetro-v7.41-dailyhot-app-links-webview-reader.apk` |
+| 大小 / MD5 | 190,394,842 字节 / `06120b0c572194a7acc3b13d8763bc62` |
+| 版本 | versionCode 279 / `7.41-dailyhot-app-links-webview-reader` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | v7.40 12:04 已推送成功；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
-| 旧包 | v7.39 及更早 `/workspace/*.apk` 已归档清理，只留 v7.40 |
-| WORKLOG | 已记录到 v7.40 |
+| 分享卡 | v7.41 待推；v7.40 12:04 已推送成功；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
+| 旧包 | v7.40 及更早 `/workspace/*.apk` 已归档清理，只留 v7.41 |
+| WORKLOG | 已记录到 v7.41 |
+
+### v7.41 关键实现要点
+- **DailyHot 跳转逻辑**：`QuickSearchDailyHotLauncher.kt`（194 行）移植 `ExternalVideoLauncher`（六平台官方 App 深链，启动失败返回 false）、`DoubaoLauncher`/`AskDoubaoDialog`（问题 + 标题/来源/热度/链接 → `com.larus.nova`，失败回退剪贴板）、`ArticleReaderScreen.resolveAppLink`（`intent` fallback + bilibili/douyin scheme 回映射 https）。
+- **内嵌 WebView 阅读器**：`NewsArticleReader.java`（340 行）移植 `ArticleReaderScreen`，以 2038 浮层 Dialog 承载（不收 AI 浮层），96%×90% 居中；顶栏/进度条/全屏视频/主帧错误重试/第三方 Cookie/原项目 WebSettings/返回键先 `goBack()` 再关闭；关闭时销毁 WebView。
+- **新闻页接线**：`NewsTabController.openItem` 按 `DailyHotNavHost.openArticle` 语义——先 `openExternalApp`（成功收浮层），失败进内嵌 WebView；长按菜单加「用浏览器打开」「问豆包」。六平台深链映射经 release 编译类 JVM 实证。
 
 ### v7.40 关键实现要点
 - **40dp 卡 140 根因**：`WorkbenchStyle.keyboardHeightDp` setter 仍 `coerceIn(140, 320)`，v7.39 只改了滑块/布局下限；改 `coerceIn(40, 320)` 后 release 编译类实测 0/20/40→40、140→140、320→320、500→320。

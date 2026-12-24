@@ -1,5 +1,23 @@
 # 工作日志
 
+## 2026-12-24 12:12 · v7.41-dailyhot-app-links-webview-reader（DailyHot 官方 App 跳转 + 内嵌 WebView 阅读器 + 问豆包）
+
+**用户诉求**：「将原项目的跳转逻辑和内嵌web浏览器也移植了」
+
+**移植内容**（上游 `DailyHot` reader/launcher 5 文件 / 577 行 → 原生 2 文件 / 534 行，零 Compose/Room/新依赖、零模型 token）：
+1. `QuickSearchDailyHotLauncher.kt`（194 行）：
+   - `ExternalVideoLauncher` 1:1 移植：按 host 映射六平台官方 App 深链——微博 `com.sina.weibo` / `sinaweibo://browser?url=…`、百度 `com.baidu.searchbox` / `bdbox://url?u=…&t=main`、抖音 `com.ss.android.ugc.aweme` / `snssdk1128://search?keyword=<title>`、头条 `com.ss.android.article.news` / 原 http URL、B站 `tv.danmaku.bili` / `bilibili://video/<BV>`（或原 URL）、澎湃 `com.wondertek.paper` / `thepapercn://native.app?version=2&contType=0&contId=<id>`；`openExternalApp` 启动失败返回 false。
+   - `DoubaoLauncher` + `AskDoubaoDialog` 数据层：`buildDoubaoShareText`（问题 + 标题/来源/榜单热度/链接）与 `askDoubao`（`ACTION_SEND` → `com.larus.nova`，失败回退剪贴板）。
+   - `ArticleReaderScreen.resolveAppLink`：`intent` fallback 与 `bilibili` / `snssdk1128` / `aweme` / `douyin` scheme 回映射为 https 页面。
+2. `NewsArticleReader.java`（340 行）：`ArticleReaderScreen` 原生 WebView 版，以 2038 浮层 Dialog 承载（AI 浮层之上、不收主浮层），96%×90% 居中；顶栏「内容阅读」+ host/path + 刷新 +「外部」浏览器；进度条；原项目 WebSettings（JS/DOM Storage/Database/图片、禁 file/content access、禁多窗口、禁混合内容、宽视口）、第三方 Cookie、`shouldOverrideUrlLoading` scheme 回映射、主帧错误卡片（重试/返回）、全屏视频 CustomView、关闭时 `stopLoading/loadUrl("about:blank")/destroy`；返回键先 `webView.goBack()` 再关闭。
+3. `NewsTabController.java` 接线：点击热榜按 `DailyHotNavHost.openArticle` 语义——先 `openExternalApp`，成功收 AI 浮层拉起官方 App，失败打开内嵌 WebView 阅读器；长按菜单新增「用浏览器打开」「问豆包」（深色表单输入问题，按钮「发给豆包」）。版本号 278→279。
+
+**逻辑实证（release 编译类 JVM 直调）**：六平台深链映射全部正确：微博→`sinaweibo://browser?url=…`、百度→`bdbox://url?u=…&t=main`、抖音→`snssdk1128://search?keyword=…`、头条→`https://www.toutiao.com/trending/…`、B站→`bilibili://video/BV1EnUXzJEnn`、澎湃→`thepapercn://native.app?version=2&contType=0&contId=34770350`；非六大源返回 null 回退内嵌 WebView；问豆包文本包含标题/来源/热度/链接。
+
+**红线/校验**：`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 源码与包内一致；BUILD SUCCESSFUL（R8 + 既定 keystore），versionCode 279 / `7.41-dailyhot-app-links-webview-reader`；签名 SHA-256 前缀 `d1bb29c2`；190,394,842 字节 / MD5 `06120b0c572194a7acc3b13d8763bc62`；dex 复核「内容阅读/页面无法完整加载/用浏览器打开/问豆包/发给豆包」及六平台 scheme 均入包。v7.40 已清理，`/workspace` 只留 v7.41。
+
+**交付**：`/workspace/Lumetro-v7.41-dailyhot-app-links-webview-reader.apk`；分享卡待推。
+
 ## 2026-12-24 12:03 · v7.40-shortcut-height-40-fix-dailyhot-news（快捷栏 40dp 真解限 + 移植 DailyHot 到新闻页）
 
 **用户诉求**：「快捷区域高度虽然滑块解限但实际还是卡在140。解决完上个问题继续移植新项目 https://github.com/HY-hyden/DailyHot.git 到新闻页」

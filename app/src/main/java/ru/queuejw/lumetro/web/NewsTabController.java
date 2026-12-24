@@ -22,6 +22,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.tk.quicksearch.QuickSearchDailyHot;
+import com.tk.quicksearch.QuickSearchDailyHotLauncher;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -535,9 +536,13 @@ public final class NewsTabController {
         return box;
     }
 
+    /** 对应 DailyHotNavHost.openArticle：先拉起该平台官方 App，失败则打开内嵌 WebView 阅读器。 */
     private void openItem(QuickSearchDailyHot.HotItem it) {
-        try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
-        if (!QuickSearchDailyHot.openUrl(c, it.getUrl())) toast("无法打开原链接");
+        if (QuickSearchDailyHotLauncher.openExternalApp(c, it.getUrl(), it.getTitle())) {
+            try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
+            return;
+        }
+        NewsArticleReader.show(c, it.getUrl(), it.getTitle());
     }
 
     private boolean onItemLongClick(final QuickSearchDailyHot.HotItem it) {
@@ -547,6 +552,13 @@ public final class NewsTabController {
         List<Runnable> handlers = new ArrayList<>();
         items.add("打开原链接");
         handlers.add(() -> openItem(it));
+        items.add("用浏览器打开");
+        handlers.add(() -> {
+            try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
+            if (!QuickSearchDailyHotLauncher.openBrowser(c, it.getUrl())) toast("无法打开浏览器");
+        });
+        items.add("问豆包");
+        handlers.add(() -> showAskDoubaoDialog(it));
         items.add(fav ? "取消收藏" : "收藏");
         handlers.add(() -> {
             boolean now = QuickSearchDailyHot.toggleFavorite(c, it);
@@ -601,6 +613,10 @@ public final class NewsTabController {
     }
 
     private void showFormDialog(String title, String subtitle, View form, Runnable onOk) {
+        showFormDialog(title, subtitle, form, "保存", onOk);
+    }
+
+    private void showFormDialog(String title, String subtitle, View form, String okText, Runnable onOk) {
         LinearLayout root = new LinearLayout(c);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackground(cardBg(C_ELEVATED, 14));
@@ -628,7 +644,7 @@ public final class NewsTabController {
         actions.setPadding(dp(c, 14), 0, dp(c, 14), dp(c, 12));
         TextView cancel = formButton("取消", C_CARD, C_SUB, () -> {});
         actions.addView(cancel);
-        TextView ok = formButton("保存", C_ACCENT, 0xFFFFFFFF, onOk);
+        TextView ok = formButton(okText, C_ACCENT, 0xFFFFFFFF, onOk);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = dp(c, 8);
@@ -668,6 +684,23 @@ public final class NewsTabController {
             QuickSearchDailyHot.addFollowKeyword(c, kw);
             toast("已添加：" + kw);
             render();
+        });
+    }
+
+    /** 移植 AskDoubaoDialog + DoubaoLauncher：问题附新闻标题/来源/热度/链接发给豆包，失败回退剪贴板。 */
+    private void showAskDoubaoDialog(final QuickSearchDailyHot.HotItem it) {
+        EditText et = formField("你想问什么？", 3, "");
+        LinearLayout form = new LinearLayout(c);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.addView(et);
+        TextView tip = label(c, "发送时自动附上标题、来源、榜单热度与链接", 10, C_SUB);
+        tip.setPadding(dp(c, 2), dp(c, 6), dp(c, 2), 0);
+        form.addView(tip);
+        showFormDialog("问豆包", it.getTitle(), form, "发给豆包", () -> {
+            String question = et.getText().toString().trim();
+            if (question.isEmpty()) { toast("请输入问题"); return; }
+            boolean ok = QuickSearchDailyHotLauncher.askDoubao(c, it, question);
+            toast(ok ? "已发给豆包" : "豆包未安装，已复制提问内容");
         });
     }
 }
