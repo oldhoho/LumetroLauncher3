@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-24 23:20**，当前版本 **v7.50-landscape-left-ai-gesture-workbench-top-tabs / versionCode 288**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40–v7.42 移植 DailyHot 到「新闻」tab；v7.43 按用户偏好收敛为「关注 + 跨平台聚合」主线，修复键盘态点击冲突与问 AI 交互/联网裸连一次性会话；v7.44 新闻页改为顶部下拉刷新并移除刷新按钮；v7.45 卡片拖拽切页、筛选保滚动、移除问 AI、状态行整合与聚合修复；v7.46 小选择卡保横向滚动、状态文字弱化、关闭 AI 窗全复位、切换卡片新闻回主页；v7.47 新闻序号/排序对齐原项目、阅读器存活时禁收 AI 浮层、切页去回弹；v7.48 切页 1:1 跟手 + 邻接页预览整页衔接、工作台键帽上下左右四向间距、AI 窗高度上限锁状态栏下沿（含垂直偏移）；v7.49 迁移旧 100% 高度遗留 + 以浮层根真实高度二次校准、横屏左半屏 AI 窗 + 右半屏九键键盘联动；v7.50 横屏 AI 窗强制左半屏（多来源判定 + 布局后二次校准）、底部居中手势条上滑展开悬浮窗、工作台适配到右半屏顶部、修复横屏顶部标签点击无效**，当前交付 v7.50；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.50 本地已提交待推送。
+> 最后更新：**2026-12-24 23:27**，当前版本 **v7.51-landscape-remove-legacy-keypad / versionCode 289**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40–v7.42 移植 DailyHot 到「新闻」tab；v7.43 按用户偏好收敛为「关注 + 跨平台聚合」主线，修复键盘态点击冲突与问 AI 交互/联网裸连一次性会话；v7.44 新闻页改为顶部下拉刷新并移除刷新按钮；v7.45 卡片拖拽切页、筛选保滚动、移除问 AI、状态行整合与聚合修复；v7.46 小选择卡保横向滚动、状态文字弱化、关闭 AI 窗全复位、切换卡片新闻回主页；v7.47 新闻序号/排序对齐原项目、阅读器存活时禁收 AI 浮层、切页去回弹；v7.48 切页 1:1 跟手 + 邻接页预览整页衔接、工作台键帽上下左右四向间距、AI 窗高度上限锁状态栏下沿（含垂直偏移）；v7.49 迁移旧 100% 高度遗留 + 以浮层根真实高度二次校准、横屏左半屏 AI 窗 + 右半屏九键键盘联动；v7.50 横屏 AI 窗强制左半屏（多来源判定 + 布局后二次校准）、底部居中手势条上滑展开悬浮窗、工作台适配到右半屏顶部、修复横屏顶部标签点击无效；v7.51 移除老版横屏九键键盘，右半屏仅保留工作台条 + 底部手势条**，当前交付 v7.51；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.51 本地已提交待推送。
 
 ---
 
@@ -11,24 +11,28 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.50，已构建）
+### 当前交付状态（v7.51，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.50-landscape-left-ai-gesture-workbench-top-tabs.apk` |
-| 大小 / MD5 | 190,405,222 字节 / `512a992a30de46cdba61c2de7e3fee51` |
-| 版本 | versionCode 288 / `7.50-landscape-left-ai-gesture-workbench-top-tabs` |
+| APK | `/workspace/Lumetro-v7.51-landscape-remove-legacy-keypad.apk` |
+| 大小 / MD5 | 190,402,494 字节 / `fb19674a6e88da880befdde72ce9366d` |
+| 版本 | versionCode 289 / `7.51-landscape-remove-legacy-keypad` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致；`chat.html` 仅加新闻问 AI 可选参数，包内=源码 `bf8834de…` |
-| 分享卡 | v7.50 23:20 推送成功；v7.49 22:21 推送成功；v7.48 22:09 推送成功；v7.47 15:38 重推成功、15:39 用户指定 app 再推成功；v7.46 14:27 重推成功；v7.45 已推送成功；v7.44 13:16 已推送成功；v7.43 推送被用户中断；v7.42 12:26 已推送成功；v7.41 12:13 `-32603 user cancelled`，已用文件卡片兜底；v7.40 12:04 已推送成功；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
-| 旧包 | v7.49 及更早 `/workspace/*.apk` 已归档清理，只留 v7.50 |
-| WORKLOG | 已记录到 v7.50 |
+| 分享卡 | v7.51 23:27 推送成功；v7.50 23:20 推送成功；v7.49 22:21 推送成功；v7.48 22:09 推送成功；v7.47 15:38 重推成功、15:39 用户指定 app 再推成功；v7.46 14:27 重推成功；v7.45 已推送成功；v7.44 13:16 已推送成功；v7.43 推送被用户中断；v7.42 12:26 已推送成功；v7.41 12:13 `-32603 user cancelled`，已用文件卡片兜底；v7.40 12:04 已推送成功；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
+| 旧包 | v7.50 及更早 `/workspace/*.apk` 已归档清理，只留 v7.51 |
+| WORKLOG | 已记录到 v7.51 |
+
+### v7.51 关键实现要点
+- **移除老版横屏九键**：`LandscapeWorkbenchOverlay` 精简为「底部居中上滑手势条（呼出左半屏 AI 窗）+ 横屏锁屏解锁层」；删除 `showAppList()`/`hideAppList()`/`isKeyboardShowing()`/`isAppListShowing`/`AppListPanel` 九键、背景遮罩及加载逻辑；`WorkbenchOverlay`、`WorkbenchManager` 的 `show/hideLandscapeKeyboard()` 删除，`WebConsoleActivity.applyFloatingWindow()` 不再按横屏展开九键。
+- 横屏右半屏只剩顶部工作台条（`WorkbenchOverlay`）+ 底部手势条。
 
 ### v7.50 关键实现要点
 - **横屏 AI 窗强制左半屏**：`isAiLandscape()` 多来源判定（浮层根真实宽高优先 → `Configuration.orientation` → DisplayMetrics）；横屏 `wPx=rootW/2`、`gravity=BOTTOM|LEFT`（不用 START）；`clampPanelToSafeTop()` 布局后同步强制 gravity/width/bottomMargin/height 与模糊窗；`aiFloatRoot` 点窗外判定、`ensureAiBlurWindow` 统一走 `isAiLandscape()`。
-- **横屏底部居中手势条上滑展开悬浮窗**：`LandscapeWorkbenchOverlay` 手势条保持 `BOTTOM|CENTER_HORIZONTAL`，上滑改调 `summonLandscapeFloat()`（`WebConsoleActivity.summonFloat(0)` 就地重挂，冷启动退回 `EXTRA_GOTO_SLOT=0`；再幂等展开右半屏键盘）。
+- **横屏底部居中手势条上滑展开悬浮窗**：`LandscapeWorkbenchOverlay` 手势条保持 `BOTTOM|CENTER_HORIZONTAL`，上滑改调 `summonLandscapeFloat()`（`WebConsoleActivity.summonFloat(0)` 就地重挂，冷启动退回 `EXTRA_GOTO_SLOT=0`）。
 - **横屏工作台放右半屏顶部**：`WorkbenchOverlay.show()` 横屏不再 return，改为 `barWidth=W/2`、`gravity=TOP|RIGHT`、高 `settings.height`，`createWorkbenchView(barWidth)`；`refreshAppSlots()` 槽宽用 `workbenchParams.width`；`configChangeReceiver` / `restoreWorkbenchOnScreenOn()` 横屏同时恢复工作台条与手势条；`onConfigurationChanged` 额外 `refreshWorkbenchAppearance()`。
-- **右半屏键盘避让工作台 + 标签可点**：`LandscapeWorkbenchOverlay.showAppList()` 键盘与背景改为 `BOTTOM|RIGHT`、高 `screenH - barH`，严格 `[W/2, W]`；AI 窗在 `[0,W/2]` 不再被 `TYPE_ACCESSIBILITY_OVERLAY` 覆盖，顶部「全局/文件/新闻」点击恢复。
+- **标签可点修复**：右半屏旧九键/遮罩（`TYPE_ACCESSIBILITY_OVERLAY` 全高）曾盖住居中的 AI 窗右半与顶部标签；v7.50 起 AI 窗严格在 `[0,W/2]`，v7.51 旧九键整体移除，顶部「全局/文件/新闻」恢复可点。
 
 ### v7.49 关键实现要点
 - **旧 100% 高度迁移**：`ai_height_migrated_v749` 一次性把遗留 `app_list_height_ratio>=0.99` 写回 `0.90`；`aiStatusBarHeight()` 多来源取最大；高度上限改以 `aiFloatRoot.getHeight()` 为基准、`safeTop = rootH>=screenH-2 ? statusBarH : 0`；`clampPanelToSafeTop()` 布局后二次校准并同步 `aiPanelBaseHeight`/模糊窗。

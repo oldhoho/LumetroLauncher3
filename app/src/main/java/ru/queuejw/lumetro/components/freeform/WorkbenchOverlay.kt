@@ -813,17 +813,6 @@ if (editing) {
         }
     }
 
-    /** v7.49: 横屏 AI 窗联动——幂等展开/收起右半屏九键键盘（避免 showAppList 自带 toggle 误关） */
-    fun showLandscapeKeyboard() {
-        val ov = landscapeOverlay ?: return
-        if (!ov.isKeyboardShowing()) ov.showAppList()
-    }
-
-    fun hideLandscapeKeyboard() {
-        val ov = landscapeOverlay ?: return
-        if (ov.isKeyboardShowing()) ov.hideAppList()
-    }
-
     private val configChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_CONFIGURATION_CHANGED) {

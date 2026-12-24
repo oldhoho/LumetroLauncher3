@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 288
-        versionName = "7.50-landscape-left-ai-gesture-workbench-top-tabs"
+        versionCode = 289
+        versionName = "7.51-landscape-remove-legacy-keypad"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

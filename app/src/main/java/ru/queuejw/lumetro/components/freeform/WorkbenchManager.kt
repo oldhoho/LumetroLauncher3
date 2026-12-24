@@ -635,15 +635,6 @@ while (isLoadingApps && retryCount < 10) {
         if (wasShowing) overlay.show()
     }
 
-    /** v7.49: 横屏左半屏 AI 窗 ↔ 右半屏九键键盘联动 */
-    fun showLandscapeKeyboard() {
-        workbenchOverlayRef?.get()?.showLandscapeKeyboard()
-    }
-
-    fun hideLandscapeKeyboard() {
-        workbenchOverlayRef?.get()?.hideLandscapeKeyboard()
-    }
-
     fun toggleAppsList() {
         workbenchOverlayRef?.get()?.toggleAppsList()
     }

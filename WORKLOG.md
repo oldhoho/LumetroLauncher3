@@ -1,5 +1,15 @@
 # 工作日志
 
+## 2026-12-24 23:27 · v7.51-landscape-remove-legacy-keypad（移除老版横屏九键键盘）
+
+**用户反馈**：老版横屏九键需要移除（横屏已由右半屏顶部工作台条承担，不再需要九键面板）。
+
+**改动（纯原生、零新依赖、零模型 token、红线未动）**：
+1. `LandscapeWorkbenchOverlay.kt` 精简重写：删除整个旧横屏九键（`showAppList()` 的 `AppListPanel`/应用列表/背景遮罩及 `hideAppList()`、`isKeyboardShowing()`、`isAppListShowing`、`loadAppListData/updateAppList/showEmptyMessage/launchApp` 等）；仅保留底部居中上滑手势条（上滑调 `summonLandscapeFloat()` 呼出左半屏 AI 窗）、横屏锁屏解锁层与生命周期清理。
+2. 移除横屏九键联动链：`WorkbenchOverlay.showLandscapeKeyboard()/hideLandscapeKeyboard()`、`WorkbenchManager.showLandscapeKeyboard()/hideLandscapeKeyboard()` 删除；`WebConsoleActivity.applyFloatingWindow()` 不再按横屏展开/收起九键。
+
+**校验**：`assembleRelease` BUILD SUCCESSFUL；versionCode 289 / `7.51-landscape-remove-legacy-keypad`；签名前缀 `d1bb29c2`；190,402,494 字节 / MD5 `fb19674a6e88da880befdde72ce9366d`；dex 中 `showLandscapeKeyboard`/`hideLandscapeKeyboard`/`isKeyboardShowing`/`isAppListShowing`/`showEmptyMessage` 均 0 处；javap 确认 `LandscapeWorkbenchOverlay` 仅剩 `show/hide/isShowing/showLockOverlay/hideLockOverlay/isLockShowing/summonLandscapeFloat`；红线 3 文件 MD5 一致；旧 v7.50 已清理，`/workspace` 只留 v7.51；分享卡 23:27 推送成功。
+
 ## 2026-12-24 23:20 · v7.50-landscape-left-ai-gesture-workbench-top-tabs（横屏左半屏 AI 窗 + 底部手势条 + 右半屏顶部工作台 + 标签点击修复）
 
 **用户反馈**：① 当前版本横屏 AI 窗仍居中显示，要在左半屏；② 横屏模式底部居中做一个上滑展开悬浮窗的手势条；③ 工作台适配横屏，放右半屏顶部；④ 横屏上方标签「全局/文件/新闻」点击无效。

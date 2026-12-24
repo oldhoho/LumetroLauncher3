@@ -1152,12 +1152,7 @@ public class WebConsoleActivity extends Activity {
             installImeAwarePanel(wPx, hPx, landscape ? 0 : vOffset);
             // 首次调用时 root 可能尚未 layout，布局完成后用真实高度二次校准
             if (aiFloatRoot != null) aiFloatRoot.post(this::clampPanelToSafeTop);
-            // 横屏自动配右半屏九键键盘，竖屏自动收起
-            try {
-                ru.queuejw.lumetro.components.freeform.WorkbenchManager mgr =
-                        ru.queuejw.lumetro.components.freeform.WorkbenchManager.Companion.getInstance();
-                if (landscape) mgr.showLandscapeKeyboard(); else mgr.hideLandscapeKeyboard();
-            } catch (Throwable ignored) {}
+            // v7.51: 老版横屏九键已移除，右半屏只保留顶部工作台条 + 底部手势条
             logD(TAG_AI_FLOAT, "apply w=" + wPx + " h=" + hPx + " bottom=" + bottomPx
                     + " landscape=" + landscape + " r=" + radius + " alpha=" + panelAlpha
                     + " blur=" + blurEnabled);
