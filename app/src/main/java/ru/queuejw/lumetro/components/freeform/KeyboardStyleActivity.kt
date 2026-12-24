@@ -157,6 +157,19 @@ class KeyboardStyleActivity : AppCompatActivity() {
             settingsSlider("边框不透明度", 0, 100, style.workbenchKeycapFrameAlpha, "%") {
                 style.workbenchKeycapFrameAlpha = it
             }
+            // v7.48: 键帽上下左右四向间距独立可调
+            settingsSlider("键帽上间距", 0, 30, style.workbenchKeycapGapTopDp, "dp") {
+                style.workbenchKeycapGapTopDp = it
+            }
+            settingsSlider("键帽下间距", 0, 30, style.workbenchKeycapGapBottomDp, "dp") {
+                style.workbenchKeycapGapBottomDp = it
+            }
+            settingsSlider("键帽左间距", 0, 30, style.workbenchKeycapGapLeftDp, "dp") {
+                style.workbenchKeycapGapLeftDp = it
+            }
+            settingsSlider("键帽右间距", 0, 30, style.workbenchKeycapGapRightDp, "dp") {
+                style.workbenchKeycapGapRightDp = it
+            }
             hint("边框与键帽贴图复用 AI悬浮窗快捷栏的图片；样式改动返回后应用")
         }
 

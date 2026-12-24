@@ -211,6 +211,9 @@ public final class SlotPanels {
         /** v7.45: 卡片式拖拽切页根视图与动画。 */
         private View panelRoot;
         private android.animation.ValueAnimator dragAnim;
+        /** v7.48: 邻接页预览层（跟手从边缘滑入，松手整页衔接，消除切页割裂）。 */
+        private LinearLayout neighborPreview;
+        private int neighborSide = 1;
 
         public void setPanelAlpha(float alpha) {
             panelAlpha = Math.min(Math.max(alpha, 0.3f), 1.0f);
@@ -439,6 +442,7 @@ public final class SlotPanels {
         public void resetOnCollapse() {
             if (dragAnim != null) { dragAnim.cancel(); dragAnim = null; }
             if (panelRoot != null) panelRoot.setTranslationX(0f);
+            hideNeighborPreview();
             if (drawerOpen) closeDrawer();
             historyExpanded = false;
             if (historyScroll != null) historyScroll.setVisibility(View.GONE);
@@ -650,7 +654,14 @@ public final class SlotPanels {
                     dragAnim = android.animation.ValueAnimator.ofFloat(getTranslationX(), target);
                     dragAnim.setDuration(duration);
                     dragAnim.setInterpolator(new android.view.animation.DecelerateInterpolator());
-                    dragAnim.addUpdateListener(a -> setTranslationX((Float) a.getAnimatedValue()));
+                    dragAnim.addUpdateListener(a -> {
+                        float v = (Float) a.getAnimatedValue();
+                        setTranslationX(v);
+                        // v7.48: 邻接页预览与当前页紧贴同步平移，终点恰好落在 0 位
+                        if (neighborPreview != null && neighborPreview.getVisibility() == View.VISIBLE) {
+                            neighborPreview.setTranslationX(v + neighborSide * getWidth());
+                        }
+                    });
                     if (end != null) dragAnim.addListener(new android.animation.AnimatorListenerAdapter() {
                         @Override public void onAnimationEnd(android.animation.Animator a) {
                             dragAnim = null;
@@ -669,6 +680,8 @@ public final class SlotPanels {
                     if (action == android.view.MotionEvent.ACTION_DOWN) {
                         if (dragAnim != null) { dragAnim.cancel(); dragAnim = null; }
                         animate().cancel();
+                        hideNeighborPreview();
+                        setTranslationX(0f);
                         setAlpha(1f);
                         dragDownX = ev.getX(); dragDownY = ev.getY();
                         downTimeMs = ev.getEventTime();
@@ -690,23 +703,28 @@ public final class SlotPanels {
                         if (!dragging && dragDownX >= 0f && !drawerOpen) {
                             float dx = ev.getX() - dragDownX;
                             float dy = ev.getY() - dragDownY;
-                            int startSlop = dp(c, 16);
+                            int startSlop = dp(c, 12);
                             if (Math.abs(dx) > startSlop
-                                    && Math.abs(dx) > Math.abs(dy) * 1.8f
+                                    && Math.abs(dx) > Math.abs(dy) * 1.6f
                                     && !onInputArea(ev.getRawX(), ev.getRawY())) {
                                 int next = activeTab + (dx < 0 ? 1 : -1);
                                 if (next >= 0 && next < tabNames.length) {
                                     dragging = true;
                                     pendingTouchClear = false;
                                     cancelChildTouch(ev);
+                                    showNeighborPreview(next, Math.max(1, getWidth()));
                                 }
                             }
                         }
                         if (dragging) {
                             float dx = ev.getX() - dragDownX;
-                            float maxDrag = Math.max(1f, getWidth() * 0.45f);
-                            dragOffset = Math.max(-maxDrag, Math.min(maxDrag, dx * 0.6f));
+                            float w = Math.max(1f, getWidth());
+                            // v7.48: 1:1 跟手（不再 0.6 阻尼 / 45% 截断），邻接页同步从边缘滑入
+                            dragOffset = Math.max(-w, Math.min(w, dx));
                             setTranslationX(dragOffset);
+                            if (neighborPreview != null && neighborPreview.getVisibility() == View.VISIBLE) {
+                                neighborPreview.setTranslationX(dragOffset + neighborSide * w);
+                            }
                             return true;
                         }
                     } else if (action == android.view.MotionEvent.ACTION_UP
@@ -716,28 +734,24 @@ public final class SlotPanels {
                             float vx = (ev.getX() - dragDownX)
                                     / Math.max(1L, ev.getEventTime() - downTimeMs);
                             dragDownX = -1f;
+                            float w = Math.max(1f, getWidth());
                             int next = activeTab + (dragOffset < 0 ? 1 : -1);
                             boolean commit = action == android.view.MotionEvent.ACTION_UP
                                     && next >= 0 && next < tabNames.length
-                                    && (Math.abs(dragOffset) >= getWidth() * 0.23f
-                                        || (Math.abs(vx) > 0.45f && dragOffset * vx > 0));
+                                    && (Math.abs(dragOffset) >= w * 0.2f
+                                        || (Math.abs(vx) > 0.35f && dragOffset * vx > 0));
                             if (commit) {
                                 final int target = next;
-                                final float outX = dragOffset < 0
-                                        ? -getWidth() * 0.85f : getWidth() * 0.85f;
-                                // v7.47: 沿拖动方向滑出后直接换页并淡入，不再从对侧跳回再滑到 0
-                                // （旧实现 setTranslationX(-outX*0.55f) + animateDragTo(0f) 看起来像回弹）
-                                animateDragTo(outX, 130, () -> {
+                                final float outX = dragOffset < 0 ? -w : w;
+                                // v7.48: 跟手滑到整页宽，预览页恰好到位后切真实页并归零——无跳位、无淡入
+                                animateDragTo(outX, 220, () -> {
                                     onTab(target, true);
                                     setTranslationX(0f);
-                                    setAlpha(0.72f);
-                                    animate().alpha(1f).setDuration(120)
-                                            .setInterpolator(new android.view.animation.DecelerateInterpolator())
-                                            .start();
+                                    setAlpha(1f);
+                                    hideNeighborPreview();
                                 });
                             } else {
-                                // 未达切换阈值：干脆弹回原位
-                                animateDragTo(0f, 140, null);
+                                animateDragTo(0f, 160, () -> hideNeighborPreview());
                             }
                             dragOffset = 0f;
                             return true;
@@ -945,6 +959,12 @@ public final class SlotPanels {
 
             // ===== v6.66: 外层抽屉容器（侧边汉堡栏覆盖整个面板）=====
             drawerRoot = new android.widget.FrameLayout(c);
+            // v7.48: 邻接页预览位于 root 下层，拖拽时随手指从边缘滑入，松手后与真实下一页无缝重合
+            neighborPreview = new LinearLayout(c);
+            neighborPreview.setOrientation(LinearLayout.VERTICAL);
+            neighborPreview.setVisibility(View.GONE);
+            drawerRoot.addView(neighborPreview, new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             drawerRoot.addView(root, new android.widget.FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             buildDrawer();
@@ -2192,12 +2212,63 @@ public final class SlotPanels {
             return m.group().replaceAll("\\s", "").toLowerCase();
         }
 
+        /** v7.48: 构造下一页轻量预览（同配色 tab 行 + 页标题），贴在当前页侧边跟手滑入。 */
+        private void showNeighborPreview(int next, int width) {
+            if (neighborPreview == null) return;
+            neighborSide = next > activeTab ? 1 : -1;
+            neighborPreview.removeAllViews();
+            neighborPreview.setBackgroundColor(C_BG);
+            LinearLayout bar = new LinearLayout(c);
+            bar.setOrientation(LinearLayout.HORIZONTAL);
+            bar.setBackgroundColor(C_BG);
+            TextView burger = label(c, "≡", 22, C_TEXT);
+            burger.setGravity(Gravity.CENTER);
+            burger.setPadding(dp(c, 14), dp(c, 6), dp(c, 14), dp(c, 6));
+            bar.addView(burger, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            for (int i = 0; i < tabNames.length; i++) {
+                TextView t = label(c, tabNames[i], 12, i == next ? Color.WHITE : C_SUB);
+                t.setGravity(Gravity.CENTER);
+                t.setPadding(dp(c, 6), dp(c, 9), dp(c, 6), dp(c, 9));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                lp.setMargins(dp(c, 3), 0, dp(c, 3), 0);
+                t.setLayoutParams(lp);
+                bar.addView(t);
+            }
+            neighborPreview.addView(bar, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            TextView hint = label(c, tabStatusHint(next), 12, C_SUB);
+            hint.setPadding(dp(c, 10), dp(c, 4), dp(c, 4), dp(c, 4));
+            neighborPreview.addView(hint, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            neighborPreview.setVisibility(View.VISIBLE);
+            neighborPreview.setAlpha(1f);
+            neighborPreview.setTranslationX(neighborSide * width);
+        }
+
+        private String tabStatusHint(int idx) {
+            switch (idx) {
+                case 1: return "●  Quick Search · 全局检索";
+                case 2: return "●  Quick Search · 文件检索";
+                case 3: return "● 今日热榜";
+                default: return "●  手机控制 · 就绪";
+            }
+        }
+
+        private void hideNeighborPreview() {
+            if (neighborPreview == null) return;
+            neighborPreview.setVisibility(View.GONE);
+            neighborPreview.setTranslationX(0f);
+        }
+
         private void onTab(int idx) { onTab(idx, false); }
 
         private void onTab(int idx, boolean fromDrag) {
             if (!fromDrag && panelRoot != null) {
                 if (dragAnim != null) { dragAnim.cancel(); dragAnim = null; }
                 panelRoot.setTranslationX(0f);
+                hideNeighborPreview();
             }
             int prev = activeTab;
             activeTab = idx;

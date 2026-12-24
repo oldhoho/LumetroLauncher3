@@ -1085,6 +1085,14 @@ public class WebConsoleActivity extends Activity {
             int screenH = dm.heightPixels;
             int wPx = Math.max(1, (int) (screenW * Math.min(Math.max(wRatio, 0.5f), 1.0f)));
             int hPx = Math.max(1, (int) (screenH * Math.min(Math.max(hRatio, 0.1f), 1.0f)));
+            // v7.48: 面板高度上限锁在状态栏下沿（含垂直偏移）——「面板高度 100%」时顶边不进状态栏，
+            // 顶部汉堡按钮始终可见可点；不改 aiFloatLp/FLAG_LAYOUT_NO_LIMITS，键盘避让零回归。
+            int statusBarH = aiStatusBarHeight();
+            int maxH = Math.max(1, screenH - statusBarH - dp(vOffset));
+            if (hPx > maxH) {
+                logD(TAG_AI_FLOAT, "height clamped by status bar: " + hPx + " -> " + maxH);
+                hPx = maxH;
+            }
 
             // v7.07: 面板卡片贴底居中，垂直偏移把面板从底部往上顶；
             // 键盘避让只改 aiFloatPanel 的 height + bottomMargin（v7.01/v7.05 已验证）
@@ -1123,6 +1131,8 @@ public class WebConsoleActivity extends Activity {
             android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
             int wPx = Math.max(1, (int) (dm.widthPixels * Math.min(Math.max(wRatio, 0.5f), 1.0f)));
             int hPx = Math.max(1, (int) (dm.heightPixels * Math.min(Math.max(hRatio, 0.1f), 1.0f)));
+            int maxH = Math.max(1, dm.heightPixels - aiStatusBarHeight() - dp(vOffset));
+            if (hPx > maxH) hPx = maxH;
             lp.width = wPx; lp.height = hPx;
             lp.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL;
             lp.x = 0; lp.y = -dp(vOffset);
@@ -1144,6 +1154,19 @@ public class WebConsoleActivity extends Activity {
             installNativeAlphaHierarchyWatcher();
             consoleFloatingApplied = true;
         } catch (Throwable ignored) {}
+    }
+
+    /** v7.48: 读取状态栏高度（API30+ WindowInsets，低版本走 dimen 资源），失败返回 0。 */
+    private int aiStatusBarHeight() {
+        try {
+            int h = ru.queuejw.lumetro.utils.ScreenUtil.INSTANCE.getStatusBarHeight(this, true);
+            return Math.max(0, h);
+        } catch (Throwable t) {
+            try {
+                int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+                return id > 0 ? getResources().getDimensionPixelSize(id) : 0;
+            } catch (Throwable ignored) { return 0; }
+        }
     }
 
     /**

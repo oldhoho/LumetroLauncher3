@@ -1,5 +1,22 @@
 # 工作日志
 
+## 2026-12-24 22:09 · v7.48-seamless-pager-keycap-gaps-statusbar-clamp（丝滑衔接切页 + 工作台键帽四向间距 + AI 窗状态栏高度限制）
+
+**用户反馈**：① 左右滑动翻页更丝滑，现在有些割裂，左右拖动应衔接下一页；② 工作台外观设置里增加键帽上下左右间距；③ AI 窗高度调到 100% 时汉堡按钮被状态栏遮住（二选一：窗口覆盖状态栏，或高度限制）。
+
+**改动（纯原生、零新依赖、零模型 token、红线未动）**：
+1. **丝滑衔接切页**（`SlotPanels.java`）：`drawerRoot` 底层新增 `neighborPreview`（同配色 tab 行 + 页状态标题），拖拽启动时按方向构造下一页预览贴在当前页侧边（`neighborSide=±1`）；跟手由旧 `dx*0.6` 阻尼 / ±45% 截断改为 **1:1 跟手 ±整页宽**，启动阈值 12dp、方向比 1.6；松手达 20% 宽或速度 0.35px/ms 时当前页与预览页紧贴同步滑至 ±整页宽（220ms），终点预览恰好落在 0 位，随后 `onTab(target, true)` 换真实页并归零，无滑出 85%/淡入/反向跳位；未达阈值 160ms 弹回；`onTab(false)`、`resetOnCollapse()`、`ACTION_DOWN` 均清预览并归零。
+2. **工作台键帽四向间距**（`WorkbenchStyle.kt` + `KeyboardStyleActivity.kt` + `WorkbenchOverlay.kt`）：新增 `workbenchKeycapGapTopDp/BottomDp/LeftDp/RightDp`（0–30dp，上/下默认 0，左/右未改过时沿用旧 `settings.iconSpacing`，默认外观不变）；「工作台外观 → 工作台键帽」新增 4 个滑块；`refreshAppSlots()` 用四向 margin 替换原 `spacingPx`，搜索键槽与应用槽同宽 `slotWidth - left - right` 并同样应用四向 margin，上下间距生效为键帽内缩。
+3. **状态栏高度限制**（`WebConsoleActivity.java` + `WorkbenchSettingsActivity.kt`）：选「高度限制」而非覆盖状态栏——`aiStatusBarHeight()` 走 `ScreenUtil.INSTANCE.getStatusBarHeight(this, true)`（API30+ WindowInsets，低版本 dimen 兜底）；`applyFloatingWindow()` 与兜底 `applyFallbackActivityWindow()` 均把 `hPx` 上限锁为 `screenH - statusBarH - dp(vOffset)`（含垂直偏移，避免 100% + 偏移仍顶进状态栏）；设置页加提示。不动 `aiFloatLp` / `FLAG_LAYOUT_NO_LIMITS`，键盘避让红线零回归。
+
+**实证（release 编译类 + dex/javap + 几何不变量脚本，ALL PASS）**：
+- 高度上限：`(2400,80,1.0,0dp)→h=2320 top=80`；`(2400,96,1.0,0dp)→top=96`；`(2340,84,0.9,0dp)→top=234`；`(2400,80,1.0,100dp)→h=2045 top=80`，全部 `top >= statusBarH`；该脚本先抓出「100% + 垂直偏移」边界 bug 并已修入代码。
+- 拖拽衔接：side=±1 跟手全程预览边缘与当前页边缘紧贴（误差 0），整页终点预览 translationX=0 与真实下一页复位位置一致。
+- 键帽间距：默认 `(0,0,0,0)`、旧 `iconSpacing=4dp` 兼容 `(11,0,11,0)px`、自定义 `(4,8,12,16)dp` → `(33,11,44,22)px`、itemWidth=52（density 2.75、slotWidth 135）。
+- 红线：`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468` 包内=源码；dex 新增 4 个间距标题与高度限制提示各 1 处，「✦ 问 AI」0 处；javap 确认 `showNeighborPreview/hideNeighborPreview/tabStatusHint/aiStatusBarHeight`。
+
+**校验**：`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore）；versionCode 286 / `7.48-seamless-pager-keycap-gaps-statusbar-clamp`；签名 SHA-256 前缀 `d1bb29c2`；190,403,602 字节 / MD5 `e16477cc42e3c5e15182771e312d4131`；旧 v7.47 已清理，`/workspace` 只留 v7.48；分享卡 22:09 推送成功。
+
 ## 2026-12-24 15:33 · v7.47-news-rank-reader-guard-drag-no-rebound（新闻序号对齐原项目 + 阅读器存活时禁收 AI 浮层 + 切页去回弹）
 
 **用户反馈**：① 新闻条目序号乱糟糟，原项目也这么排吗？② 新闻网页存在时按音量键等其它操作不能隐藏 AI 窗悬浮层，浮层一收网页也没了；③ 左右滑动页面动画松手后为什么回弹一下？

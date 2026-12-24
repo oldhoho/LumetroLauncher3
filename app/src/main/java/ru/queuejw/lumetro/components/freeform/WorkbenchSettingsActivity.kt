@@ -91,6 +91,7 @@ class WorkbenchSettingsActivity : AppCompatActivity() {
                     settings.appListHeightRatio = it / 100f
                     workbenchManager?.hideAppsList()
                 }
+                hint("v7.48: 面板顶边最高只到状态栏下沿，100% 时汉堡按钮不会被状态栏遮住")
                 settingsSlider("垂直偏移", 0, 400, settings.appListVerticalOffset, "dp") {
                     settings.appListVerticalOffset = it
                     workbenchManager?.hideAppsList()

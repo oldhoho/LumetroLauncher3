@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 285
-        versionName = "7.47-news-rank-reader-guard-drag-no-rebound"
+        versionCode = 286
+        versionName = "7.48-seamless-pager-keycap-gaps-statusbar-clamp"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

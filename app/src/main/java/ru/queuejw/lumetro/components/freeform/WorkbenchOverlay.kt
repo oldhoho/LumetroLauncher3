@@ -2507,10 +2507,18 @@ private inner class GestureContainer(
 
         val currentApps = getCurrentPageApps()
 
-        val spacingPx = settings.iconSpacing.coerceIn(0, 30).dpToPx()
-        val itemWidth = (slotWidth - spacingPx * 2).coerceAtLeast(1)
+        // v7.48: 工作台键帽四向间距（上/下/左/右独立）；未改过时左右沿用旧 iconSpacing，外观不变
+        val gapLeftPx = style.workbenchKeycapGapLeftDp.coerceIn(0, 30).dpToPx()
+        val gapRightPx = style.workbenchKeycapGapRightDp.coerceIn(0, 30).dpToPx()
+        val gapTopPx = style.workbenchKeycapGapTopDp.coerceIn(0, 30).dpToPx()
+        val gapBottomPx = style.workbenchKeycapGapBottomDp.coerceIn(0, 30).dpToPx()
+        val itemWidth = (slotWidth - gapLeftPx - gapRightPx).coerceAtLeast(1)
 
-        val slot1View = createSlot1View(slotWidth)
+        val slot1View = createSlot1View(itemWidth)
+        (slot1View.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            lp.setMargins(gapLeftPx, gapTopPx, gapRightPx, gapBottomPx)
+            slot1View.layoutParams = lp
+        }
         wrapper.addView(slot1View)
 
         val maxItems = MAX_SLOTS - 1
@@ -2524,7 +2532,7 @@ private inner class GestureContainer(
             }
             val last = wrapper.getChildAt(wrapper.childCount - 1)
             (last.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-                lp.setMargins(spacingPx, 0, spacingPx, 0)
+                lp.setMargins(gapLeftPx, gapTopPx, gapRightPx, gapBottomPx)
                 last.layoutParams = lp
             }
         }

@@ -8,7 +8,7 @@ import androidx.core.graphics.ColorUtils
 /**
  * 九键面板与底部工作条的外观设置。默认值即原始外观，未改过任何项时视觉不变。
  */
-class WorkbenchStyle(context: Context) {
+class WorkbenchStyle(private val context: Context) {
 
     private val prefs: SharedPreferences =
         context.getSharedPreferences("workbench_style", Context.MODE_PRIVATE)
@@ -74,6 +74,26 @@ class WorkbenchStyle(context: Context) {
     var workbenchKeycapFrameAlpha: Int
         get() = prefs.getInt("wb_keycap_frame_alpha", 100)
         set(value) = prefs.edit().putInt("wb_keycap_frame_alpha", value.coerceIn(0, 100)).apply()
+
+    // ========== v7.48: 工作台键帽四向间距（上下左右独立可调，dp） ==========
+    // 未单独设置时：上/下 = 0，左/右沿用旧「图标间距」，保证默认值即原始外观。
+    var workbenchKeycapGapTopDp: Int
+        get() = prefs.getInt("wb_keycap_gap_top", 0).coerceIn(0, 30)
+        set(value) = prefs.edit().putInt("wb_keycap_gap_top", value.coerceIn(0, 30)).apply()
+
+    var workbenchKeycapGapBottomDp: Int
+        get() = prefs.getInt("wb_keycap_gap_bottom", 0).coerceIn(0, 30)
+        set(value) = prefs.edit().putInt("wb_keycap_gap_bottom", value.coerceIn(0, 30)).apply()
+
+    var workbenchKeycapGapLeftDp: Int
+        get() = prefs.getInt("wb_keycap_gap_left", -1)
+            .let { if (it < 0) WorkbenchSettings(context).iconSpacing else it.coerceIn(0, 30) }
+        set(value) = prefs.edit().putInt("wb_keycap_gap_left", value.coerceIn(0, 30)).apply()
+
+    var workbenchKeycapGapRightDp: Int
+        get() = prefs.getInt("wb_keycap_gap_right", -1)
+            .let { if (it < 0) WorkbenchSettings(context).iconSpacing else it.coerceIn(0, 30) }
+        set(value) = prefs.edit().putInt("wb_keycap_gap_right", value.coerceIn(0, 30)).apply()
 
     /** 图标裁切窗口风格：见 IconWindowDrawable.STYLE_NAMES（0 圆角方窗） */
     var workbenchIconCropStyle: Int
