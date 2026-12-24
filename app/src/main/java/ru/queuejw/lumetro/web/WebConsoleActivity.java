@@ -1313,6 +1313,8 @@ public class WebConsoleActivity extends Activity {
         }
         aiFloatShown = false;
         notifyFloatYieldClear();
+        // v7.46: 关闭 AI 窗后所有界面状态复位（tab 回「快捷」、新闻回主页、清空输入/抽屉/滚动）
+        try { if (searchPanel != null) searchPanel.resetOnCollapse(); } catch (Throwable ignored) {}
         // v6.98: 收起时停键盘轮询、面板复位到基准位置，避免下次呼出残留键盘偏移
         if (aiImePollRunnable != null) {
             ui.removeCallbacks(aiImePollRunnable);
@@ -1516,8 +1518,8 @@ public class WebConsoleActivity extends Activity {
             }
             aiWm.addView(aiFloatRoot, aiFloatLp);
             aiFloatShown = true;
-            // v7.27: 重挂浮层后同步 tab 选中指示块与内容区，防止隐藏再打开错位
-            try { if (searchPanel != null) searchPanel.restoreTab(); } catch (Throwable ignored) {}
+            // v7.27/v7.46: 重挂浮层后整体复位，确保开启 AI 窗固定落在「快捷」界面
+            try { if (searchPanel != null) searchPanel.resetOnCollapse(); } catch (Throwable ignored) {}
             logD(TAG_AI_FLOAT, "re-shown on resume");
             notifyFloatYieldSnapshot();
         } catch (Throwable t) {

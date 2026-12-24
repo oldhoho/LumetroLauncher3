@@ -11,7 +11,11 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.text.SpannableString;
+import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.RelativeSizeSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -79,6 +83,8 @@ public final class NewsTabController {
 
     private String filter = "全部";
     private String query = "";
+    /** v7.46: 筛选小选择卡的横向滚动位置，点击小标签重建后保持不回滚到开头。 */
+    private int filterBarScrollX = 0;
     private boolean loading = false;
     private QuickSearchDailyHot.Outcome outcome;
     private Runnable fetchTask;
@@ -95,10 +101,10 @@ public final class NewsTabController {
         this.input = input;
         this.isActive = isActive;
         lastInstance = this;
+        // v7.46: 新闻页每次进入都从「全部」主页开始，不再持久化上次筛选小标签
+        filter = "全部";
         try {
-            String saved = c.getSharedPreferences(PREF_FILTER, Context.MODE_PRIVATE)
-                    .getString("filter", "全部");
-            filter = java.util.Arrays.asList(FILTERS).contains(saved) ? saved : "全部";
+            c.getSharedPreferences(PREF_FILTER, Context.MODE_PRIVATE).edit().remove("filter").apply();
         } catch (Throwable ignored) {}
     }
 
@@ -183,13 +189,13 @@ public final class NewsTabController {
         } catch (Throwable t) { toast("复制失败"); }
     }
 
-    /** 标题栏（刷新按钮同一行）实时显示最近刷新时间。 */
+    /** 标题栏实时显示最近刷新时间；时间与「六源正常」弱化缩小，不抢「今日热榜」标题。 */
     private void updateStatusHeader() {
         if (chatStatus == null) return;
         String when = outcome != null && outcome.getFetchedAt() > 0
                 ? new SimpleDateFormat("HH:mm", Locale.ROOT).format(new Date(outcome.getFetchedAt()))
                 : "未刷新";
-        StringBuilder sb = new StringBuilder("● 今日热榜 · ").append(when);
+        StringBuilder sb = new StringBuilder(" · ").append(when);
         if (loading) {
             sb.append(" · 抓取中…");
         } else if (outcome != null) {
@@ -201,7 +207,15 @@ public final class NewsTabController {
                     ? " · 失败：" + fail.toString().trim()
                     : " · 六源正常");
         }
-        chatStatus.setText(sb.toString());
+        String title = "● 今日热榜";
+        SpannableString ss = new SpannableString(title + sb);
+        int tailStart = title.length();
+        // v7.46: DIY 外观会统一改 chatHeader 字号/颜色，这里用 Span 覆盖后半段，保证始终弱化
+        ss.setSpan(new RelativeSizeSpan(0.72f), tailStart, ss.length(),
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ss.setSpan(new ForegroundColorSpan(0xFF6A6A74), tailStart, ss.length(),
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        chatStatus.setText(ss);
     }
 
     /** v7.45: 传入外层 ScrollView，用于筛选切换时保持滚动位置。 */
@@ -214,8 +228,9 @@ public final class NewsTabController {
         if (onRefreshFinished != null) onRefreshFinished.run();
     }
 
-    /** 切到新闻 tab 时调用：显示缓存并按需后台刷新。 */
+    /** 切到新闻 tab 时调用：复位到新闻主页，显示缓存并按需后台刷新。 */
     public void activate() {
+        resetToHome(false);
         // v7.44: 刷新按钮已移除，改为列表顶部下拉刷新
         if (clearBtn != null) clearBtn.setVisibility(View.GONE);
         try { QuickSearchDailyHotScheduler.ensureScheduled(c); } catch (Throwable ignored) {}
@@ -225,6 +240,23 @@ public final class NewsTabController {
                 || QuickSearchDailyHot.cacheAgeMs(c) >= QuickSearchDailyHot.CACHE_TTL_MS) {
             refresh(false);
         }
+    }
+
+    /** v7.46: 新闻页复位到主页（「全部」筛选 + 清空搜索 + 列表/小选择卡回到起点）。 */
+    public void resetToHome() { resetToHome(true); }
+
+    private void resetToHome(boolean renderNow) {
+        filter = "全部";
+        query = "";
+        filterBarScrollX = 0;
+        try {
+            c.getSharedPreferences(PREF_FILTER, Context.MODE_PRIVATE).edit().remove("filter").apply();
+        } catch (Throwable ignored) {}
+        if (input != null && input.length() > 0) {
+            try { input.setText(""); } catch (Throwable ignored) {}
+        }
+        if (chatScroll != null) chatScroll.scrollTo(0, 0);
+        if (renderNow && isActive.getAsBoolean()) render();
     }
 
     /** 输入框变化（非空的标题/来源过滤）。 */
@@ -251,11 +283,13 @@ public final class NewsTabController {
     private void setFilter(String f) {
         // v7.45: 点击筛选小标签后保持当前滚动位置，不自动回滚到顶部
         final int savedY = chatScroll != null ? chatScroll.getScrollY() : 0;
+        // v7.46: 同时保持「今日热榜」下方小选择卡自身的横向滚动位置（重建前记下）
+        View first = chatList != null && chatList.getChildCount() > 0 ? chatList.getChildAt(0) : null;
+        if (first instanceof HorizontalScrollView) {
+            filterBarScrollX = ((HorizontalScrollView) first).getScrollX();
+        }
         filter = f;
-        try {
-            c.getSharedPreferences(PREF_FILTER, Context.MODE_PRIVATE)
-                    .edit().putString("filter", f).apply();
-        } catch (Throwable ignored) {}
+        // v7.46: 筛选小标签只在当前会话生效，不持久化（关闭 AI 窗/切换卡片后回新闻主页）
         render();
         if (chatScroll != null && savedY > 0) {
             final int y = savedY;
@@ -413,7 +447,15 @@ public final class NewsTabController {
             chip.setOnClickListener(v -> setFilter(f));
             bar.addView(chip);
         }
-        HorizontalScrollView hs = new HorizontalScrollView(c);
+        // v7.46: 重建筛选条后恢复原来的横向滚动位置，点击小标签不再跳回开头
+        final int sx = filterBarScrollX;
+        HorizontalScrollView hs = new HorizontalScrollView(c) {
+            private boolean restored = false;
+            @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+                super.onLayout(changed, l, t, r, b);
+                if (!restored && sx > 0) { restored = true; scrollTo(sx, 0); }
+            }
+        };
         hs.setHorizontalScrollBarEnabled(false);
         hs.addView(bar);
         return hs;

@@ -1,5 +1,17 @@
 # 工作日志
 
+## 2026-12-24 14:04 · v7.46-news-chip-scroll-collapse-reset（小选择卡保横向滚动 + 状态文字弱化 + 关闭 AI 窗全复位 + 卡片切换新闻回主页）
+
+**用户反馈**：① 指的是「今日热榜」标题下的小选择卡（全部/微博/抖音/关注/聚合…），点击后这个选择卡滚回开头，体验不好；② 关闭 AI 窗后应把所有东西复位，开启 AI 窗时希望在「快捷」界面而不是「新闻」界面；③ 今日热榜后面的时间和「六源正常」太突兀、比标题还显眼；④ 切换卡片后新闻要复位到新闻主页。
+
+**改动（纯原生、零新依赖、零模型 token、红线未动）**：
+1. **小选择卡保横向滚动**（`NewsTabController.java`）：新增 `filterBarScrollX`，`setFilter()` 在重建前记下旧 `HorizontalScrollView.getScrollX()`；`buildFilterBar()` 里匿名 HorizontalScrollView 在首次 `onLayout` 恢复该位置，点击小标签不再跳回开头；`resetToHome()` 时清零。
+2. **状态文字弱化**（`NewsTabController.updateStatusHeader()`）：标题固定「● 今日热榜」，后面的 `HH:mm · 六源正常/失败：xxx/抓取中…` 用 `RelativeSizeSpan(0.72f)` + `ForegroundColorSpan(0xFF6A6A74)` 渲染，Span 优先于 DIY 外观对 chatHeader 的统一字号/颜色设置，始终比标题低一档。
+3. **关闭 AI 窗全复位**（`SlotPanels.SearchPanel.resetOnCollapse()` + `WebConsoleActivity.collapseAiFloat()/ensureAiFloatShown()`）：关闭浮层后复位 top tab 到「快捷」并写回 `PREF_SEARCH_TAB=0`、新闻回主页、清空输入框与 `lastTypedText`、关闭抽屉并复位历史区/各折叠组/搜索分区折叠态、`chatScroll`/`shortcutScroll` 回顶、下拉刷新提示条收起、拖拽 translationX 归零；`restoreTab()` 也固定回「快捷」，覆盖非浮层模式 `moveTaskToBack` 路径。
+4. **切换卡片新闻回主页**（`SlotPanels.onTab()` + `NewsTabController.resetToHome()/activate()`）：离开新闻 tab 时立即复位「全部」筛选、清空输入与滚动；再进入新闻 tab 时 `activate()` 复位并渲染缓存；不再持久化 `PREF_FILTER`，每次进入都是新闻主页（与「点击小标签保滚动/保横向位置」不冲突）。
+
+**校验**：`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore）；versionCode 284 / `7.46-news-chip-scroll-collapse-reset`；签名 SHA-256 前缀 `d1bb29c2`；190,401,818 字节 / MD5 `a302332025fcf899536fa546183b8cbd`；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468` 包内=源码；javap 确认 `resetOnCollapse`/`restoreTab`/`resetToHome`/`updateStatusHeader`/`buildFilterBar` 均入包；dex「✦ 问 AI」0 处、「今日热榜」「六源正常」「下拉刷新」各 1 处。旧 v7.45 已清理，`/workspace` 只留 v7.46。
+
 ## 2026-12-24 13:47 · v7.45-card-drag-tabs-keep-scroll-cluster-fix（卡片拖拽切页 + 筛选保滚动 + 移除问 AI + 状态行整合 + 聚合修复）
 
 **用户反馈**：① 左右滑动切页太灵敏易误触，要做成真实卡片拖拽松手切换；② 新闻页「头条」「抖音」等小标签点击后不要回滚，保持当前位置；③ 移除问 AI；④ 「六源正常」那一行整合到标题行；⑤ 聚合显示无，原项目 App 有聚合内容。

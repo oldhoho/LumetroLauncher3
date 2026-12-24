@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 283
-        versionName = "7.45-card-drag-tabs-keep-scroll-cluster-fix"
+        versionCode = 284
+        versionName = "7.46-news-chip-scroll-collapse-reset"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

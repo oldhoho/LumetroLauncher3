@@ -425,14 +425,47 @@ public final class SlotPanels {
             }
         }
 
-        /** v7.27: AI 窗隐藏再呼出时，按持久化的 tab 状态复位选中指示块与内容区。 */
+        /** v7.27: AI 窗隐藏再呼出时同步选中指示块与内容区。
+         *  v7.46: 固定回到「快捷」界面（不再恢复上次的新闻/全局 tab）。 */
         public void restoreTab() {
             try {
-                int saved = c.getSharedPreferences(PREF_SEARCH_TAB, Context.MODE_PRIVATE)
-                        .getInt("tab", 0);
-                if (saved < 0 || saved >= tabNames.length) saved = 0;
-                if (saved != activeTab) onTab(saved);
-                else refreshTabColors();
+                c.getSharedPreferences(PREF_SEARCH_TAB, Context.MODE_PRIVATE)
+                        .edit().putInt("tab", 0).apply();
+            } catch (Throwable ignored) {}
+            onTab(0);
+        }
+
+        /** v7.46: 关闭 AI 窗后把所有界面状态复位，下次呼出必在「快捷」界面。 */
+        public void resetOnCollapse() {
+            if (dragAnim != null) { dragAnim.cancel(); dragAnim = null; }
+            if (panelRoot != null) panelRoot.setTranslationX(0f);
+            if (drawerOpen) closeDrawer();
+            historyExpanded = false;
+            if (historyScroll != null) historyScroll.setVisibility(View.GONE);
+            if (historyArrow != null) historyArrow.setText("▸  任务记录");
+            expandedExp[0] = false;
+            expArchive[0] = false;
+            expDiag[0] = false;
+            expClean[0] = false;
+            expMore = false;
+            expandedTaskSeqs.clear();
+            collapsedSections.clear();
+            collapsedSections.addAll(java.util.Arrays.asList(SECTION_KINDS));
+            lastGlobalQuery = "";
+            lastTypedText = "";
+            lastTypedAtMs = 0L;
+            if (newsTab != null) newsTab.resetToHome();
+            if (chatScroll != null) chatScroll.scrollTo(0, 0);
+            if (shortcutScroll != null) shortcutScroll.scrollTo(0, 0);
+            if (newsPullRefresh != null) newsPullRefresh.setPullEnabled(false);
+            try {
+                c.getSharedPreferences(PREF_SEARCH_TAB, Context.MODE_PRIVATE)
+                        .edit().putInt("tab", 0).apply();
+            } catch (Throwable ignored) {}
+            onTab(0);
+            try {
+                input.setText("");
+                input.setSelection(0);
             } catch (Throwable ignored) {}
         }
 
@@ -2160,6 +2193,9 @@ public final class SlotPanels {
             }
             int prev = activeTab;
             activeTab = idx;
+            // v7.46: 离开新闻卡片后复位到新闻主页（全部筛选、清空搜索、回滚到顶部）
+            if (prev == 3 && idx != 3 && newsTab != null) newsTab.resetToHome();
+            if (chatScroll != null) chatScroll.scrollTo(0, 0);
             try {
                 c.getSharedPreferences(PREF_SEARCH_TAB, Context.MODE_PRIVATE).edit()
                         .putInt("tab", idx).apply();
