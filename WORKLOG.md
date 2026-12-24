@@ -1,5 +1,20 @@
 # 工作日志
 
+## 2026-12-24 13:03 · v7.43-news-click-askai-online-ephemeral-refresh-time（新闻点击/问 AI/联网裸连一次性会话/刷新时间/收敛到关注+聚合）
+
+**用户反馈**：① 键盘存在时点击新闻条目只收键盘不弹网页，二次点击打开两个相同网页（直跳官方 App 正常）；② 「✦ 问 AI」按钮不弹输入框，长按「问 AR（AI）」有输入框但取消无效、发送后不自动跳 AI 对话；③ 问 AI 默认联网模式、不使用提示词裸连、一次性会话离开销毁；④ 原项目只喜欢「关注」和「跨平台聚合」；⑤ 标题栏刷新那行显示刷新时间。
+
+**修复与实现（纯原生、零新依赖、零模型 token 改动、红线未动）**：
+1. **键盘态点击冲突根治**：`NewsTabController.openItem` 先 `InputMethodManager.hideSoftInputFromWindow(input.getWindowToken())`；官方 App 直跳保持原路径，内嵌阅读器延后一帧 120ms 打开以避开 IME 收起与窗口重排竞态；同源 key 700ms 防重。`NewsArticleReader` 加 `static ReaderDialog active` 单例，同 URL 直接 bringToFront 不叠开，不同 URL 先关旧的；改 `WebConsoleActivity.prepareInputDialog` 挂 `aiFloatRoot` token（与 IME 同 token，键盘收起不误关阅读器、z-order 高于 2038 浮层）。
+2. **问 AI 表单与跳转**：`askAi` 点击改为 `showAskAiDialog(it)`（与长按一致，弹自定义问题输入框）；`showFormDialog` 的「取消」与「确定」按钮均先 `dismiss()` 再执行，表单改用 `prepareInputDialog` 防止键盘唤起导致 2038 独立窗口失焦被 dismiss；发送后经 `SlotPanels.Host.sendNewsAskToAiChat` → `WebConsoleActivity.sendToAiChatInternal(text,true)` → `switchSlot(1)` + `window.__cxAIBtnSend(text,{news:true})` 自动跳到 AR 对话并发送。
+3. **联网裸连 + 一次性会话**：`chat.html`（非红线）`__cxAIBtnSend(text,opts)` 在 `opts.news` 时 `newSession()` 后设 `quickSearch=true`、`quickThink=false`、写 `updateSessionMeta`；置 `window.__cxNewsBare=true`，`send()` 中 `sysPrompt = window.__cxNewsBare ? "" : sys`（不注入系统提示词，纯对话直连）；发送后 `CXNative.cxEphemeralAskSid(session)` 回传 sid。`WebConsoleActivity` 新增 `newsAskSid` 与 `@JavascriptInterface cxEphemeralAskSid`，`destroyEphemeralSessions()`（离开 AI 窗调用）对 `newsAskSid` 发 `POST /api/sessions/delete` 并置空；槽 1/2/3 会话完全不受影响。本地搜索「➤ AI」按钮仍走原 `sendToAiChat(text)` 无 `news` 参数，缓存语义零变化。
+4. **刷新时间显示**：`NewsTabController.updateStatusHeader()` 在 `render()`/`refresh()` 时把标题栏（与右上角「刷新」同行）写为「● 今日热榜 · HH:mm 刷新」；状态行同步「最近刷新 HH:mm」。
+5. **按用户偏好收敛新闻页**：筛选条收敛为 `全部/六源/关注/聚合/关键词`，撤下「收藏/感想/历史」与 v7.42 追加的备份/备注/标签/随机回顾/导出 MD/定时快照/只看关注/问豆包入口；`QuickSearchDailyHot*.kt` 数据层与 `onActivityResult` 兼容入口原样保留不删，随时可恢复。
+
+**实证（release 编译类 JVM 直调 + node --check，ALL PASS）**：`FILTERS` 精确 10 项；`buildAiContext` 含标题/来源/排名/热度/日期/链接；`NewsArticleReader.active`、`SlotPanels$Host.sendNewsAskToAiChat`、`WebConsoleActivity$NativeBridge.cxEphemeralAskSid` 均存在；chat.html 内 JS 语法校验通过。
+
+**红线/校验**：`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 源码与包内一致；chat.html 包内=源码 `bf8834de…`；versionCode 281 / `7.43-news-click-askai-online-ephemeral-refresh-time`；签名 SHA-256 前缀 `d1bb29c2`；190,399,842 字节 / MD5 `a33d85c8a2a2b395d5c0480d4620d17f`。v7.42 已清理，`/workspace` 只留 v7.43。
+
 ## 2026-12-24 12:25 · v7.42-dailyhot-ask-ai-backup-notes-snapshot（新闻「问 AI」接入自有 AR 对话 + 剩余 DailyHot 全量移植）
 
 **用户诉求**：「我觉得它那个每条新闻下面有一个问 AI 那个功能不错，咱们把这个问 AI 集成到咱们的 AI 对话。就是点击文章 AR，把标题和链接信息这一类的东西直接发到 AR 对话框就行。然后其他除了你不推荐移植的，全部都一起移植吧。」

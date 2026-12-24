@@ -40,6 +40,9 @@ import java.util.Locale;
  */
 public final class NewsArticleReader {
 
+    /** v7.43: 单例防重——键盘收起态下避免一次点击被系统吞、二次点击叠开两个相同网页。 */
+    private static ReaderDialog active = null;
+
     private static final int C_BG = 0xFF0C0C0E;
     private static final int C_CARD = 0xFF17171A;
     private static final int C_TEXT = 0xFFECECF0;
@@ -73,9 +76,18 @@ public final class NewsArticleReader {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    public static void show(Context c, final String url, final String title) {
+    public static synchronized void show(Context c, final String url, final String title) {
         if (url == null || url.trim().isEmpty()) return;
         final String targetUrl = url.trim();
+        // 已有阅读器：同 URL 直接复用，不再叠开；不同 URL 先关旧的。
+        if (active != null) {
+            if (active.isShowing() && targetUrl.equals(active.currentUrl)) {
+                try { active.getWindow().getDecorView().bringToFront(); } catch (Throwable ignored) {}
+                return;
+            }
+            try { active.dismiss(); } catch (Throwable ignored) {}
+            active = null;
+        }
         final Handler ui = new Handler(Looper.getMainLooper());
         final Runnable[] dismissRef = new Runnable[1];
 
@@ -285,9 +297,11 @@ public final class NewsArticleReader {
 
         final ReaderDialog dialog = new ReaderDialog(c, web, () -> {
             if (dismissRef[0] != null) dismissRef[0].run();
-        });
+        }, targetUrl);
         dialog.setContentView(root);
-        WebConsoleActivity.prepareFloatDialog(dialog);
+        // v7.43: 挂 aiFloatRoot token（与 IME 同 token），键盘收起不会误关阅读器，
+        // 且 z-order 天然高于 2038 浮层；token 不可用时回退独立 2038 浮层。
+        WebConsoleActivity.prepareInputDialog(dialog);
         Window w = dialog.getWindow();
         if (w != null) {
             WindowManager.LayoutParams lp = w.getAttributes();
@@ -298,8 +312,12 @@ public final class NewsArticleReader {
             lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
             w.setAttributes(lp);
         }
+        active = dialog;
         dismissRef[0] = dialog::dismiss;
-        dialog.setOnDismissListener(d -> destroyWeb(web));
+        dialog.setOnDismissListener(d -> {
+            destroyWeb(web);
+            if (active == dialog) active = null;
+        });
         dialog.show();
         web.loadUrl(targetUrl);
     }
@@ -315,11 +333,13 @@ public final class NewsArticleReader {
     private static final class ReaderDialog extends Dialog {
         private final WebView web;
         private final Runnable onClose;
+        final String currentUrl;
 
-        ReaderDialog(Context c, WebView web, Runnable onClose) {
+        ReaderDialog(Context c, WebView web, Runnable onClose, String currentUrl) {
             super(c, android.R.style.Theme_NoTitleBar);
             this.web = web;
             this.onClose = onClose;
+            this.currentUrl = currentUrl;
         }
 
         @Override

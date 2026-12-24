@@ -66,6 +66,8 @@ public final class SlotPanels {
         void sendDeviceCommand(String text);
         /** v6.74: 输入栏右侧发送按钮——把文字发到「AI对话」槽（chat 纯对话）并切到其界面 */
         void sendToAiChat(String text);
+        /** v7.43: 新闻「✦ 问 AI」——联网裸连、一次性会话离开销毁 */
+        default void sendNewsAskToAiChat(String text) { sendToAiChat(text); }
         /** v6.66: 侧边汉堡栏——历史记录入口 */
         void openHistoryPanel();
         /** v6.66: 侧边汉堡栏——手动编程入口 */
@@ -781,7 +783,7 @@ public final class SlotPanels {
             });
             // v7.40: 新闻页控制器（在 input / chatList / chatStatus / globalClearBtn 全部就绪后构造）
             newsTab = new NewsTabController(c, chatList, chatStatus, globalClearBtn, input,
-                    () -> activeTab == 3, text -> host.sendToAiChat(text));
+                    () -> activeTab == 3, text -> host.sendNewsAskToAiChat(text));
             // v6.67: 回车/软键盘动作 = 把整句作为指令发给手机控制（device 模式）。
             // 兼容 DONE（部分中文输入法把 IME_ACTION_SEND 强制显示为「完成」时仍返回 DONE）。
             input.setOnEditorActionListener((v, actionId, event) -> {

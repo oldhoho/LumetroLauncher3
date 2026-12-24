@@ -3162,7 +3162,7 @@ async function send(){
     // position 0. Inlining it into the user turn (the old behaviour) meant
     // history replay had to guess where the wrapper was, which changed the
     // first user bytes and killed the whole cached prefix.
-    sysPrompt = sys;
+    sysPrompt = window.__cxNewsBare ? "" : sys;
     if (sys) injections.push({kind:"系统词 / 角色设定", text:sys});
     // Plain modes use the provider's REAL server-side capabilities: the
     // `think`/`search` booleans become `thinking` + the web-search tool. The
@@ -5836,9 +5836,12 @@ async function boot(){
  * 背景：整个脚本被 IIFE 包裹，Java 侧 evaluateJavascript 无法直接调 openSession/send。
  * 本函数在闭包内暴露给原生：新建会话(会话诞生在 AI 对话界面) → 填字 → 用 Web 自身
  * send() 发送 → 结果写 window.__cxAIBtnState('ok'/'err'/'running') 供 Java 确认。 */
-window.__cxAIBtnSend = async function(text){
+window.__cxAIBtnSend = async function(text, opts){
   try{
     if (window.__cxAIBtnState==='running') return 'running';
+    // v7.43: 新闻「✦ 问 AI」——纯对话联网裸连（不注入系统提示词），一次性会话离开销毁。
+    const newsAsk = !!(opts && opts.news);
+    window.__cxNewsBare = newsAsk;
     // 等 boot 完成：prompt 元素存在 + session 变量已初始化（let session 声明提升为 undefined）。
     var guard=0;
     while((!document.getElementById('prompt') || typeof session==='undefined') && guard++<80){
@@ -5853,6 +5856,12 @@ window.__cxAIBtnSend = async function(text){
     window.__cxAIBtnState='running';
     // 会话新建在 AI 对话界面：调用闭包内 newSession()（POST /api/sessions + 切会话 + 清历史）。
     try{ await newSession(); }catch(e){}
+    if (newsAsk){
+      // 联网搜索开、深度思考关、裸连无系统提示词；不改动模式预设本身。
+      quickSearch = true; quickThink = false;
+      try{ localStorage.setItem(quickKey('search'),'1'); }catch(e){}
+      try{ if (session) await updateSessionMeta(session,{search:true,think:false}); }catch(e){}
+    }
     // newSession 后确保处于 chat 工具页，填字并发送。
     try{ switchTool('chat'); }catch(e){}
     var p=document.getElementById('prompt');
@@ -5864,6 +5873,10 @@ window.__cxAIBtnSend = async function(text){
     var j1 = (typeof currentJob!=='undefined') ? currentJob : '';
     // 有 currentJob 时用 job 变化判定真发送；无则退回检查输入框是否已清空。
     var accepted = j1 ? (j1!==j0) : (p.value==='');
+    if (newsAsk && session){
+      try{ if (window.CXNative && typeof CXNative.cxEphemeralAskSid==='function')
+        CXNative.cxEphemeralAskSid(session); }catch(e){}
+    }
     window.__cxAIBtnState = accepted ? 'ok' : 'err';
     return window.__cxAIBtnState;
   }catch(e){

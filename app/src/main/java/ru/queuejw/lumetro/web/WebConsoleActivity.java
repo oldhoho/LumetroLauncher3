@@ -95,6 +95,7 @@ public class WebConsoleActivity extends Activity {
     private WebView[] slotWebs = new WebView[SLOT_COUNT];
     private boolean[] slotLoaded = new boolean[SLOT_COUNT];   // 是否已 loadUrl（懒加载）
     private String[] slotSids = new String[SLOT_COUNT];       // 各槽当前绑定的会话 id
+    private String newsAskSid = null;                          // v7.43: 新闻问 AI 的一次性会话，离开 AI 窗销毁
     private String currentBackendUrl;                          // 后端入口 URL（含 token），供懒加载槽复用
     // v4.2: 槽0 本机搜索=原生面板(无会话)；槽2 手机控制=上半原生任务面板+下半WebView对话。
     // 仅槽2 仍有 Web 会话，但离开时改为 clear（保留会话、只清对话内容），不再 delete 重建。
@@ -234,12 +235,21 @@ public class WebConsoleActivity extends Activity {
          *  → send()，结果写 window.__cxAIBtnState。本方法只调该桥接函数并轮询状态，
          *  会话从一开始就诞生在 AI 对话界面，发送与显示由 Web 页自己完成。 */
         @Override public void sendToAiChat(String text) {
+            sendToAiChatInternal(text, false);
+        }
+
+        /** v7.43: 新闻「✦ 问 AI」——纯对话联网裸连、一次性会话离开 AI 窗销毁。 */
+        @Override public void sendNewsAskToAiChat(String text) {
+            sendToAiChatInternal(text, true);
+        }
+
+        private void sendToAiChatInternal(String text, boolean newsAsk) {
             ui.post(() -> {
                 try {
                     switchSlot(1);  // 先切到 AI 对话界面
                     if (text == null || text.isEmpty()) return;  // 无内容仅跳转
                     final String sendText = text;
-                    logD("WebConsole", "AIbtn v6.84 bridge send len=" + sendText.length());
+                    logD("WebConsole", "AIbtn v6.84 bridge send len=" + sendText.length() + " news=" + newsAsk);
                     WebView w = slotWebs[1];
                     if (w == null) {
                         ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "对话页尚未就绪，请稍候再发", Toast.LENGTH_SHORT);
@@ -249,7 +259,8 @@ public class WebConsoleActivity extends Activity {
                     String js = "(function(){"
                             + "if(typeof window.__cxAIBtnSend!=='function')return 'no-bridge';"
                             + "window.__cxAIBtnState='';"
-                            + "window.__cxAIBtnSend(" + jsString(sendText) + ");"
+                            + "window.__cxAIBtnSend(" + jsString(sendText)
+                            + (newsAsk ? ",{news:true}" : "") + ");"
                             + "return 'called';})()";
                     w.evaluateJavascript(js, value -> {
                         String v = value == null ? "" : value.replace("\"", "");
@@ -258,6 +269,7 @@ public class WebConsoleActivity extends Activity {
                             // 页面尚未加载出桥接函数——记下待发送，由 onPageFinished 补注入链重试。
                             pendingPrefill = sendText;
                             prefillNewSession = true;
+                            prefillNewsAsk = newsAsk;
                             prefillToken++;
                             return;
                         }
@@ -566,6 +578,7 @@ public class WebConsoleActivity extends Activity {
     // v6.79: 本地搜索「➤ AI」按钮发送时，为目标会话新建独立会话（而非复用旧会话）。
     // 仅作用于 AI 按钮触发的发送；外部 intent prefill 链路保持惯用会话不变。
     private boolean prefillNewSession = false;
+    private boolean prefillNewsAsk = false;   // v7.43: 补注入链保留新闻问 AI 的联网裸连一次性语义
     // v6.79: 每轮 AI 发送唯一 token，隔离上一轮异步回调，避免快速连发时旧链污染新链状态。
     private long prefillToken = 0;
 
@@ -2950,6 +2963,15 @@ public class WebConsoleActivity extends Activity {
             logD("WebConsole", "cxSlotSid[" + idx + "]=" + (sid == null ? "" : sid));
         }
 
+        /** v7.43: 新闻「✦ 问 AI」会话 id 回传；离开 AI 窗时原生删除，不留历史。 */
+        @JavascriptInterface
+        public void cxEphemeralAskSid(String sid) {
+            ui.post(() -> {
+                newsAskSid = sid == null ? "" : sid;
+                logD("WebConsole", "newsAskSid=" + newsAskSid);
+            });
+        }
+
         /** v7.23: 对话槽(1)/模式槽(3) 侧边栏设置本槽 Web 背景，同步原生底板；alphaPct<0 表示清除。 */
         @JavascriptInterface
         public void setSlotWebBg(int slot, String hex, int alphaPct) {
@@ -4130,11 +4152,13 @@ public class WebConsoleActivity extends Activity {
             if ("ok".equals(v)) {
                 pendingPrefill = null;
                 prefillNewSession = false;
+                prefillNewsAsk = false;
                 logD("WebConsole", "AIbtn bridge sent ok len=" + text.length());
                 ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已在新会话发送", Toast.LENGTH_SHORT);
             } else if ("err".equals(v)) {
                 pendingPrefill = null;
                 prefillNewSession = false;
+                prefillNewsAsk = false;
                 logD("WebConsole", "AIbtn bridge send err len=" + text.length());
                 ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "发送失败，请在对话页重试", Toast.LENGTH_SHORT);
             } else if (attempt < 120) {
@@ -4143,6 +4167,7 @@ public class WebConsoleActivity extends Activity {
             } else {
                 pendingPrefill = null;
                 prefillNewSession = false;
+                prefillNewsAsk = false;
                 ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "对话页处理中，请稍后查看", Toast.LENGTH_LONG);
             }
         });
@@ -4161,7 +4186,8 @@ public class WebConsoleActivity extends Activity {
             String js = "(function(){"
                     + "if(typeof window.__cxAIBtnSend!=='function')return 'no-bridge';"
                     + "window.__cxAIBtnState='';"
-                    + "window.__cxAIBtnSend(" + jsString(text) + ");"
+                    + "window.__cxAIBtnSend(" + jsString(text)
+                    + (prefillNewsAsk ? ",{news:true}" : "") + ");"
                     + "return 'called';})()";
             view.evaluateJavascript(js, value -> {
                 String v = value == null ? "" : value.replace("\"", "");
@@ -5023,7 +5049,9 @@ public class WebConsoleActivity extends Activity {
      * 这样满足"只销毁对话内容，而不是重建整个会话"。用任一已加载 WebView 调同源 api。
      */
     private void destroyEphemeralSessions() {
-        WebView ctx = null;
+        WebView ctx = slotWebs[1] != null ? slotWebs[1] : null;
+        if (ctx == null) for (WebView w : slotWebs) { if (w != null) { ctx = w; break; } }
+        if (ctx == null) return;
         StringBuilder ids = new StringBuilder();
         for (int i = 0; i < SLOT_COUNT; i++) {
             // v4.2: 仅槽2 需要在离开时清对话内容；不置空 slotSids、不删 localStorage。
@@ -5034,18 +5062,27 @@ public class WebConsoleActivity extends Activity {
                 ids.append(JSONObject.quote(sid));
             }
         }
-        if (ids.length() == 0) return;
-        for (WebView w : slotWebs) { if (w != null) { ctx = w; break; } }
-        if (ctx == null) return;
-        final String listJs = "[" + ids.toString() + "]";
-        String js = "(function(){try{if(typeof api!=='function')return;"
-                + "var L=" + listJs + ";"
-                + "for(var i=0;i<L.length;i++){"
-                + "  try{api('POST','/api/sessions/clear',{id:L[i]});}catch(e){}"
-                + "}"
-                + "}catch(e){}})()";
-        try { ctx.evaluateJavascript(js, null); } catch (Throwable ignored) {}
-        logD("WebConsole", "clearSlot2Conversation (session kept) " + listJs);
+        if (ids.length() > 0) {
+            final String listJs = "[" + ids.toString() + "]";
+            String js = "(function(){try{if(typeof api!=='function')return;"
+                    + "var L=" + listJs + ";"
+                    + "for(var i=0;i<L.length;i++){"
+                    + "  try{api('POST','/api/sessions/clear',{id:L[i]});}catch(e){}"
+                    + "}"
+                    + "}catch(e){}})()";
+            try { ctx.evaluateJavascript(js, null); } catch (Throwable ignored) {}
+            logD("WebConsole", "clearSlot2Conversation (session kept) " + listJs);
+        }
+        // v7.43: 新闻「✦ 问 AI」一次性会话——离开 AI 窗即删除，不留历史。
+        final String ask = newsAskSid;
+        newsAskSid = null;
+        if (ask != null && !ask.isEmpty()) {
+            String delJs = "(function(){try{if(typeof api!=='function')return;"
+                    + "api('POST','/api/sessions/delete',{id:" + JSONObject.quote(ask) + "});"
+                    + "}catch(e){}})()";
+            try { ctx.evaluateJavascript(delJs, null); } catch (Throwable ignored) {}
+            logD("WebConsole", "deleteNewsAskSession " + ask);
+        }
     }
 
     @Override
