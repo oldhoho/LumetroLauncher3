@@ -16,7 +16,8 @@
 
 **红线/校验**：`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 源码与包内一致；BUILD SUCCESSFUL（R8 + 既定 keystore），versionCode 279 / `7.41-dailyhot-app-links-webview-reader`；签名 SHA-256 前缀 `d1bb29c2`；190,394,842 字节 / MD5 `06120b0c572194a7acc3b13d8763bc62`；dex 复核「内容阅读/页面无法完整加载/用浏览器打开/问豆包/发给豆包」及六平台 scheme 均入包。v7.40 已清理，`/workspace` 只留 v7.41。
 
-**交付**：`/workspace/Lumetro-v7.41-dailyhot-app-links-webview-reader.apk`；分享卡待推。
+**交付**：`/workspace/Lumetro-v7.41-dailyhot-app-links-webview-reader.apk`；旧 v7.40 已清理。
+**分享卡**：2026-12-24 12:13 首次推送 `-32603 user cancelled`，已用文件卡片兜底，未重复弹窗。
 
 ## 2026-12-24 12:03 · v7.40-shortcut-height-40-fix-dailyhot-news（快捷栏 40dp 真解限 + 移植 DailyHot 到新闻页）
 
