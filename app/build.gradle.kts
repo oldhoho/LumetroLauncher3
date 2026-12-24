@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 289
-        versionName = "7.51-landscape-remove-legacy-keypad"
+        versionCode = 290
+        versionName = "7.52-landscape-perf-tabcap"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

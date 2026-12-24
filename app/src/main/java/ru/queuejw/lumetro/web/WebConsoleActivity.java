@@ -120,6 +120,7 @@ public class WebConsoleActivity extends Activity {
     private int aiPanelRadius = 24;
     private boolean aiPanelBlurEnabled = false;
     private boolean consoleFloatingApplied = false;
+    private String lastFloatApplyKey = null;   // v7.52: 同几何/同外观重复 apply 去重（防焦点/回调风暴反复注入 CSS）
     private boolean consoleTapOutsideHide = true;   // v6.88: 点窗外自动收起
 
     // ===== v6.93: 真·系统浮层（覆盖前台应用，面板外透明）=====
@@ -1039,6 +1040,8 @@ public class WebConsoleActivity extends Activity {
             aiFloatLp.softInputMode = android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
             aiWm.addView(aiFloatRoot, aiFloatLp);
             aiFloatShown = true;
+            aiImeInsetsGot = false;
+            aiImeInsetsInstalled = null;   // v7.52: 新根重新挂 insets 监听
             logD(TAG_AI_FLOAT, "added TYPE_APPLICATION_OVERLAY root");
             notifyFloatYieldSnapshot();
 
@@ -1061,6 +1064,10 @@ public class WebConsoleActivity extends Activity {
 
     /** v6.93: 把 AI 窗参数作用到系统浮层的面板容器（而非 Activity 窗口）。 */
     private void applyFloatingWindow() {
+        applyFloatingWindow(false);
+    }
+
+    private void applyFloatingWindow(boolean force) {
         try {
             android.content.SharedPreferences sp = getSharedPreferences(PREFS_WORKBENCH_F, MODE_PRIVATE);
             // v6.95: 忽略旧的 console_floating_enabled——开关已从设置页移除。浮层恒挂载，
@@ -1110,6 +1117,12 @@ public class WebConsoleActivity extends Activity {
                     ? aiFloatRoot.getWidth() : screenW;
             int rootH = (aiFloatRoot != null && aiFloatRoot.getHeight() > 0)
                     ? aiFloatRoot.getHeight() : screenH;
+            // v7.52: 旋转瞬间 root 仍是旧方向的尺寸（横屏拿到竖屏 W/H 导致宽度只算 1/4、
+            // 高度上限算错并反复校准）——方向与配置不一致时直接回退新屏幕尺寸。
+            if ((rootW > rootH) != landscape) {
+                rootW = screenW;
+                rootH = screenH;
+            }
             int safeTop = rootH >= screenH - 2 ? statusBarH : 0;
             int bottomPx = landscape ? 0 : dp(vOffset);
             int maxH = Math.max(1, rootH - safeTop - bottomPx);
@@ -1132,6 +1145,13 @@ public class WebConsoleActivity extends Activity {
                     hPx = maxH;
                 }
             }
+            // v7.52: 几何+外观完全一致时跳过重复应用（onWindowFocusChanged/onResume 等回调风暴
+            // 会反复全量注入 4 个 WebView CSS + 遍历原生树 + 重建模糊窗，横屏常驻时造成卡顿）。
+            String applyKey = wPx + "x" + hPx + "@" + gravity + "/" + bottomPx + "|"
+                    + radius + "/" + panelAlpha + "/" + menuAlpha + "/" + blurEnabled + "/"
+                    + landscape + "/" + activeSlot + "/" + vOffset;
+            if (!force && consoleFloatingApplied && applyKey.equals(lastFloatApplyKey)) return;
+            lastFloatApplyKey = applyKey;
             android.widget.FrameLayout.LayoutParams pp =
                     new android.widget.FrameLayout.LayoutParams(wPx, hPx);
             pp.gravity = gravity;
@@ -1202,19 +1222,21 @@ public class WebConsoleActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
-    /** v7.50: 横屏判定多来源取可信值——浮层根真实尺寸优先，其次配置方向，最后 DisplayMetrics。 */
+    /** v7.50/v7.52: 横屏判定——配置方向优先（旋转瞬间 root 仍是旧尺寸，优先读 cfg 避免错判），
+     *  其次浮层根真实尺寸，最后 DisplayMetrics。 */
     private boolean isAiLandscape() {
+        try {
+            android.content.res.Configuration cfg = getResources().getConfiguration();
+            if (cfg != null) {
+                if (cfg.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) return true;
+                if (cfg.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT) return false;
+            }
+        } catch (Throwable ignored) {}
         try {
             if (aiFloatRoot != null) {
                 int rw = aiFloatRoot.getWidth();
                 int rh = aiFloatRoot.getHeight();
                 if (rw > 0 && rh > 0) return rw > rh;
-            }
-        } catch (Throwable ignored) {}
-        try {
-            android.content.res.Configuration cfg = getResources().getConfiguration();
-            if (cfg != null && cfg.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
-                return true;
             }
         } catch (Throwable ignored) {}
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
@@ -1291,6 +1313,7 @@ public class WebConsoleActivity extends Activity {
     private int aiImeInsetsHeight = 0;     // v7.01: 原生 WindowInsets.Type.ime() 读到的键盘高度（主来源，含工具栏）
     private int aiVisibleDiff = 0;         // v7.01: visibleFrame 差值（轮询缓存，兜底来源）
     private android.view.View aiImeInsetsInstalled; // v7.01: 已装 insets listener 的 root，防重复安装
+    private volatile boolean aiImeInsetsGot = false; // v7.52: 已收到过 insets 回调 → 停掉兜底轮询
     private android.view.ViewTreeObserver.OnGlobalLayoutListener aiImeLayoutListener; // 兼容 onDestroy 清理
     private Runnable aiImePollRunnable;   // 浮层显示期间的键盘高度轮询
 
@@ -1327,9 +1350,12 @@ public class WebConsoleActivity extends Activity {
                 try {
                     android.graphics.Insets ime =
                             insets.getInsets(android.view.WindowInsets.Type.ime());
-                    aiImeInsetsHeight = ime.bottom;
+                    aiImeInsetsGot = true;   // v7.52: insets 通道已生效，兜底轮询自动退出
+                    int newIme = ime.bottom;
+                    boolean changed = newIme != aiImeInsetsHeight;
+                    aiImeInsetsHeight = newIme;
                     updateKeyboardLift();
-                    logD(TAG_AI_FLOAT, "ime insets=" + aiImeInsetsHeight);
+                    if (changed) logD(TAG_AI_FLOAT, "ime insets=" + aiImeInsetsHeight);
                 } catch (Throwable t) { logD(TAG_AI_FLOAT, "ime insets err=" + t); }
                 return insets;   // 不消费，继续分发给子 View
             });
@@ -1357,8 +1383,6 @@ public class WebConsoleActivity extends Activity {
             aiKeyboardHeight = kb;
             applyKeyboardLift(kb);
         }
-        logD(TAG_AI_FLOAT, "ime kb=" + kb + " insets=" + aiImeInsetsHeight
-                + " diff=" + aiVisibleDiff + " reflect=" + reflect);
     }
 
     private void installImeAwarePanel(int wPx, int hPx, int vOffset) {
@@ -1367,10 +1391,17 @@ public class WebConsoleActivity extends Activity {
         aiPanelBaseHeight = hPx;   // v6.99: 记住无键盘基准高度，顶边固定、底边上抬
         installImeInsetsListener();   // v7.01: 主来源——原生 insets，即时回调
         if (aiImePollRunnable != null) return;   // 去重：onCreate/onNewIntent/focus 不重复轮询
+        final int pollMs = android.os.Build.VERSION.SDK_INT >= 30 ? 500 : 250;
         aiImePollRunnable = new Runnable() {
             @Override public void run() {
                 if (!aiFloatShown || aiFloatPanel == null || isFinishing() || isDestroyed()) {
                     aiImePollRunnable = null;   // 浮层收起/Activity 结束：停止轮询
+                    return;
+                }
+                // v7.52: API30+ insets 回调已生效时退出兜底轮询（此前每 200ms 反射+读窗口+写日志
+                // 常驻主线程，横屏常驻浮层时是持续掉帧来源）；仅在 insets 从未到达时低频兜底。
+                if (android.os.Build.VERSION.SDK_INT >= 30 && aiImeInsetsGot) {
+                    aiImePollRunnable = null;
                     return;
                 }
                 try {
@@ -1384,10 +1415,10 @@ public class WebConsoleActivity extends Activity {
                     }
                     updateKeyboardLift();
                 } catch (Throwable t) { logD(TAG_AI_FLOAT, "ime poll err=" + t); }
-                ui.postDelayed(this, 200);
+                ui.postDelayed(this, pollMs);
             }
         };
-        ui.post(aiImePollRunnable);
+        ui.postDelayed(aiImePollRunnable, pollMs);
     }
 
     /**
@@ -1463,6 +1494,7 @@ public class WebConsoleActivity extends Activity {
         aiKeyboardHeight = 0;
         aiVisibleBaseH = -1;   // v6.99: 下次呼出重新采集可见基准
         aiImeInsetsHeight = 0;  // v7.01: 清 insets 缓存，下次呼出重新读真实键盘高度
+        aiImeInsetsGot = false; // v7.52: 重新呼出后重新等待 insets 回调（否则兜底轮询会被误停）
         aiVisibleDiff = 0;      // v7.01: 清差值缓存
         if (aiFloatPanel != null && aiPanelBaseBottom >= 0) {
             try {
@@ -1658,6 +1690,8 @@ public class WebConsoleActivity extends Activity {
             }
             aiWm.addView(aiFloatRoot, aiFloatLp);
             aiFloatShown = true;
+            // v7.52: 重挂后主动请求 insets，确保 insets 通道立即恢复（不依赖回落 500ms 轮询）
+            try { aiFloatRoot.requestApplyInsets(); } catch (Throwable ignored) {}
             // v7.27/v7.46: 重挂浮层后整体复位，确保开启 AI 窗固定落在「快捷」界面
             try { if (searchPanel != null) searchPanel.resetOnCollapse(); } catch (Throwable ignored) {}
             logD(TAG_AI_FLOAT, "re-shown on resume");
@@ -1694,12 +1728,12 @@ public class WebConsoleActivity extends Activity {
             // v7.14: AI 窗即九键面板 —— 套用「九键面板」设置里的底色 / 不透明度 / 背景图片
             int kbAlpha = 100;
             int rgb = 0x151517;
+            ru.queuejw.lumetro.components.freeform.WorkbenchStyle wbStyle = null;
             try {
-                ru.queuejw.lumetro.components.freeform.WorkbenchStyle style =
-                        new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(this);
-                kbAlpha = style.getKeyboardPanelAlpha();
+                wbStyle = new ru.queuejw.lumetro.components.freeform.WorkbenchStyle(this);
+                kbAlpha = wbStyle.getKeyboardPanelAlpha();
                 rgb = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
-                        .colorOf(style.getKeyboardPanelColor()) & 0x00FFFFFF;
+                        .colorOf(wbStyle.getKeyboardPanelColor()) & 0x00FFFFFF;
             } catch (Throwable ignored) {}
             // v7.15: 九键面板底色/不透明度 + 窗口透明度统一为一套有效 alpha，
             // 并同步给 WebView 注入 CSS，避免底板与网页背景各算各的导致"不受控"。
@@ -1709,6 +1743,34 @@ public class WebConsoleActivity extends Activity {
             int a255 = Math.round(eff * 255f);
             int bg = (a255 << 24) | rgb;
             int barBg = (a255 << 24) | rgb;
+
+            // v7.52: AI 窗外框键帽——直接画在面板容器 aiFloatPanel 上并给内容留出内边距，
+            // 让「键面 + 底唇/窗框」完整露出，不依赖 consoleRootView 的底板颜色。
+            if (wbStyle != null && aiFloatPanel != null) {
+                int winKeyStyle = wbStyle.getAiWindowKeycapStyle();
+                if (winKeyStyle > 0) {
+                    int depthDp = wbStyle.getAiWindowKeycapDepthDp();
+                    int[] ins = ru.queuejw.lumetro.components.ui.keycap.UiKeycap
+                            .windowInsetsPx(this, winKeyStyle, depthDp);
+                    aiFloatPanel.setPadding(ins[0], ins[0], ins[0], ins[1]);
+                    int kTop = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.withAlpha(
+                            ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                                    .colorOf(wbStyle.getAiWindowKeycapTopColor()), Math.round(eff * 100f));
+                    int kBottom = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.withAlpha(
+                            ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                                    .colorOf(wbStyle.getAiWindowKeycapBottomColor()), Math.round(eff * 100f));
+                    android.graphics.drawable.Drawable wd = ru.queuejw.lumetro.components.ui.keycap.UiKeycap
+                            .windowDrawable(this, winKeyStyle, wbStyle.getAiWindowKeycapCornerDp(),
+                                    depthDp, kTop, kBottom, wbStyle.getAiWindowKeycapFrameAlpha());
+                    aiFloatPanel.setBackgroundDrawable(wd);
+                    // 内容裁剪圆角跟随键帽内面（内缩后的圆角），避免戳出键帽轮廓
+                    int innerR = Math.max(0, dp(wbStyle.getAiWindowKeycapCornerDp()) - ins[0]);
+                    r = innerR;
+                } else {
+                    aiFloatPanel.setPadding(0, 0, 0, 0);
+                    aiFloatPanel.setBackgroundDrawable(null);
+                }
+            }
 
             // v7.23: 对话槽(1)/模式槽(3) 若在各自侧边栏设置了「本槽背景」，
             // 原生底板让出透明，只由当前槽容器提供单层背景，避免与前端设置叠乘/冲突。
@@ -1754,11 +1816,12 @@ public class WebConsoleActivity extends Activity {
             // v7.19: 底部槽切换栏由 DIY 设置统一控制（底色/透明度/圆角/背景图）
             applySlotBarAppearance();
             if (android.os.Build.VERSION.SDK_INT >= 21) {
-                consoleRootView.setClipToOutline(r > 0);
-                if (r > 0) {
+                final int clipR = r;
+                consoleRootView.setClipToOutline(clipR > 0);
+                if (clipR > 0) {
                     consoleRootView.setOutlineProvider(new android.view.ViewOutlineProvider() {
                         @Override public void getOutline(android.view.View v, android.graphics.Outline out) {
-                            out.setRoundRect(0, 0, v.getWidth(), v.getHeight(), r);
+                            out.setRoundRect(0, 0, v.getWidth(), v.getHeight(), clipR);
                         }
                     });
                 } else {
@@ -2108,7 +2171,7 @@ public class WebConsoleActivity extends Activity {
         aiBlurLp.height = hPx;
         aiBlurLp.y = -baseBottom;
         aiBlurLp.gravity = landscape
-                ? (android.view.Gravity.BOTTOM | android.view.Gravity.START)
+                ? (android.view.Gravity.BOTTOM | android.view.Gravity.LEFT)
                 : (android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
         aiBlurLp.setBlurBehindRadius(72);
         if (mounted) {
@@ -2358,6 +2421,24 @@ public class WebConsoleActivity extends Activity {
                     .colorOf(style.getSlotBarActiveColor());
             int inactiveFg = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
                     .colorOf(style.getSlotBarTextColor());
+            // v7.52: 底部标签按钮键帽（专属 7 种，0=原生）
+            int kStyle = style.getSlotTabKeycapStyle();
+            int kDepth = style.getSlotTabKeycapDepthDp();
+            int kCorner = style.getSlotTabKeycapCornerDp();
+            int kActiveTop = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.withAlpha(
+                    ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                            .colorOf(style.getSlotTabKeycapTopColor()), winPct);
+            int kActiveBottom = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.withAlpha(
+                    ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                            .colorOf(style.getSlotTabKeycapBottomColor()), winPct);
+            int kOffTop = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.withAlpha(
+                    ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                            .colorOf(style.getSlotTabInactiveTopColor()), winPct);
+            int kOffBottom = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion.withAlpha(
+                    ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                            .colorOf(style.getSlotTabInactiveBottomColor()), winPct);
+            int extraBottom = ru.queuejw.lumetro.components.ui.keycap.UiKeycap
+                    .tabBottomInsetPx(this, kStyle, kDepth);
             for (int i = 0; i < slotBar.getChildCount(); i++) {
                 View c = slotBar.getChildAt(i);
                 if (!(c instanceof TextView)) continue;
@@ -2366,9 +2447,16 @@ public class WebConsoleActivity extends Activity {
                 int slotIdx = (b.getTag() instanceof Integer) ? (Integer) b.getTag() : i;
                 boolean on = (slotIdx == active);
                 b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, style.getSlotBarTextSizeSp());
-                b.setBackgroundColor(on ? activeBg : inactiveBg);
+                if (kStyle > 0) {
+                    b.setBackgroundDrawable(ru.queuejw.lumetro.components.ui.keycap.UiKeycap
+                            .tabDrawable(this, kStyle, kCorner, kDepth,
+                                    on ? kActiveTop : kOffTop, on ? kActiveBottom : kOffBottom, 100));
+                } else {
+                    b.setBackgroundColor(on ? activeBg : inactiveBg);
+                }
                 b.setTextColor(on ? activeFg : inactiveFg);
                 b.setTypeface(null, on ? (android.graphics.Typeface.BOLD) : android.graphics.Typeface.NORMAL);
+                b.setPadding(dp(4), dp(9), dp(4), dp(9) + extraBottom);
             }
         });
     }

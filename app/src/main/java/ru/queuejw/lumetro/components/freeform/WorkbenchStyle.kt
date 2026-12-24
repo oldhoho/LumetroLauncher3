@@ -228,6 +228,101 @@ class WorkbenchStyle(private val context: Context) {
         get() = prefs.getInt("ai_top_bar_corner", 0)
         set(value) = prefs.edit().putInt("ai_top_bar_corner", value.coerceIn(0, 24)).apply()
 
+    // ========== v7.52: 顶部标签按钮键帽（专属 7 种风格，0=原生） ==========
+    var topTabKeycapStyle: Int
+        get() = prefs.getInt("ai_top_tab_keycap_style", 0)
+            .coerceIn(0, ru.queuejw.lumetro.components.ui.keycap.UiKeycap.TAB_STYLE_COUNT - 1)
+        set(value) = prefs.edit().putInt(
+            "ai_top_tab_keycap_style",
+            value.coerceIn(0, ru.queuejw.lumetro.components.ui.keycap.UiKeycap.TAB_STYLE_COUNT - 1)
+        ).apply()
+
+    var topTabKeycapCornerDp: Int
+        get() = prefs.getInt("ai_top_tab_keycap_corner", 10)
+        set(value) = prefs.edit().putInt("ai_top_tab_keycap_corner", value.coerceIn(0, 24)).apply()
+
+    var topTabKeycapDepthDp: Int
+        get() = prefs.getInt("ai_top_tab_keycap_depth", 3)
+        set(value) = prefs.edit().putInt("ai_top_tab_keycap_depth", value.coerceIn(0, 8)).apply()
+
+    var topTabKeycapTopColor: String
+        get() = prefs.getString("ai_top_tab_keycap_top", "#5573E8")!!
+        set(value) = prefs.edit().putString("ai_top_tab_keycap_top", value).apply()
+
+    var topTabKeycapBottomColor: String
+        get() = prefs.getString("ai_top_tab_keycap_bottom", "#3D57C0")!!
+        set(value) = prefs.edit().putString("ai_top_tab_keycap_bottom", value).apply()
+
+    var topTabInactiveTopColor: String
+        get() = prefs.getString("ai_top_tab_keycap_off_top", "#232329")!!
+        set(value) = prefs.edit().putString("ai_top_tab_keycap_off_top", value).apply()
+
+    var topTabInactiveBottomColor: String
+        get() = prefs.getString("ai_top_tab_keycap_off_bottom", "#18181D")!!
+        set(value) = prefs.edit().putString("ai_top_tab_keycap_off_bottom", value).apply()
+
+    // ========== v7.52: 底部标签按钮键帽（顶部槽切换栏，0=原生） ==========
+    var slotTabKeycapStyle: Int
+        get() = prefs.getInt("ai_slot_tab_keycap_style", 0)
+            .coerceIn(0, ru.queuejw.lumetro.components.ui.keycap.UiKeycap.TAB_STYLE_COUNT - 1)
+        set(value) = prefs.edit().putInt(
+            "ai_slot_tab_keycap_style",
+            value.coerceIn(0, ru.queuejw.lumetro.components.ui.keycap.UiKeycap.TAB_STYLE_COUNT - 1)
+        ).apply()
+
+    var slotTabKeycapCornerDp: Int
+        get() = prefs.getInt("ai_slot_tab_keycap_corner", 10)
+        set(value) = prefs.edit().putInt("ai_slot_tab_keycap_corner", value.coerceIn(0, 24)).apply()
+
+    var slotTabKeycapDepthDp: Int
+        get() = prefs.getInt("ai_slot_tab_keycap_depth", 3)
+        set(value) = prefs.edit().putInt("ai_slot_tab_keycap_depth", value.coerceIn(0, 8)).apply()
+
+    var slotTabKeycapTopColor: String
+        get() = prefs.getString("ai_slot_tab_keycap_top", "#4A7DFF")!!
+        set(value) = prefs.edit().putString("ai_slot_tab_keycap_top", value).apply()
+
+    var slotTabKeycapBottomColor: String
+        get() = prefs.getString("ai_slot_tab_keycap_bottom", "#345BC6")!!
+        set(value) = prefs.edit().putString("ai_slot_tab_keycap_bottom", value).apply()
+
+    var slotTabInactiveTopColor: String
+        get() = prefs.getString("ai_slot_tab_keycap_off_top", "#2A2A2E")!!
+        set(value) = prefs.edit().putString("ai_slot_tab_keycap_off_top", value).apply()
+
+    var slotTabInactiveBottomColor: String
+        get() = prefs.getString("ai_slot_tab_keycap_off_bottom", "#1E1E22")!!
+        set(value) = prefs.edit().putString("ai_slot_tab_keycap_off_bottom", value).apply()
+
+    // ========== v7.52: AI 窗外框键帽（专属 5 种风格，0=原生圆角） ==========
+    var aiWindowKeycapStyle: Int
+        get() = prefs.getInt("ai_win_keycap_style", 0)
+            .coerceIn(0, ru.queuejw.lumetro.components.ui.keycap.UiKeycap.WIN_STYLE_COUNT - 1)
+        set(value) = prefs.edit().putInt(
+            "ai_win_keycap_style",
+            value.coerceIn(0, ru.queuejw.lumetro.components.ui.keycap.UiKeycap.WIN_STYLE_COUNT - 1)
+        ).apply()
+
+    var aiWindowKeycapCornerDp: Int
+        get() = prefs.getInt("ai_win_keycap_corner", 24)
+        set(value) = prefs.edit().putInt("ai_win_keycap_corner", value.coerceIn(0, 48)).apply()
+
+    var aiWindowKeycapDepthDp: Int
+        get() = prefs.getInt("ai_win_keycap_depth", 8)
+        set(value) = prefs.edit().putInt("ai_win_keycap_depth", value.coerceIn(0, 20)).apply()
+
+    var aiWindowKeycapTopColor: String
+        get() = prefs.getString("ai_win_keycap_top", "#2B2B33")!!
+        set(value) = prefs.edit().putString("ai_win_keycap_top", value).apply()
+
+    var aiWindowKeycapBottomColor: String
+        get() = prefs.getString("ai_win_keycap_bottom", "#131318")!!
+        set(value) = prefs.edit().putString("ai_win_keycap_bottom", value).apply()
+
+    var aiWindowKeycapFrameAlpha: Int
+        get() = prefs.getInt("ai_win_keycap_frame_alpha", 100)
+        set(value) = prefs.edit().putInt("ai_win_keycap_frame_alpha", value.coerceIn(0, 100)).apply()
+
     // ========== v7.18: AI 窗顶部状态栏（chatHeader） ==========
     var chatHeaderVisible: Boolean
         get() = prefs.getBoolean("ai_chat_header_visible", true)

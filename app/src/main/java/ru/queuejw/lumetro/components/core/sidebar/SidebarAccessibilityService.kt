@@ -199,6 +199,8 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
     private var floatYieldSnapshotAt = 0L
     private val floatYieldHandler = Handler(Looper.getMainLooper())
     private var floatYieldScanRunnable: Runnable? = null
+    private val FLOAT_YIELD_POLL_MS = 250L
+    private val FLOAT_YIELD_POLL_SPAN_MS = 2500L
     // v7.10: 浮层自身窗口的子窗口（长按菜单/文本选择/粘贴栏）。
     // 这类窗口必须留在 AI 浮层之上，否则一并收起浮层会让菜单随父窗口消失。
     private val floatAttachedMenuIds = mutableSetOf<Int>()
@@ -330,24 +332,31 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
         floatYieldSnapshotAt = 0L
         floatAttachedMenuIds.clear()
         floatAttachedMenuActiveUntil = 0L
+        floatYieldScanRunnable?.let { floatYieldHandler.removeCallbacks(it) }
+        floatYieldScanRunnable = null
     }
 
+    // v7.52: 轮询只在呼出后 2.5s 稳定期内进行（补窗口列表同步延迟），之后靠窗口状态事件触发，
+    // 避免横屏常驻浮层期间 120ms 永久主线程扫描（读 Settings + 遍历无障碍窗口 + w.root）。
     private fun startFloatYieldScan() {
         if (floatYieldScanRunnable != null) return
         val r = object : Runnable {
             override fun run() {
                 try {
-                    if (ru.queuejw.lumetro.web.WebConsoleActivity.isFloatShown()) {
-                        maybeYieldFloatForNewWindows("poll")
+                    if (!ru.queuejw.lumetro.web.WebConsoleActivity.isFloatShown()
+                        || System.currentTimeMillis() - floatYieldSnapshotAt > FLOAT_YIELD_POLL_SPAN_MS) {
+                        floatYieldScanRunnable = null
+                        return
                     }
+                    maybeYieldFloatForNewWindows("poll")
                 } catch (e: Exception) {
                     ExternalLogger.log("FloatYield", "scan err: ${e.message}")
                 }
-                floatYieldHandler.postDelayed(this, 120)
+                floatYieldHandler.postDelayed(this, FLOAT_YIELD_POLL_MS)
             }
         }
         floatYieldScanRunnable = r
-        floatYieldHandler.post(r)
+        floatYieldHandler.postDelayed(r, FLOAT_YIELD_POLL_MS)
     }
 
     /**
@@ -365,6 +374,17 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
         val screenW = resources.displayMetrics.widthPixels
         val screenH = resources.displayMetrics.heightPixels
         val now = System.currentTimeMillis()
+        // v7.52: 绝大多数轮询时没有新窗口——先做纯内存差集，空则立即返回，
+        // 避免每次都读 Settings.Secure、遍历窗口并调 w.root（横屏常驻时的主线程开销源）。
+        var hasUnknown = false
+        for (w in ws) {
+            if (w.id !in floatYieldSnapshot) { hasUnknown = true; break }
+        }
+        if (!hasUnknown) {
+            val aliveIds0 = ws.map { it.id }.toSet()
+            floatAttachedMenuIds.retainAll(aliveIds0)
+            return
+        }
         val imePkg = runCatching {
             android.provider.Settings.Secure.getString(contentResolver, "default_input_method")
                 ?.substringBefore('/') ?: ""
@@ -545,10 +565,11 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
                     }
                 }
                 AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                    fullscreenCheckRunnable?.let { fullscreenCheckHandler.removeCallbacks(it) }
-                    fullscreenCheckRunnable = Runnable {
-                        checkFullscreenState(lastPackage)
+                    // v7.52: 复用同一个 Runnable，避免每次内容变化都新建对象；防抖 500ms 不变。
+                    if (fullscreenCheckRunnable == null) {
+                        fullscreenCheckRunnable = Runnable { checkFullscreenState(lastPackage) }
                     }
+                    fullscreenCheckHandler.removeCallbacks(fullscreenCheckRunnable!!)
                     fullscreenCheckHandler.postDelayed(fullscreenCheckRunnable!!, 500)
                 }
             }

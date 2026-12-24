@@ -1,5 +1,36 @@
 # 工作日志
 
+## 2026-12-24 23:52 · v7.52-landscape-perf-tabcap（横屏卡顿修复 + AI 窗/顶部标签/底部标签专属键帽）
+
+**用户反馈**：① 横屏模式非常卡，排查原因；② 给 AI 窗以及窗内顶部、底部标签按钮增加键帽设置，键帽风格要针对性重新设计几种。
+
+**横屏卡顿根因（代码级定位）**：
+1. `SidebarAccessibilityService.startFloatYieldScan()` 浮层常驻期间每 120ms 永久轮询 `maybeYieldFloatForNewWindows("poll")`：每次都读 `Settings.Secure default_input_method`、遍历窗口并取 `w.root`、写 ExternalLogger，且从不停止；`TYPE_WINDOW_CONTENT_CHANGED` 每次事件都 `new Runnable` 再 postDelayed(500)。
+2. `WebConsoleActivity.installImeAwarePanel()` 兜底 `aiImePollRunnable` 每 200ms 反射 `getInputMethodWindowVisibleHeight` + `getWindowVisibleDisplayFrame` + 每 tick `logD`，API30+ WindowInsets 主通道已生效也不停。
+3. `applyFloatingWindow()` 在 `onWindowFocusChanged(true)`、`onNewIntent`、`onConfigurationChanged`、`onResume` 等回调重复全量执行：重建 GradientDrawable/LayerDrawable、重建模糊窗（removeView/addView）、递归遍历缩放整棵原生 View 树、对 4 个 WebView 逐个 `evaluateJavascript` 注入 CSS、重置 IME 基准，无去重。
+4. 旋转瞬间 `onConfigurationChanged → applyFloatingWindow()` 时浮层 root 仍持旧方向宽高，横屏被按竖屏算错（宽只取到 1/4、高度上限错），随后 `post(clampPanelToSafeTop)` 二次 `setLayoutParams` 触发连锁重布局。
+
+**横屏卡顿修复**：
+- `SidebarAccessibilityService.kt`：新增 `FLOAT_YIELD_POLL_MS=250` / `FLOAT_YIELD_POLL_SPAN_MS=2500`；`startFloatYieldScan()` 改为浮层隐藏或超过 2.5s 即置 null 停轮询（250ms 节拍）；`maybeYieldFloatForNewWindows()` 若所有窗口 id 均在 `floatYieldSnapshot` 内走纯内存快路径直接 return；`clearFloatYieldSnapshot()` 移除 callbacks；`WINDOW_CONTENT_CHANGED` 复用惰性单例 Runnable。
+- `WebConsoleActivity.java`：新增 `aiImeInsetsGot` 标记，API30+ Insets 回调首次触发后兜底轮询自行退出（`aiImePollRunnable=null`），轮询周期 500/250ms；减少每 tick `logD`；`collapseAiFloat()`/重挂 root 复位标记并 `requestApplyInsets()`。
+- `applyFloatingWindow()` 拆 `applyFloatingWindow(boolean force)`，按 `wPx/hPx/gravity/bottomPx/radius/alpha/blur/landscape/activeSlot/vOffset` 生成 `applyKey` 去重（`lastFloatApplyKey`）；`isAiLandscape()` 改为 Configuration 方向优先；root 宽高与目标方向不一致时回退 `screenW/screenH`；横屏模糊窗 gravity 改 `BOTTOM|LEFT`。
+
+**键帽设置（独立新体系，默认 0=关闭、零回归）**：
+- 新建 `components/ui/keycap/UiKeycap.kt`（`object UiKeycap` + `UiKeycapDrawable`，纯 Canvas、仅在 bounds 内绘制、不依赖位图/clipToOutline），与九键/工作台 `KeycapDrawable` 16 风格完全独立：
+  - 标签专属 7 风格：0 原生标签（关闭键帽）/ 1 柔和浮雕 / 2 立体键帽 / 3 胶囊软键 / 4 下划线条 / 5 描边标签 / 6 玻璃标签；`tabBottomInsetPx` 给立体类留出底唇空间。
+  - 窗框专属 5 风格：0 原生圆角（关闭键帽）/ 1 立体大键帽 / 2 双层窗框 / 3 玻璃窗 / 4 描边窗；`windowInsetsPx` 返回内容内边距避免盖住键帽边框与底唇。
+- `WorkbenchStyle.kt`：新增顶部标签、底部标签、AI 窗三组键帽属性（风格/圆角/厚度/选中与未选中顶部色与底座色/窗框边框不透明度），pref 键分别用 `ai_top_tab_keycap_*`、`ai_slot_tab_keycap_*`、`ai_win_keycap_*`；默认值全为 0/原视觉。
+- `SlotPanels.java` `refreshTabColors()`：顶部四个标签按 `topTabKeycapStyle` 设置 `UiKeycap.tabDrawable` 或原生底色，并按 `tabBottomInsetPx` 加底部内边距。
+- `WebConsoleActivity.java`：`updateSlotUi()` 底部三个标签按 `slotTabKeycapStyle` 应用键帽；`applyRootCorners()` 中 `aiWindowKeycapStyle>0` 时直接给 `aiFloatPanel` 设 `UiKeycap.windowDrawable` 并加内边距，内容裁剪圆角 `r` 按内缩后圆角同步。
+- `AiFloatStyleActivity.kt`：新增「AI 窗口键帽」「顶部标签按钮键帽」「底部标签按钮键帽」三个设置分组（含风格选择、圆角/厚度/颜色/边框不透明度），改动即时通过 `refreshFloatAppearance()` 生效；恢复完整原有「发送按钮」「底部槽切换栏」分组。
+
+**校验**：
+- `assembleRelease` BUILD SUCCESSFUL；
+- versionCode 290 / versionName `7.52-landscape-perf-tabcap`；签名 SHA-256 前缀 `d1bb29c2`；
+- APK 190,408,986 字节 / MD5 `ee6a253901141a7568d08e21bd565808`；
+- 红线 3 文件包内=源码：`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468`；
+- dex 字符串：`AI 窗口键帽`/`顶部标签按钮键帽`/`底部标签按钮键帽`/`立体大键帽`/`双层窗框`/`玻璃标签`/`下划线条`/`胶囊软键` 各 1 处；R8 mapping 确认 `UiKeycap`/`UiKeycapDrawable`/`aiImeInsetsGot`/`lastFloatApplyKey` 保留；旧 v7.51 APK 已清理，`/workspace` 只留 v7.52。
+
 ## 2026-12-24 23:27 · v7.51-landscape-remove-legacy-keypad（移除老版横屏九键键盘）
 
 **用户反馈**：老版横屏九键需要移除（横屏已由右半屏顶部工作台条承担，不再需要九键面板）。

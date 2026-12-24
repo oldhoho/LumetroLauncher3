@@ -30,7 +30,16 @@ import ru.queuejw.lumetro.ai.settingsSwitch
 import ru.queuejw.lumetro.ai.settingsValueRow
 import ru.queuejw.lumetro.components.ui.dialog.ColorDialog
 import ru.queuejw.lumetro.components.ui.keycap.KeycapDrawable
+import ru.queuejw.lumetro.components.ui.keycap.UiKeycap
 import ru.queuejw.lumetro.web.WebConsoleActivity
+
+/** v7.52: 标签/窗框专属键帽风格名（0=原生）。 */
+private object RuUiKeycapNames {
+    val TAB_LIST = UiKeycap.TAB_STYLE_NAMES.toList()
+    val WIN_LIST = UiKeycap.WIN_STYLE_NAMES.toList()
+    fun tabName(i: Int): String = UiKeycap.TAB_STYLE_NAMES.getOrNull(i) ?: ""
+    fun winName(i: Int): String = UiKeycap.WIN_STYLE_NAMES.getOrNull(i) ?: ""
+}
 
 /**
  * v7.17: AI悬浮窗外观设置（由 AI 窗汉堡侧边栏进入）。
@@ -250,6 +259,60 @@ class AiFloatStyleActivity : AppCompatActivity() {
                 style.sendBtnTextColor = it; applyToFloat()
             }
         }
+        // ===== v7.52: AI 窗外框键帽（专属风格）=====
+        content.section("AI 窗口键帽") {
+            hint("把整个 AI 悬浮窗外框做成大号键帽：可选专属窗框风格，原生=沿用快捷栏底板")
+            valueRow(
+                "窗框键帽风格",
+                RuUiKeycapNames.winName(style.aiWindowKeycapStyle),
+                RuUiKeycapNames.WIN_LIST
+            ) { style.aiWindowKeycapStyle = it; applyToFloat() }
+            settingsSlider("窗框圆角", 0, 48, style.aiWindowKeycapCornerDp, "dp") {
+                style.aiWindowKeycapCornerDp = it; applyToFloat()
+            }
+            settingsSlider("键帽厚度", 0, 20, style.aiWindowKeycapDepthDp, "dp") {
+                style.aiWindowKeycapDepthDp = it; applyToFloat()
+            }
+            colorRow("键面顶部色", { style.aiWindowKeycapTopColor }) {
+                style.aiWindowKeycapTopColor = it; applyToFloat()
+            }
+            colorRow("底座/底唇色", { style.aiWindowKeycapBottomColor }) {
+                style.aiWindowKeycapBottomColor = it; applyToFloat()
+            }
+            settingsSlider("边框不透明度", 0, 100, style.aiWindowKeycapFrameAlpha, "%") {
+                style.aiWindowKeycapFrameAlpha = it; applyToFloat()
+            }
+        }
+
+        // ===== v7.52: 顶部标签按钮键帽 =====
+        content.section("顶部标签按钮键帽") {
+            hint("作用于「快捷 / 全局 / 文件 / 新闻」四个标签按钮，风格为标签专属设计")
+            valueRow(
+                "标签键帽风格",
+                RuUiKeycapNames.tabName(style.topTabKeycapStyle),
+                RuUiKeycapNames.TAB_LIST
+            ) { style.topTabKeycapStyle = it; applyToFloat() }
+            settingsSlider("键帽圆角", 0, 24, style.topTabKeycapCornerDp, "dp") {
+                style.topTabKeycapCornerDp = it; applyToFloat()
+            }
+            settingsSlider("键帽厚度", 0, 8, style.topTabKeycapDepthDp, "dp") {
+                style.topTabKeycapDepthDp = it; applyToFloat()
+            }
+            colorRow("选中键面顶部色", { style.topTabKeycapTopColor }) {
+                style.topTabKeycapTopColor = it; applyToFloat()
+            }
+            colorRow("选中底座/下划线色", { style.topTabKeycapBottomColor }) {
+                style.topTabKeycapBottomColor = it; applyToFloat()
+            }
+            colorRow("未选中顶部色", { style.topTabInactiveTopColor }) {
+                style.topTabInactiveTopColor = it; applyToFloat()
+            }
+            colorRow("未选中底座色", { style.topTabInactiveBottomColor }) {
+                style.topTabInactiveBottomColor = it; applyToFloat()
+            }
+        }
+
+        // ===== 底部槽切换栏 =====
         content.section("底部槽切换栏") {
             settingsSwitch("显示底部槽切换栏", style.slotBarVisible) {
                 style.slotBarVisible = it; applyToFloat()
@@ -282,6 +345,34 @@ class AiFloatStyleActivity : AppCompatActivity() {
                 style.slotBarInactiveBgColor = it; applyToFloat()
             }
             imageRow("底部栏背景图片", StyleImageStore.SLOT_BAR)
+        }
+
+        // ===== v7.52: 底部标签按钮键帽 =====
+        content.section("底部标签按钮键帽") {
+            hint("作用于「本机搜索 / AI对话 / 自定义模式」底部标签，开启后覆盖上方的选中/未选中底色")
+            valueRow(
+                "标签键帽风格",
+                RuUiKeycapNames.tabName(style.slotTabKeycapStyle),
+                RuUiKeycapNames.TAB_LIST
+            ) { style.slotTabKeycapStyle = it; applyToFloat() }
+            settingsSlider("键帽圆角", 0, 24, style.slotTabKeycapCornerDp, "dp") {
+                style.slotTabKeycapCornerDp = it; applyToFloat()
+            }
+            settingsSlider("键帽厚度", 0, 8, style.slotTabKeycapDepthDp, "dp") {
+                style.slotTabKeycapDepthDp = it; applyToFloat()
+            }
+            colorRow("选中键面顶部色", { style.slotTabKeycapTopColor }) {
+                style.slotTabKeycapTopColor = it; applyToFloat()
+            }
+            colorRow("选中底座/下划线色", { style.slotTabKeycapBottomColor }) {
+                style.slotTabKeycapBottomColor = it; applyToFloat()
+            }
+            colorRow("未选中顶部色", { style.slotTabInactiveTopColor }) {
+                style.slotTabInactiveTopColor = it; applyToFloat()
+            }
+            colorRow("未选中底座色", { style.slotTabInactiveBottomColor }) {
+                style.slotTabInactiveBottomColor = it; applyToFloat()
+            }
         }
 
         content.section("操作") {

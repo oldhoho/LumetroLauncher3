@@ -421,10 +421,33 @@ public final class SlotPanels {
                     .colorOf(style.getTopBarActiveColor());
             int activeBg = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
                     .colorOf(style.getTopBarActiveBgColor());
+            // v7.52: 顶部标签按钮键帽（专属 7 种，0=原生）
+            int kStyle = style.getTopTabKeycapStyle();
+            int kDepth = style.getTopTabKeycapDepthDp();
+            int kCorner = style.getTopTabKeycapCornerDp();
+            int activeTop = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getTopTabKeycapTopColor());
+            int activeBottom = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getTopTabKeycapBottomColor());
+            int offTop = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getTopTabInactiveTopColor());
+            int offBottom = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
+                    .colorOf(style.getTopTabInactiveBottomColor());
+            int extraBottom = ru.queuejw.lumetro.components.ui.keycap.UiKeycap
+                    .tabBottomInsetPx(c, kStyle, kDepth);
             for (int i = 0; i < tabs.length; i++) {
                 if (tabs[i] == null) continue;
-                tabs[i].setTextColor(i == activeTab ? active : normal);
-                tabs[i].setBackgroundColor(i == activeTab ? activeBg : Color.TRANSPARENT);
+                boolean on = (i == activeTab);
+                tabs[i].setTextColor(on ? active : normal);
+                if (kStyle > 0) {
+                    android.graphics.drawable.Drawable d = ru.queuejw.lumetro.components.ui.keycap.UiKeycap
+                            .tabDrawable(c, kStyle, kCorner, kDepth,
+                                    on ? activeTop : offTop, on ? activeBottom : offBottom, 100);
+                    tabs[i].setBackgroundDrawable(d);
+                } else {
+                    tabs[i].setBackgroundColor(on ? activeBg : Color.TRANSPARENT);
+                }
+                tabs[i].setPadding(dp(c, 6), dp(c, 9), dp(c, 6), dp(c, 9) + extraBottom);
             }
         }
 
