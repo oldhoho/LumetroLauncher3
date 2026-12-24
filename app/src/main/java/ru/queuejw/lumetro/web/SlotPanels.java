@@ -208,6 +208,9 @@ public final class SlotPanels {
         private View suggestionsHeader = null;
         /** v7.40: 「新闻」tab — DailyHot 六源热榜控制器。 */
         private NewsTabController newsTab;
+        /** v7.45: 卡片式拖拽切页根视图与动画。 */
+        private View panelRoot;
+        private android.animation.ValueAnimator dragAnim;
 
         public void setPanelAlpha(float alpha) {
             panelAlpha = Math.min(Math.max(alpha, 0.3f), 1.0f);
@@ -589,21 +592,55 @@ public final class SlotPanels {
             // root 的 onTouch 根本不执行，导致"界面本身点击滑动不清空"。dispatchTouchEvent
             // 是分发入口，无论子 view 是否消费都会经过这里，覆盖所有界面点击/滑动。
             android.widget.LinearLayout root = new android.widget.LinearLayout(c) {
-                // v6.72: 左右滑动切换 快捷/全局/文件/新闻 标签。只在水平位移显著大于
-                // 垂直位移时触发，避免与日志/快捷 ScrollView 的纵向滚动冲突。
-                private float swipeDownX = -1f, swipeDownY = -1f;
-                private boolean swipeHandled = false;
+                // v7.45: 真实卡片拖拽切页——跟手平移、松手按位移/速度判定切换并带回弹。
+                // 启动阈值 16dp 且水平位移须显著大于垂直位移，避免误触、也不干扰新闻下拉刷新。
+                private float dragDownX = -1f, dragDownY = -1f, dragOffset = 0f;
+                private long downTimeMs = 0L;
+                private boolean dragging = false;
+
+                private boolean onInputArea(float rawX, float rawY) {
+                    android.graphics.Rect ib = new android.graphics.Rect();
+                    View ibr = findInputBox();
+                    return ibr != null && ibr.getGlobalVisibleRect(ib)
+                            && ib.contains((int) rawX, (int) rawY);
+                }
+
+                private void cancelChildTouch(android.view.MotionEvent ev) {
+                    android.view.MotionEvent cancel = android.view.MotionEvent.obtain(ev);
+                    cancel.setAction(android.view.MotionEvent.ACTION_CANCEL);
+                    super.dispatchTouchEvent(cancel);
+                    cancel.recycle();
+                }
+
+                private void animateDragTo(final float target, int duration, Runnable end) {
+                    if (dragAnim != null) { dragAnim.cancel(); dragAnim = null; }
+                    dragAnim = android.animation.ValueAnimator.ofFloat(getTranslationX(), target);
+                    dragAnim.setDuration(duration);
+                    dragAnim.setInterpolator(new android.view.animation.DecelerateInterpolator());
+                    dragAnim.addUpdateListener(a -> setTranslationX((Float) a.getAnimatedValue()));
+                    if (end != null) dragAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+                        @Override public void onAnimationEnd(android.animation.Animator a) {
+                            dragAnim = null;
+                            end.run();
+                        }
+                        @Override public void onAnimationCancel(android.animation.Animator a) {
+                            dragAnim = null;
+                        }
+                    });
+                    dragAnim.start();
+                }
+
                 @Override
                 public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
                     int action = ev.getActionMasked();
                     if (action == android.view.MotionEvent.ACTION_DOWN) {
-                        swipeDownX = ev.getX(); swipeDownY = ev.getY();
-                        swipeHandled = false;
-                        // v5.1.1: 只判断落点，标记意图；绝不在 DOWN 阶段重建列表——
-                        // 否则手指正按着的条目被 removeAllViews 销毁，onClick/onLongClick
-                        // 的 touch target 丢失，表现为「快捷点不到、整个界面无法操作」。
-                        // v7.27: 空白/滑动清空只属于「快捷」tab；全局/文件/新闻的结果区
-                        // 点击空白、纵向滚动列表绝不清空输入与检索结果。
+                        if (dragAnim != null) { dragAnim.cancel(); dragAnim = null; }
+                        dragDownX = ev.getX(); dragDownY = ev.getY();
+                        downTimeMs = ev.getEventTime();
+                        dragging = false;
+                        dragOffset = 0f;
+                        // v5.1.1: 只判断落点，标记意图；绝不在 DOWN 阶段重建列表。
+                        // v7.27: 空白/滑动清空只属于「快捷」tab。
                         pendingTouchClear = false;
                         if (activeTab == 0) {
                             android.graphics.Rect box = new android.graphics.Rect();
@@ -615,35 +652,58 @@ public final class SlotPanels {
                             }
                         }
                     } else if (action == android.view.MotionEvent.ACTION_MOVE) {
-                        if (!swipeHandled && swipeDownX >= 0f && !drawerOpen) {
-                            float dx = ev.getX() - swipeDownX;
-                            float dy = ev.getY() - swipeDownY;
-                            int threshold = dp(c, 56);
-                            // 输入框上不触发滑动（保留文本选择/光标操作）
-                            android.graphics.Rect ib = new android.graphics.Rect();
-                            View ibr = findInputBox();
-                            boolean onInput = ibr != null && ibr.getGlobalVisibleRect(ib)
-                                    && ib.contains((int) ev.getRawX(), (int) ev.getRawY());
-                            if (!onInput && Math.abs(dx) > threshold
-                                    && Math.abs(dx) > Math.abs(dy) * 1.6f) {
-                                int next = activeTab + (dx < 0 ? 1 : -1); // 左滑看右边tab
+                        if (!dragging && dragDownX >= 0f && !drawerOpen) {
+                            float dx = ev.getX() - dragDownX;
+                            float dy = ev.getY() - dragDownY;
+                            int startSlop = dp(c, 16);
+                            if (Math.abs(dx) > startSlop
+                                    && Math.abs(dx) > Math.abs(dy) * 1.8f
+                                    && !onInputArea(ev.getRawX(), ev.getRawY())) {
+                                int next = activeTab + (dx < 0 ? 1 : -1);
                                 if (next >= 0 && next < tabNames.length) {
-                                    onTab(next);
-                                    swipeHandled = true;
-                                    pendingTouchClear = false; // 滑动不算点击，不清空输入
+                                    dragging = true;
+                                    pendingTouchClear = false;
+                                    cancelChildTouch(ev);
                                 }
                             }
                         }
+                        if (dragging) {
+                            float dx = ev.getX() - dragDownX;
+                            float maxDrag = Math.max(1f, getWidth() * 0.45f);
+                            dragOffset = Math.max(-maxDrag, Math.min(maxDrag, dx * 0.6f));
+                            setTranslationX(dragOffset);
+                            return true;
+                        }
                     } else if (action == android.view.MotionEvent.ACTION_UP
                             || action == android.view.MotionEvent.ACTION_CANCEL) {
-                        if (swipeHandled) {
-                            swipeDownX = -1f; swipeDownY = -1f;
-                            return true; // 吞掉滑动的抬手，防止误触列表项
+                        if (dragging) {
+                            dragging = false;
+                            float vx = (ev.getX() - dragDownX)
+                                    / Math.max(1L, ev.getEventTime() - downTimeMs);
+                            dragDownX = -1f;
+                            int next = activeTab + (dragOffset < 0 ? 1 : -1);
+                            boolean commit = action == android.view.MotionEvent.ACTION_UP
+                                    && next >= 0 && next < tabNames.length
+                                    && (Math.abs(dragOffset) >= getWidth() * 0.23f
+                                        || (Math.abs(vx) > 0.45f && dragOffset * vx > 0));
+                            if (commit) {
+                                final int target = next;
+                                final float outX = dragOffset < 0
+                                        ? -getWidth() * 0.85f : getWidth() * 0.85f;
+                                animateDragTo(outX, 130, () -> {
+                                    onTab(target, true);
+                                    setTranslationX(-outX * 0.55f);
+                                    animateDragTo(0f, 180, null);
+                                });
+                            } else {
+                                animateDragTo(0f, 180, null);
+                            }
+                            dragOffset = 0f;
+                            return true;
                         }
+                        dragDownX = -1f;
                         if (pendingTouchClear) {
                             pendingTouchClear = false;
-                            // 抬手后 post 到队列尾，让本轮事件的 onClick/onLongClick
-                            // 先执行完（子 view 正常响应），再清空输入框。
                             post(() -> {
                                 if (activeTab != 0) return;
                                 suppressShortcutRender = true;
@@ -669,6 +729,7 @@ public final class SlotPanels {
                     return null;
                 }
             };
+            panelRoot = root;
             root.setOrientation(LinearLayout.VERTICAL);
             root.setBackgroundColor(C_BG);
 
@@ -790,7 +851,8 @@ public final class SlotPanels {
             });
             // v7.40: 新闻页控制器（在 input / chatList / chatStatus / globalClearBtn 全部就绪后构造）
             newsTab = new NewsTabController(c, chatList, chatStatus, globalClearBtn, input,
-                    () -> activeTab == 3, text -> host.sendNewsAskToAiChat(text));
+                    () -> activeTab == 3);
+            newsTab.setChatScroll(chatScroll);
             newsTab.setOnRefreshFinished(() -> {
                 if (newsPullRefresh != null) newsPullRefresh.finishRefresh();
             });
@@ -2089,7 +2151,13 @@ public final class SlotPanels {
             return m.group().replaceAll("\\s", "").toLowerCase();
         }
 
-        private void onTab(int idx) {
+        private void onTab(int idx) { onTab(idx, false); }
+
+        private void onTab(int idx, boolean fromDrag) {
+            if (!fromDrag && panelRoot != null) {
+                if (dragAnim != null) { dragAnim.cancel(); dragAnim = null; }
+                panelRoot.setTranslationX(0f);
+            }
             int prev = activeTab;
             activeTab = idx;
             try {

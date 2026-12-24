@@ -19,6 +19,7 @@ import android.view.ViewGroup;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -34,7 +35,6 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 
 /**
  * v7.43: 「新闻」tab — 移植 DailyHot（HY-hyden/DailyHot）六大平台热榜。
@@ -70,11 +70,11 @@ public final class NewsTabController {
 
     private final Context c;
     private final LinearLayout chatList;
+    private ScrollView chatScroll;
     private final TextView chatStatus;
     private final TextView clearBtn;
     private final EditText input;
     private final BooleanSupplier isActive;
-    private final Consumer<String> aiChatSender;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private String filter = "全部";
@@ -87,15 +87,13 @@ public final class NewsTabController {
     private Runnable onRefreshFinished;
 
     public NewsTabController(Context c, LinearLayout chatList, TextView chatStatus,
-                             TextView clearBtn, EditText input, BooleanSupplier isActive,
-                             Consumer<String> aiChatSender) {
+                             TextView clearBtn, EditText input, BooleanSupplier isActive) {
         this.c = c;
         this.chatList = chatList;
         this.chatStatus = chatStatus;
         this.clearBtn = clearBtn;
         this.input = input;
         this.isActive = isActive;
-        this.aiChatSender = aiChatSender;
         lastInstance = this;
         try {
             String saved = c.getSharedPreferences(PREF_FILTER, Context.MODE_PRIVATE)
@@ -191,8 +189,23 @@ public final class NewsTabController {
         String when = outcome != null && outcome.getFetchedAt() > 0
                 ? new SimpleDateFormat("HH:mm", Locale.ROOT).format(new Date(outcome.getFetchedAt()))
                 : "未刷新";
-        chatStatus.setText("● 今日热榜 · " + when + " 刷新" + (loading ? " · 抓取中…" : ""));
+        StringBuilder sb = new StringBuilder("● 今日热榜 · ").append(when);
+        if (loading) {
+            sb.append(" · 抓取中…");
+        } else if (outcome != null) {
+            StringBuilder fail = new StringBuilder();
+            for (QuickSearchDailyHot.SourceStatus s : outcome.getStatuses()) {
+                if (!s.getOk()) fail.append(QuickSearchDailyHot.sourceDisplayName(s.getSource())).append(" ");
+            }
+            sb.append(fail.length() > 0
+                    ? " · 失败：" + fail.toString().trim()
+                    : " · 六源正常");
+        }
+        chatStatus.setText(sb.toString());
     }
+
+    /** v7.45: 传入外层 ScrollView，用于筛选切换时保持滚动位置。 */
+    public void setChatScroll(ScrollView scroll) { chatScroll = scroll; }
 
     /** v7.44: 下拉刷新提示条收起回调。 */
     public void setOnRefreshFinished(Runnable r) { onRefreshFinished = r; }
@@ -236,12 +249,18 @@ public final class NewsTabController {
     }
 
     private void setFilter(String f) {
+        // v7.45: 点击筛选小标签后保持当前滚动位置，不自动回滚到顶部
+        final int savedY = chatScroll != null ? chatScroll.getScrollY() : 0;
         filter = f;
         try {
             c.getSharedPreferences(PREF_FILTER, Context.MODE_PRIVATE)
                     .edit().putString("filter", f).apply();
         } catch (Throwable ignored) {}
         render();
+        if (chatScroll != null && savedY > 0) {
+            final int y = savedY;
+            chatScroll.post(() -> chatScroll.scrollTo(0, y));
+        }
     }
 
     /** 后台抓取六大热榜；单源失败不影响其它源，失败源保留缓存。 */
@@ -292,7 +311,6 @@ public final class NewsTabController {
         updateStatusHeader();
         chatList.removeAllViews();
         chatList.addView(buildFilterBar());
-        chatList.addView(buildStatusRow());
 
         if (loading && (outcome == null || outcome.getItems().isEmpty())) {
             TextView tv = label(c, "正在抓取六大热榜…\n微博 · 百度 · 抖音 · 头条 · B站 · 澎湃", 12, C_SUB);
@@ -339,7 +357,7 @@ public final class NewsTabController {
             rows = filtered;
         }
         if (rows.isEmpty()) {
-            addEmpty("暂无热榜内容" + (q.isEmpty() ? "\n点右上角「刷新」抓取" : "（" + query + "）"));
+            addEmpty("暂无热榜内容" + (q.isEmpty() ? "\n在列表顶部下拉刷新" : "（" + query + "）"));
             return;
         }
         for (QuickSearchDailyHot.HotItem it : rows) chatList.addView(buildHotRow(it, keywords));
@@ -349,9 +367,13 @@ public final class NewsTabController {
     private List<QuickSearchDailyHot.HotItem> sourceItems() {
         List<QuickSearchDailyHot.HotItem> base = outcome == null ? new ArrayList<>() : outcome.getItems();
         String fk = FILTER_KEYS[filterIndex()];
+        // v7.45 修复：只有六源键才按来源过滤；all/follow/cluster/keywords 都须基于全量条目，
+        // 否则「关注」「聚合」从空列表计算，永远显示无结果。
+        boolean sourceFilter = java.util.Arrays.asList(
+                "weibo", "baidu", "douyin", "toutiao", "bilibili", "thepaper").contains(fk);
         List<QuickSearchDailyHot.HotItem> out = new ArrayList<>();
         for (QuickSearchDailyHot.HotItem it : base) {
-            if (fk.equals("all") || fk.equals(it.getSource())) out.add(it);
+            if (!sourceFilter || fk.equals(it.getSource())) out.add(it);
         }
         // 上游百度/澎湃等接口部分条目不带 hotScore（heat=0），排序按名次补位，展示仍不伪造热度
         out.sort((a, b) -> Long.compare(sortHeat(b), sortHeat(a)));
@@ -397,32 +419,6 @@ public final class NewsTabController {
         return hs;
     }
 
-    private View buildStatusRow() {
-        LinearLayout row = new LinearLayout(c);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(c, 10), dp(c, 4), dp(c, 10), dp(c, 2));
-        StringBuilder fail = new StringBuilder();
-        if (outcome != null) {
-            for (QuickSearchDailyHot.SourceStatus s : outcome.getStatuses()) {
-                if (!s.getOk()) fail.append(QuickSearchDailyHot.sourceDisplayName(s.getSource())).append(" ");
-            }
-        }
-        String when = outcome != null && outcome.getFetchedAt() > 0
-                ? new SimpleDateFormat("HH:mm", Locale.ROOT).format(new Date(outcome.getFetchedAt()))
-                : "未刷新";
-        TextView left = label(c, "最近刷新 " + when + (loading ? " · 抓取中…" : ""), 10, C_SUB);
-        left.setSingleLine(true);
-        left.setEllipsize(TextUtils.TruncateAt.END);
-        row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView right = label(c, fail.length() > 0 ? "失败：" + fail.toString().trim() : "六源正常", 10,
-                fail.length() > 0 ? 0xFFD4735A : C_OK);
-        right.setSingleLine(true);
-        right.setPadding(dp(c, 6), 0, 0, 0);
-        row.addView(right);
-        return row;
-    }
-
     private View buildHotRow(final QuickSearchDailyHot.HotItem it, List<String> keywords) {
         LinearLayout row = new LinearLayout(c);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -464,15 +460,6 @@ public final class NewsTabController {
         s.setEllipsize(TextUtils.TruncateAt.END);
         text.addView(s);
 
-        // v7.43: 点击「✦ 问 AI」弹出输入框（长按菜单同入口），发送后自动跳到自有 AR 对话。
-        TextView askAi = label(c, "✦ 问 AI", 10, 0xFF9DB4FF);
-        askAi.setPadding(dp(c, 0), dp(c, 4), dp(c, 6), dp(c, 0));
-        askAi.setOnClickListener(v -> showAskAiDialog(it));
-        LinearLayout actionRow = new LinearLayout(c);
-        actionRow.setOrientation(LinearLayout.HORIZONTAL);
-        actionRow.addView(askAi);
-        text.addView(actionRow);
-
         row.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView arrow = label(c, "›", 16, C_SUB);
         arrow.setPadding(dp(c, 4), 0, 0, 0);
@@ -481,28 +468,6 @@ public final class NewsTabController {
         row.setOnClickListener(v -> openItem(it));
         row.setOnLongClickListener(v -> onItemLongClick(it));
         return row;
-    }
-
-    /** 组装发给自有 AI 对话的上下文（标题/来源/热榜/日期/链接 + 可选提问）。 */
-    private String buildAiContext(QuickSearchDailyHot.HotItem it, String question) {
-        StringBuilder sb = new StringBuilder();
-        String q = question == null || question.trim().isEmpty() ? "请帮我分析这条新闻" : question.trim();
-        sb.append(q).append("\n\n");
-        sb.append("标题：").append(it.getTitle()).append("\n");
-        sb.append("来源：").append(it.getSourceName()).append(" · 排名 ").append(it.getRank());
-        String heat = QuickSearchDailyHot.formatHeat(it.getHeat());
-        if (!heat.isEmpty()) sb.append(" · 热度 ").append(heat);
-        sb.append("\n日期：").append(it.getDate()).append("\n");
-        sb.append("链接：").append(it.getUrl());
-        return sb.toString();
-    }
-
-    private void sendToAiChat(QuickSearchDailyHot.HotItem it, String question) {
-        if (aiChatSender == null) { toast("AI 对话通道未就绪"); return; }
-        try {
-            aiChatSender.accept(buildAiContext(it, question));
-            toast("已发到 AI 对话");
-        } catch (Throwable t) { toast("发送失败：" + t.getMessage()); }
     }
 
     private View buildClusterRow(final QuickSearchDailyHot.Cluster cl) {
@@ -633,8 +598,6 @@ public final class NewsTabController {
             try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
             if (!QuickSearchDailyHotLauncher.openBrowser(c, it.getUrl())) toast("无法打开浏览器");
         });
-        items.add("✦ 问 AI（发给 AR 对话）");
-        handlers.add(() -> showAskAiDialog(it));
         items.add("复制标题");
         handlers.add(() -> copyText(it.getTitle(), "已复制标题"));
         items.add("复制链接");
@@ -728,19 +691,6 @@ public final class NewsTabController {
         WebConsoleActivity.prepareInputDialog(d);
         d.show();
         WebConsoleActivity.applyMenuAlphaToDialog(d);
-    }
-
-    /** v7.43: 点击「✦ 问 AI」弹出输入框，发送后自动跳到 AR 对话并裸连联网。 */
-    private void showAskAiDialog(final QuickSearchDailyHot.HotItem it) {
-        EditText et = formField("你想问什么？（留空则默认请 AI 分析这条新闻）", 3, "");
-        LinearLayout form = new LinearLayout(c);
-        form.setOrientation(LinearLayout.VERTICAL);
-        form.addView(et);
-        TextView tip = label(c, "默认联网裸连、不带提示词；发送时自动附上标题、来源、热度、日期与链接", 10, C_SUB);
-        tip.setPadding(dp(c, 2), dp(c, 6), dp(c, 2), 0);
-        form.addView(tip);
-        showFormDialog("✦ 问 AI", it.getTitle(), form, "发给 AI", () ->
-                sendToAiChat(it, et.getText().toString()));
     }
 
     private void showKeywordDialog() {

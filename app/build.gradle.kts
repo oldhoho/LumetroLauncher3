@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 282
-        versionName = "7.44-news-pull-to-refresh"
+        versionCode = 283
+        versionName = "7.45-card-drag-tabs-keep-scroll-cluster-fix"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

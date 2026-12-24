@@ -1,5 +1,20 @@
 # 工作日志
 
+## 2026-12-24 13:47 · v7.45-card-drag-tabs-keep-scroll-cluster-fix（卡片拖拽切页 + 筛选保滚动 + 移除问 AI + 状态行整合 + 聚合修复）
+
+**用户反馈**：① 左右滑动切页太灵敏易误触，要做成真实卡片拖拽松手切换；② 新闻页「头条」「抖音」等小标签点击后不要回滚，保持当前位置；③ 移除问 AI；④ 「六源正常」那一行整合到标题行；⑤ 聚合显示无，原项目 App 有聚合内容。
+
+**修复与实现（纯原生、零新依赖、零模型 token、红线未动）**：
+1. **卡片拖拽切页**（`SlotPanels.java`）：替换原 56dp 即瞬时 `onTab(next)` 的逻辑。启动阈值 16dp 且 `abs(dx) > abs(dy)*1.8`、输入框外、相邻 tab 存在才进入拖拽；接管时向子 View 发 `ACTION_CANCEL` 取消点击/长按；拖动时 `setTranslationX` 跟手平移（0.6 系数、最大 45% 宽）；松手按 `abs(dragOffset) >= 23% 宽` 或同向甩动速度 `>0.45px/ms` 判定切换——先滑出（130ms）→ `onTab(target, true)` → 从对侧滑入（180ms），未达阈值则 180ms 弹回。点击 tab 标签时重置 translationX 并取消动画。
+2. **筛选保滚动**：`NewsTabController.setChatScroll(chatScroll)`，`setFilter()` 重建前后保存并恢复 `chatScroll.getScrollY()`，点击小标签不再自动回滚顶部。
+3. **移除问 AI**：删除新闻行「✦ 问 AI」按钮、长按菜单「✦ 问 AI（发给 AR 对话）」及 `showAskAiDialog/sendToAiChat/buildAiContext`；`Host.sendNewsAskToAiChat` 通道保留兼容但不调用，dex 中问 AI 文案为 0。
+4. **状态行整合**：移除 `buildStatusRow()`，`updateStatusHeader()` 把「六源正常 / 失败：xxx / 抓取中…」并入标题行 `● 今日热榜 · HH:mm 刷新 · 六源正常`；空态提示改为「在列表顶部下拉刷新」。
+5. **聚合显示无的根因修复**：`sourceItems()` 原先用 `FILTER_KEYS[filterIndex()]` 与 `it.getSource()` 比较，`follow/cluster/keywords` 三个非来源键恒不匹配导致返回空列表，「聚合」「关注」永远无结果。改为仅六源键按来源过滤，其余返回全量。
+
+**实证（release 编译类 JVM 直调真实公网 + dex 校验，ALL PASS）**：六源抓取 90 条 / 6 源成功；`cluster(全量)` 产出 3 组跨平台热点（如「官方否认明星赵丽颖获评一级演员」微博+百度+头条 score=373、「山西化工厂爆炸现场浓烟未灭」score=340）；`sourceItems(全部/聚合/关注/关键词)` 均 90，`sourceItems(微博)` 15；`buildStatusRow` 已移除；dex「✦ 问 AI」0 处、「六源正常」1 处。
+
+**红线/校验**：`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468` 包内=源码；versionCode 283；签名前缀 `d1bb29c2`；190,401,190 字节 / MD5 `ff08c7c7dbd508fef999d50f78c5411f`。
+
 ## 2026-12-24 13:14 · v7.44-news-pull-to-refresh（新闻页顶部下拉刷新 + 移除刷新按钮）
 
 **用户诉求**：确认 7.42 已完成；在 7.42 基础上（实际在已修好点击/问 AI 的 7.43 之上继续）实现「新闻列表在顶部时继续下拉即刷新，像 B 站」，并移除顶部刷新按钮。
