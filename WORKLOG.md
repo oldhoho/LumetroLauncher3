@@ -15,7 +15,8 @@
 
 **红线/校验**：`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 源码与包内一致；BUILD SUCCESSFUL（R8 + 既定 keystore），versionCode 278 / `7.40-shortcut-height-40-fix-dailyhot-news`；签名 SHA-256 前缀 `d1bb29c2`；190,390,186 字节 / MD5 `9cc5ac36c13ee12650b6baa63a0a46a7`；dex 复核「今日热榜/跨平台热点/关注关键词/新闻感想/正在抓取六大热榜/澎湃新闻」均入包。v7.39 已清理，`/workspace` 只留 v7.40。
 
-**交付**：`/workspace/Lumetro-v7.40-shortcut-height-40-fix-dailyhot-news.apk`；分享卡待推。
+**交付**：`/workspace/Lumetro-v7.40-shortcut-height-40-fix-dailyhot-news.apk`；旧 v7.39 已清理。
+**分享卡**：2026-12-24 12:04 已推送成功（`shared to user-selected app`）。
 
 ## 2026-12-23 22:28 · v7.39-shortcut-height-40-list-keepfloat-file-chooser-cn-contacts（快捷高度下限 40 + 列表键保浮层 + 文件多选打开 + 中文联系人）
 
