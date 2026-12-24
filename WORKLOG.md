@@ -1,5 +1,24 @@
 # 工作日志
 
+## 2026-12-24 15:33 · v7.47-news-rank-reader-guard-drag-no-rebound（新闻序号对齐原项目 + 阅读器存活时禁收 AI 浮层 + 切页去回弹）
+
+**用户反馈**：① 新闻条目序号乱糟糟，原项目也这么排吗？② 新闻网页存在时按音量键等其它操作不能隐藏 AI 窗悬浮层，浮层一收网页也没了；③ 左右滑动页面动画松手后为什么回弹一下？
+
+**原项目源码核对（`/root/.codebuddy/artifact/.../dailyhot`）**：
+- `TodayScreen.kt:176`：`displayRank = if (state.selectedSource == null) index + 1 else item.rank`；
+- `TodayViewModel.kt:98-102`：全部页 `sortByNormalizedHeat`，单源页 `sortedBy { it.rank }`；
+- `Ranking.kt`：`normalizedHeatScores` 按各源 `heat / 源内最大值 * 100` 归一化，再按归一化分数→原始热度→来源序→rank 排序。
+- 结论：**原项目不是我们之前的排法**。我们 v7.45 起 `sourceItems()` 按各源原始 heat 直接降序、显示各源原始 rank，导致跨源热度量纲不同（头条 1536 万 / 抖音 1211 万 / 微博 113 万 / 澎湃 1024）互相碾压、序号 1/1/9/1/2 乱跳。
+
+**改动（纯原生、零新依赖、零模型 token、红线未动）**：
+1. **对齐原项目排序与序号**（`NewsTabController.java`）：`render()` 传入 `displayRank = isSourceFilter() ? it.getRank() : i + 1`，混合页（全部/关注/聚合）显示连续 1..N，单源显示原始 rank 且副标题不重复来源名；`sourceItems()` 单源按 rank 升序，混合页直接复用项目内已有 1:1 移植的 `QuickSearchDailyHot.sortByNormalizedHeat(out)`。
+2. **阅读器存活期间禁收 AI 浮层**（`NewsArticleReader.java` + `WebConsoleActivity.java`）：`NewsArticleReader.isActive()/onBack()`；`collapseAiFloat()` 开头遇 `isActive()` 直接返回（覆盖音量键/HOME/电源键/点窗外/外部窗口让出/系统事件/手机控制等所有收起路径，系统音量等原生行为仍放行）；`handleFloatBackInternal()` 开头优先把返回键交给阅读器（网页 goBack 或关闭阅读器）；阅读器「用外部浏览器打开」先 dismiss 自己再收浮层，保留原有主动跳转语义。
+3. **切页去回弹**（`SlotPanels.java`）：松手达阈值后沿拖动方向滑出（130ms）→ `onTab(target, true)` → `setTranslationX(0f)` + alpha 0.72→1 淡入（120ms），删掉旧实现的 `setTranslationX(-outX * 0.55f)` + `animateDragTo(0f, 180)`（先反向跳到对侧再滑回 0 正是视觉上的「回弹」）；未达阈值弹回缩短到 140ms；`ACTION_DOWN` 取消 alpha 动画并复位 1f 防中断残留。
+
+**实证（release 编译类 JVM 直调真实公网六源 + dex/javap 校验，ALL PASS）**：抓取 90 条 / 6 源成功；`maxHeatBySource={douyin=12113656, weibo=1135332, baidu=0, thepaper=1024, bilibili=6078665, toutiao=15334269}`；新排序前 5 条分别来自头条/抖音/B站/微博/澎湃（归一化均 100），显示序号 1..90 连续且归一化热度严格降序；单源 6 个筛选各 15 条 rank 1..15 升序。
+
+**校验**：`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore）；versionCode 285 / `7.47-news-rank-reader-guard-drag-no-rebound`；签名 SHA-256 前缀 `d1bb29c2`；190,402,846 字节 / MD5 `e8be7c857daba158320fcbf57fc08531`；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468` 包内=源码；javap 确认 `NewsArticleReader.isActive/onBack`、`NewsTabController.buildHotRow(int,boolean)/isSourceFilter`、`WebConsoleActivity.collapseAiFloat/handleFloatBackInternal`。旧 v7.46 已清理，`/workspace` 只留 v7.47。分享卡两次 `-32001 Request timed out`，已用文件卡片兜底。
+
 ## 2026-12-24 14:04 · v7.46-news-chip-scroll-collapse-reset（小选择卡保横向滚动 + 状态文字弱化 + 关闭 AI 窗全复位 + 卡片切换新闻回主页）
 
 **用户反馈**：① 指的是「今日热榜」标题下的小选择卡（全部/微博/抖音/关注/聚合…），点击后这个选择卡滚回开头，体验不好；② 关闭 AI 窗后应把所有东西复位，开启 AI 窗时希望在「快捷」界面而不是「新闻」界面；③ 今日热榜后面的时间和「六源正常」太突兀、比标题还显眼；④ 切换卡片后新闻要复位到新闻主页。

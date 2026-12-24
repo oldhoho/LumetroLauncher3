@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-24 14:04**，当前版本 **v7.46-news-chip-scroll-collapse-reset / versionCode 284**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40–v7.42 移植 DailyHot 到「新闻」tab；v7.43 按用户偏好收敛为「关注 + 跨平台聚合」主线，修复键盘态点击冲突与问 AI 交互/联网裸连一次性会话；v7.44 新闻页改为顶部下拉刷新并移除刷新按钮；v7.45 卡片拖拽切页、筛选保滚动、移除问 AI、状态行整合与聚合修复；v7.46 小选择卡保横向滚动、状态文字弱化、关闭 AI 窗全复位、切换卡片新闻回主页**，当前交付 v7.46；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.46 本地已提交待推送。
+> 最后更新：**2026-12-24 15:33**，当前版本 **v7.47-news-rank-reader-guard-drag-no-rebound / versionCode 285**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40–v7.42 移植 DailyHot 到「新闻」tab；v7.43 按用户偏好收敛为「关注 + 跨平台聚合」主线，修复键盘态点击冲突与问 AI 交互/联网裸连一次性会话；v7.44 新闻页改为顶部下拉刷新并移除刷新按钮；v7.45 卡片拖拽切页、筛选保滚动、移除问 AI、状态行整合与聚合修复；v7.46 小选择卡保横向滚动、状态文字弱化、关闭 AI 窗全复位、切换卡片新闻回主页；v7.47 新闻序号/排序对齐原项目、阅读器存活时禁收 AI 浮层、切页去回弹**，当前交付 v7.47；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.47 本地已提交待推送。
 
 ---
 
@@ -11,18 +11,23 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.46，已构建）
+### 当前交付状态（v7.47，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.46-news-chip-scroll-collapse-reset.apk` |
-| 大小 / MD5 | 190,401,818 字节 / `a302332025fcf899536fa546183b8cbd` |
-| 版本 | versionCode 284 / `7.46-news-chip-scroll-collapse-reset` |
+| APK | `/workspace/Lumetro-v7.47-news-rank-reader-guard-drag-no-rebound.apk` |
+| 大小 / MD5 | 190,402,846 字节 / `e8be7c857daba158320fcbf57fc08531` |
+| 版本 | versionCode 285 / `7.47-news-rank-reader-guard-drag-no-rebound` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致；`chat.html` 仅加新闻问 AI 可选参数，包内=源码 `bf8834de…` |
-| 分享卡 | v7.46 14:27 重推成功（前两次 `-32001 Request timed out`，曾用文件卡片兜底）；v7.45 已推送成功；v7.44 13:16 已推送成功；v7.43 推送被用户中断；v7.42 12:26 已推送成功；v7.41 12:13 `-32603 user cancelled`，已用文件卡片兜底；v7.40 12:04 已推送成功；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
-| 旧包 | v7.45 及更早 `/workspace/*.apk` 已归档清理，只留 v7.46 |
-| WORKLOG | 已记录到 v7.46 |
+| 分享卡 | v7.47 两次 `-32001 Request timed out`，已用文件卡片兜底；v7.46 14:27 重推成功（前两次 `-32001 Request timed out`，曾用文件卡片兜底）；v7.45 已推送成功；v7.44 13:16 已推送成功；v7.43 推送被用户中断；v7.42 12:26 已推送成功；v7.41 12:13 `-32603 user cancelled`，已用文件卡片兜底；v7.40 12:04 已推送成功；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
+| 旧包 | v7.46 及更早 `/workspace/*.apk` 已归档清理，只留 v7.47 |
+| WORKLOG | 已记录到 v7.47 |
+
+### v7.47 关键实现要点
+- **序号/排序对齐原项目**：原项目 `TodayScreen.kt:176` 混合页 `displayRank = index+1`、单源 `item.rank`，`Ranking.kt` 按各源归一化热度排序；`NewsTabController.render()` 传 `displayRank`，`sourceItems()` 单源按 rank 升序、混合页复用 `QuickSearchDailyHot.sortByNormalizedHeat`。真实六源 90 条实证：显示 1..90 连续、归一化严格降序、前 5 覆盖 5 个平台。
+- **阅读器保护**：`NewsArticleReader.isActive()/onBack()`；`WebConsoleActivity.collapseAiFloat()` 遇阅读器活跃直接返回（音量键/HOME/点窗外/系统事件/外部让出均不收浮层，网页不丢），返回键优先交阅读器；阅读器「外部浏览器」按钮先 dismiss 再收浮层。
+- **切页去回弹**：`SlotPanels` 松手达阈值滑出后 `setTranslationX(0f)` + alpha 淡入，去掉旧的 `-outX*0.55f` 反向跳位再滑回动画；未达阈值 140ms 弹回。
 
 ### v7.46 关键实现要点
 - **小选择卡保横向滚动**：`NewsTabController.filterBarScrollX` 在 `setFilter()` 重建前记下旧 `HorizontalScrollView.getScrollX()`，新筛选条首次 `onLayout` 恢复；点击「头条/抖音/聚合」小标签不再跳回开头。

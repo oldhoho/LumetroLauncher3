@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 284
-        versionName = "7.46-news-chip-scroll-collapse-reset"
+        versionCode = 285
+        versionName = "7.47-news-rank-reader-guard-drag-no-rebound"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

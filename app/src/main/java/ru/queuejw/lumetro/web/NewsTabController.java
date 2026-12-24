@@ -35,6 +35,7 @@ import com.tk.quicksearch.QuickSearchDailyHotScheduler;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -65,6 +66,9 @@ public final class NewsTabController {
             "follow", "cluster", "keywords",
     };
     private static final String PREF_FILTER = "lumetro_news_filter";
+    /** 与原项目 HotSource.entries 顺序一致，用于同分时的稳定排序。 */
+    private static final List<String> SOURCE_ORDER = Arrays.asList(
+            "weibo", "baidu", "douyin", "toutiao", "bilibili", "thepaper");
 
     /** 兼容 v7.42 文件选择器回调（UI 入口已撤下，数据层保留）。 */
     public static final int REQ_BACKUP_EXPORT = 4103;
@@ -394,30 +398,37 @@ public final class NewsTabController {
             addEmpty("暂无热榜内容" + (q.isEmpty() ? "\n在列表顶部下拉刷新" : "（" + query + "）"));
             return;
         }
-        for (QuickSearchDailyHot.HotItem it : rows) chatList.addView(buildHotRow(it, keywords));
+        boolean sourceFilter = isSourceFilter();
+        // v7.47: 对齐原项目 TodayScreen —— 混合列表显示连续序号 1..N，单源列表显示原始 rank
+        for (int i = 0; i < rows.size(); i++) {
+            QuickSearchDailyHot.HotItem it = rows.get(i);
+            chatList.addView(buildHotRow(it, keywords,
+                    sourceFilter ? it.getRank() : i + 1, !sourceFilter));
+        }
     }
 
-    /** 按当前筛选返回原始热榜列表（按热度降序，同源保持 rank）。 */
+    private boolean isSourceFilter() {
+        return SOURCE_ORDER.contains(FILTER_KEYS[filterIndex()]);
+    }
+
+    /** 按当前筛选返回原始热榜列表；排序对齐原项目 Ranking.kt。 */
     private List<QuickSearchDailyHot.HotItem> sourceItems() {
         List<QuickSearchDailyHot.HotItem> base = outcome == null ? new ArrayList<>() : outcome.getItems();
         String fk = FILTER_KEYS[filterIndex()];
         // v7.45 修复：只有六源键才按来源过滤；all/follow/cluster/keywords 都须基于全量条目，
         // 否则「关注」「聚合」从空列表计算，永远显示无结果。
-        boolean sourceFilter = java.util.Arrays.asList(
-                "weibo", "baidu", "douyin", "toutiao", "bilibili", "thepaper").contains(fk);
+        boolean sourceFilter = isSourceFilter();
         List<QuickSearchDailyHot.HotItem> out = new ArrayList<>();
         for (QuickSearchDailyHot.HotItem it : base) {
             if (!sourceFilter || fk.equals(it.getSource())) out.add(it);
         }
-        // 上游百度/澎湃等接口部分条目不带 hotScore（heat=0），排序按名次补位，展示仍不伪造热度
-        out.sort((a, b) -> Long.compare(sortHeat(b), sortHeat(a)));
-        return out;
-    }
-
-    private static long sortHeat(QuickSearchDailyHot.HotItem it) {
-        return it.getHeat() > 0
-                ? it.getHeat()
-                : (QuickSearchDailyHot.MAX_PER_SOURCE - it.getRank() + 1) * 1000L;
+        if (sourceFilter) {
+            // 原项目 TodayViewModel：单源按原始 rank 升序
+            out.sort((a, b) -> Integer.compare(a.getRank(), b.getRank()));
+            return out;
+        }
+        // 原项目 Ranking.kt 的 1:1 移植：各源归一化热度 → 原始热度 → 来源序 → rank
+        return QuickSearchDailyHot.sortByNormalizedHeat(out);
     }
 
     private void addEmpty(String msg) {
@@ -461,7 +472,8 @@ public final class NewsTabController {
         return hs;
     }
 
-    private View buildHotRow(final QuickSearchDailyHot.HotItem it, List<String> keywords) {
+    private View buildHotRow(final QuickSearchDailyHot.HotItem it, List<String> keywords,
+                             int displayRank, boolean showSource) {
         LinearLayout row = new LinearLayout(c);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -484,14 +496,14 @@ public final class NewsTabController {
         boolean followed = QuickSearchDailyHot.matchesFollow(it.getTitle(), keywords);
         StringBuilder title = new StringBuilder();
         if (followed) title.append("★ ");
-        title.append(it.getRank()).append(". ").append(it.getTitle());
+        title.append(displayRank).append(". ").append(it.getTitle());
         TextView t = label(c, title.toString(), 13, C_TEXT);
         t.setMaxLines(2);
         t.setEllipsize(TextUtils.TruncateAt.END);
         text.addView(t);
 
         StringBuilder sub = new StringBuilder();
-        sub.append(it.getSourceName());
+        if (showSource) sub.append(it.getSourceName());
         String heat = QuickSearchDailyHot.formatHeat(it.getHeat());
         if (!heat.isEmpty()) sub.append(" · 热度 ").append(heat);
         String tags = it.getTags() == null ? "" : it.getTags().replace('|', '·');

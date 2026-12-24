@@ -1285,6 +1285,12 @@ public class WebConsoleActivity extends Activity {
 
     /** v6.94: 只收起系统浮层本身，绝不触碰 Activity task（下方界面保持原样）。 */
     private void collapseAiFloat() {
+        // v7.47: 新闻内嵌阅读器打开时，音量键/HOME/点窗外/外部窗口让出/系统事件等
+        // 一律不得收起 AI 浮层——阅读器挂在 aiFloatRoot token 上，浮层一收网页即消失。
+        if (NewsArticleReader.isActive()) {
+            logD(TAG_AI_FLOAT, "collapse blocked by news reader");
+            return;
+        }
         if (!aiFloatShown) {
             // 回退 Activity 窗口模式（无系统浮层）：只能靠 task 退后台来收起窗口。
             try { moveTaskToBack(true); } catch (Throwable ignored) {}
@@ -5246,6 +5252,11 @@ public class WebConsoleActivity extends Activity {
     }
 
     private void handleFloatBackInternal() {
+        // 0) 新闻内嵌阅读器优先消费返回键（网页回退 / 关闭阅读器），不收 AI 浮层
+        if (NewsArticleReader.onBack()) {
+            logD(TAG_AI_FLOAT, "back consumed by news reader");
+            return;
+        }
         // 1) 原生面板次级层（抽屉 / 非「快捷」tab / 展开的历史区）逐级返回
         if (searchPanel != null && searchPanel.onBack()) {
             logD(TAG_AI_FLOAT, "back consumed by native panel");

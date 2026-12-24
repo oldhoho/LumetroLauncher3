@@ -668,6 +668,8 @@ public final class SlotPanels {
                     int action = ev.getActionMasked();
                     if (action == android.view.MotionEvent.ACTION_DOWN) {
                         if (dragAnim != null) { dragAnim.cancel(); dragAnim = null; }
+                        animate().cancel();
+                        setAlpha(1f);
                         dragDownX = ev.getX(); dragDownY = ev.getY();
                         downTimeMs = ev.getEventTime();
                         dragging = false;
@@ -723,13 +725,19 @@ public final class SlotPanels {
                                 final int target = next;
                                 final float outX = dragOffset < 0
                                         ? -getWidth() * 0.85f : getWidth() * 0.85f;
+                                // v7.47: 沿拖动方向滑出后直接换页并淡入，不再从对侧跳回再滑到 0
+                                // （旧实现 setTranslationX(-outX*0.55f) + animateDragTo(0f) 看起来像回弹）
                                 animateDragTo(outX, 130, () -> {
                                     onTab(target, true);
-                                    setTranslationX(-outX * 0.55f);
-                                    animateDragTo(0f, 180, null);
+                                    setTranslationX(0f);
+                                    setAlpha(0.72f);
+                                    animate().alpha(1f).setDuration(120)
+                                            .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                                            .start();
                                 });
                             } else {
-                                animateDragTo(0f, 180, null);
+                                // 未达切换阈值：干脆弹回原位
+                                animateDragTo(0f, 140, null);
                             }
                             dragOffset = 0f;
                             return true;

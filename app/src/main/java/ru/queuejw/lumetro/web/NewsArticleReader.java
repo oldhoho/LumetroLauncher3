@@ -50,6 +50,20 @@ public final class NewsArticleReader {
 
     private NewsArticleReader() {}
 
+    /** v7.47: 阅读器还开着时，AI 浮层不得被收起（阅读器挂在 aiFloatRoot token 上，
+     *  浮层一收，网页会随之消失）。 */
+    public static synchronized boolean isActive() {
+        return active != null && active.isShowing();
+    }
+
+    /** v7.47: 返回键优先交给阅读器：网页可回退则 goBack，否则关闭阅读器。 */
+    public static synchronized boolean onBack() {
+        ReaderDialog d = active;
+        if (d == null || !d.isShowing()) return false;
+        d.onBackPressed();
+        return true;
+    }
+
     private static int dp(Context c, int v) {
         return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
                 c.getResources().getDisplayMetrics()));
@@ -291,6 +305,8 @@ public final class NewsArticleReader {
         back.setOnClickListener(v -> { if (dismissRef[0] != null) dismissRef[0].run(); });
         reload.setOnClickListener(v -> web.reload());
         external.setOnClickListener(v -> {
+            // 主动跳外部浏览器时先关阅读器，再放行浮层收起
+            if (dismissRef[0] != null) dismissRef[0].run();
             try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
             if (!QuickSearchDailyHotLauncher.openBrowser(c, targetUrl)) toast(c, "无法打开外部浏览器");
         });
