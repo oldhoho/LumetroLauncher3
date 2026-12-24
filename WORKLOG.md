@@ -17,7 +17,7 @@
 
 **实证（release 编译类 JVM 直调真实公网六源 + dex/javap 校验，ALL PASS）**：抓取 90 条 / 6 源成功；`maxHeatBySource={douyin=12113656, weibo=1135332, baidu=0, thepaper=1024, bilibili=6078665, toutiao=15334269}`；新排序前 5 条分别来自头条/抖音/B站/微博/澎湃（归一化均 100），显示序号 1..90 连续且归一化热度严格降序；单源 6 个筛选各 15 条 rank 1..15 升序。
 
-**校验**：`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore）；versionCode 285 / `7.47-news-rank-reader-guard-drag-no-rebound`；签名 SHA-256 前缀 `d1bb29c2`；190,402,846 字节 / MD5 `e8be7c857daba158320fcbf57fc08531`；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468` 包内=源码；javap 确认 `NewsArticleReader.isActive/onBack`、`NewsTabController.buildHotRow(int,boolean)/isSourceFilter`、`WebConsoleActivity.collapseAiFloat/handleFloatBackInternal`。旧 v7.46 已清理，`/workspace` 只留 v7.47。分享卡两次 `-32001 Request timed out`，已用文件卡片兜底。
+**校验**：`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore）；versionCode 285 / `7.47-news-rank-reader-guard-drag-no-rebound`；签名 SHA-256 前缀 `d1bb29c2`；190,402,846 字节 / MD5 `e8be7c857daba158320fcbf57fc08531`；`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468` 包内=源码；javap 确认 `NewsArticleReader.isActive/onBack`、`NewsTabController.buildHotRow(int,boolean)/isSourceFilter`、`WebConsoleActivity.collapseAiFloat/handleFloatBackInternal`。旧 v7.46 已清理，`/workspace` 只留 v7.47。分享卡两次 `-32001 Request timed out`，已用文件卡片兜底；15:38 按用户要求重推成功（`shared to user-selected app`）。
 
 ## 2026-12-24 14:04 · v7.46-news-chip-scroll-collapse-reset（小选择卡保横向滚动 + 状态文字弱化 + 关闭 AI 窗全复位 + 卡片切换新闻回主页）
 
