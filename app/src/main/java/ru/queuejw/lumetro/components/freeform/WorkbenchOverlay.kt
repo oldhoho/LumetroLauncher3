@@ -843,19 +843,23 @@ if (isDimOverlayShowing) {
                     if (hadLock) {
                         if (isLandscape) {
                             hide()
+                            show()
                             landscapeOverlay?.show()
                             landscapeOverlay?.showLockOverlay()
                         } else {
                             landscapeOverlay?.hide()
+                            hide()
                             show()
                             showLockOverlay()
                         }
                     } else {
                         if (isLandscape) {
                             hide()
+                            show()
                             landscapeOverlay?.show()
                         } else {
                             landscapeOverlay?.hide()
+                            hide()
                             show()
                         }
                     }
@@ -955,6 +959,8 @@ if (isDimOverlayShowing) {
         try {
             val dm = context.resources.displayMetrics
             if (dm.widthPixels > dm.heightPixels) {
+                hide()
+                show()
                 landscapeOverlay?.onScreenOn()
             } else {
                 val view = overlayViewRef?.get()
@@ -1255,15 +1261,14 @@ return if (snapshot.isNotEmpty()) snapshot else apps
         if (isShowing) return
 
         val displayMetrics = context.resources.displayMetrics
-        if (displayMetrics.widthPixels > displayMetrics.heightPixels) {
-            perfLog("show: landscape mode, hiding workbench")
-            return
-        }
+        // v7.50: 横屏工作台适配——放到右半屏顶部，与左半屏 AI 窗、右半屏九键并排
+        val landscape = displayMetrics.widthPixels > displayMetrics.heightPixels
+        val barWidth = if (landscape) displayMetrics.widthPixels / 2 else displayMetrics.widthPixels
 
         if (overlayViewRef?.get() != null) {
             val view = overlayViewRef?.get()
             val params = workbenchParams
-            if (view != null && params != null) {
+            if (view != null && params != null && params.width == barWidth) {
                 try {
                     windowManager.addView(view, params)
                     isShowing = true
@@ -1273,6 +1278,8 @@ return if (snapshot.isNotEmpty()) snapshot else apps
                     Log.e(TAG, "show: re-add failed", e)
                     overlayViewRef = null
                 }
+            } else {
+                hide()
             }
         }
         if (isScreenOff) {
@@ -1286,7 +1293,7 @@ return if (snapshot.isNotEmpty()) snapshot else apps
         val navBarHeight = getNavBarHeight()
         barHeight = navBarHeight
 
-        val container = createWorkbenchView(displayMetrics.widthPixels)
+        val container = createWorkbenchView(barWidth)
         overlayViewRef = WeakReference(container)
 
         val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1297,7 +1304,7 @@ return if (snapshot.isNotEmpty()) snapshot else apps
 
         val workbenchHeight = settings.height.dpToPx()
         workbenchParams = WindowManager.LayoutParams(
-            displayMetrics.widthPixels,
+            barWidth,
             workbenchHeight,
             windowType,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -1307,7 +1314,8 @@ return if (snapshot.isNotEmpty()) snapshot else apps
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.START
+            gravity = if (landscape) (Gravity.TOP or Gravity.RIGHT)
+                      else (Gravity.BOTTOM or Gravity.START)
             x = 0
             y = 0
         }
@@ -2503,7 +2511,8 @@ private inner class GestureContainer(
     fun refreshAppSlots() {
         appContainer.removeAllViews()
 
-        val screenWidth = context.resources.displayMetrics.widthPixels
+        // v7.50: 横屏工作台条只占右半屏，槽位宽度按实际条宽计算
+        val screenWidth = workbenchParams?.width ?: context.resources.displayMetrics.widthPixels
         val slotWidth = screenWidth / MAX_SLOTS
 
         val wrapper = LinearLayout(context).apply {

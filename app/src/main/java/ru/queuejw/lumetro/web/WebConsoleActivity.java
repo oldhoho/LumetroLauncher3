@@ -994,10 +994,12 @@ public class WebConsoleActivity extends Activity {
                         insidePanel = x >= aiFloatPanel.getLeft() && x <= aiFloatPanel.getRight()
                                 && y >= aiFloatPanel.getTop() && y <= aiFloatPanel.getBottom();
                     }
-                    // v7.49: 横屏右半屏九键键盘与左半屏 AI 窗同属一个工作区，点键盘不收浮层
-                    android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-                    if (dm.widthPixels > dm.heightPixels && ev.getX() >= dm.widthPixels / 2f) {
-                        insidePanel = true;
+                    // v7.50: 横屏右半屏工作台/九键与左半屏 AI 窗同属一个工作区，点右半屏不收浮层
+                    if (isAiLandscape()) {
+                        int halfW = aiFloatRoot.getWidth() > 0
+                                ? aiFloatRoot.getWidth() / 2
+                                : getResources().getDisplayMetrics().widthPixels / 2;
+                        if (ev.getX() >= halfW) insidePanel = true;
                     }
                     if (!insidePanel) {
                         logD(TAG_AI_FLOAT, "outside tap -> collapse");
@@ -1100,10 +1102,12 @@ public class WebConsoleActivity extends Activity {
             android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
             int screenW = dm.widthPixels;
             int screenH = dm.heightPixels;
-            boolean landscape = screenW > screenH;
+            boolean landscape = isAiLandscape();
             int statusBarH = aiStatusBarHeight();
             // v7.49: 以浮层根实际高度为准（首次未 layout 时退回 screenH）；
             // 若 root 覆盖全屏才需额外扣状态栏，否则 root 本身已在状态栏下沿，避免双重扣减/漏扣。
+            int rootW = (aiFloatRoot != null && aiFloatRoot.getWidth() > 0)
+                    ? aiFloatRoot.getWidth() : screenW;
             int rootH = (aiFloatRoot != null && aiFloatRoot.getHeight() > 0)
                     ? aiFloatRoot.getHeight() : screenH;
             int safeTop = rootH >= screenH - 2 ? statusBarH : 0;
@@ -1112,10 +1116,11 @@ public class WebConsoleActivity extends Activity {
 
             int wPx, hPx, gravity;
             if (landscape) {
-                // v7.49: 横屏左半屏 AI 窗，右半屏留给九键键盘
-                wPx = Math.max(1, screenW / 2);
+                // v7.50: 横屏严格贴左半屏（LEFT 绝对靠左，不受 RTL/START 影响），
+                // 右半屏留给工作台与九键，杜绝居中压住顶部标签。
+                wPx = Math.max(1, rootW / 2);
                 hPx = maxH;
-                gravity = android.view.Gravity.BOTTOM | android.view.Gravity.START;
+                gravity = android.view.Gravity.BOTTOM | android.view.Gravity.LEFT;
             } else {
                 // v7.07: 面板卡片贴底居中，垂直偏移把面板从底部往上顶；
                 // 键盘避让只改 aiFloatPanel 的 height + bottomMargin（v7.01/v7.05 已验证）
@@ -1179,7 +1184,7 @@ public class WebConsoleActivity extends Activity {
             if (hPx > maxH) hPx = maxH;
             lp.width = wPx; lp.height = hPx;
             lp.gravity = landscape
-                    ? (android.view.Gravity.BOTTOM | android.view.Gravity.START)
+                    ? (android.view.Gravity.BOTTOM | android.view.Gravity.LEFT)
                     : (android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
             lp.x = 0; lp.y = -bottomPx;
             lp.dimAmount = 0f;
@@ -1202,6 +1207,25 @@ public class WebConsoleActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
+    /** v7.50: 横屏判定多来源取可信值——浮层根真实尺寸优先，其次配置方向，最后 DisplayMetrics。 */
+    private boolean isAiLandscape() {
+        try {
+            if (aiFloatRoot != null) {
+                int rw = aiFloatRoot.getWidth();
+                int rh = aiFloatRoot.getHeight();
+                if (rw > 0 && rh > 0) return rw > rh;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            android.content.res.Configuration cfg = getResources().getConfiguration();
+            if (cfg != null && cfg.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        return dm.widthPixels > dm.heightPixels;
+    }
+
     /** v7.49: 状态栏高度多来源取最大值（避免浮层 Context 下 WindowInsets 返回 0 导致漏扣）。 */
     private int aiStatusBarHeight() {
         int h = 0;
@@ -1215,26 +1239,47 @@ public class WebConsoleActivity extends Activity {
         return Math.max(0, h);
     }
 
-    /** v7.49: 布局完成后用浮层根真实高度二次校准安全上限，杜绝旧 100% 数据顶进状态栏。 */
+    /** v7.49/v7.50: 布局完成后用浮层根真实尺寸二次校准安全上限与横屏左半屏几何。 */
     private void clampPanelToSafeTop() {
         try {
             if (aiFloatRoot == null || aiFloatPanel == null) return;
+            int rootW = aiFloatRoot.getWidth();
             int rootH = aiFloatRoot.getHeight();
             if (rootH <= 0) return;
             int screenH = getResources().getDisplayMetrics().heightPixels;
             int safeTop = rootH >= screenH - 2 ? aiStatusBarHeight() : 0;
+            boolean landscape = isAiLandscape();
             android.widget.FrameLayout.LayoutParams pp =
                     (android.widget.FrameLayout.LayoutParams) aiFloatPanel.getLayoutParams();
             if (pp == null) return;
+            boolean changed = false;
+            if (landscape) {
+                int wantGravity = android.view.Gravity.BOTTOM | android.view.Gravity.LEFT;
+                int wantW = Math.max(1, (rootW > 0 ? rootW
+                        : getResources().getDisplayMetrics().widthPixels) / 2);
+                if (pp.gravity != wantGravity) { pp.gravity = wantGravity; changed = true; }
+                if (pp.width != wantW) { pp.width = wantW; changed = true; }
+                if (aiPanelBaseBottom >= 0 && pp.bottomMargin != aiPanelBaseBottom) {
+                    pp.bottomMargin = aiPanelBaseBottom;
+                    changed = true;
+                }
+            }
             int maxH = Math.max(1, rootH - safeTop - pp.bottomMargin);
-            if (pp.height <= maxH) return;
-            logD(TAG_AI_FLOAT, "post-layout clamp " + pp.height + " -> " + maxH
-                    + " rootH=" + rootH + " safeTop=" + safeTop + " bottom=" + pp.bottomMargin);
-            pp.height = maxH;
+            if (pp.height > maxH) {
+                logD(TAG_AI_FLOAT, "post-layout clamp " + pp.height + " -> " + maxH
+                        + " rootH=" + rootH + " safeTop=" + safeTop + " bottom=" + pp.bottomMargin);
+                pp.height = maxH;
+                aiPanelBaseHeight = maxH;
+                changed = true;
+            }
+            if (!changed) return;
             aiFloatPanel.setLayoutParams(pp);
-            aiPanelBaseHeight = maxH;
             if (aiBlurLp != null && aiBlurView != null) {
-                aiBlurLp.height = maxH;
+                aiBlurLp.height = pp.height;
+                if (landscape) {
+                    aiBlurLp.width = pp.width;
+                    aiBlurLp.gravity = pp.gravity;
+                }
                 try { aiWm.updateViewLayout(aiBlurView, aiBlurLp); } catch (Throwable ignored) {}
             }
         } catch (Throwable ignored) {}
@@ -2043,6 +2088,7 @@ public class WebConsoleActivity extends Activity {
             return;
         }
         installAiBlurListener();
+        landscape = isAiLandscape();
         int type = android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
         // 用 parent 判断是否真的挂载在 WindowManager 上（collapse 后 View 对象保留但未挂载）
         boolean mounted = aiBlurView != null && aiBlurView.getParent() != null;
@@ -2056,7 +2102,7 @@ public class WebConsoleActivity extends Activity {
                             | android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND,
                     android.graphics.PixelFormat.TRANSLUCENT);
             aiBlurLp.gravity = landscape
-                    ? (android.view.Gravity.BOTTOM | android.view.Gravity.START)
+                    ? (android.view.Gravity.BOTTOM | android.view.Gravity.LEFT)
                     : (android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
             aiBlurLp.softInputMode = android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
         }
@@ -5469,8 +5515,12 @@ public class WebConsoleActivity extends Activity {
     @Override
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        // v7.49: 横竖屏切换后重算半屏布局（横屏左半屏 AI 窗 + 右半屏九键键盘）
+        // v7.50: 横竖屏切换后重算半屏布局（横屏左半屏 AI 窗 + 右半屏顶部工作台/下部九键）
         try { if (aiFloatShown) applyFloatingWindow(); } catch (Throwable ignored) {}
+        try {
+            ru.queuejw.lumetro.components.freeform.WorkbenchManager.Companion.getInstance()
+                    .refreshWorkbenchAppearance();
+        } catch (Throwable ignored) {}
     }
 
     @Override

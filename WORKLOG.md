@@ -1,5 +1,23 @@
 # 工作日志
 
+## 2026-12-24 23:20 · v7.50-landscape-left-ai-gesture-workbench-top-tabs（横屏左半屏 AI 窗 + 底部手势条 + 右半屏顶部工作台 + 标签点击修复）
+
+**用户反馈**：① 当前版本横屏 AI 窗仍居中显示，要在左半屏；② 横屏模式底部居中做一个上滑展开悬浮窗的手势条；③ 工作台适配横屏，放右半屏顶部；④ 横屏上方标签「全局/文件/新闻」点击无效。
+
+**诊断**：
+1. v7.49 横屏判定单一依赖 `getResources().getDisplayMetrics()`，且用 `Gravity.START` 定位；某些 ROM/浮层上下文下横屏分支不生效，退回 `BOTTOM|CENTER_HORIZONTAL` → AI 窗居中，顶部标签右半段落到右半屏窗口之下。
+2. `LandscapeWorkbenchOverlay` 用 `TYPE_ACCESSIBILITY_OVERLAY`（层级高于 AI 浮层 `TYPE_APPLICATION_OVERLAY`），且键盘/背景为右半屏全高，居中时压住 AI 窗右侧标签。
+3. 横屏底部手势条上滑只调用 `showAppList()`（展开九键），不呼出 AI 悬浮窗；`WorkbenchOverlay.show()` 横屏直接 `return`，横屏没有工作台。
+
+**改动（纯原生、零新依赖、零模型 token、红线未动）**：
+1. **强制左半屏 + 二次校准**（`WebConsoleActivity.java`）：新增 `isAiLandscape()` 多来源判定（浮层根真实宽高优先 → `Configuration.orientation` → DisplayMetrics）；横屏 `wPx = rootW/2`、`gravity = BOTTOM|LEFT`（绝对靠左，不受 RTL 影响）；`clampPanelToSafeTop()` 布局后同步强制 `gravity/width/bottomMargin/height` 与模糊窗；`aiFloatRoot` 点窗外判定与模糊窗统一走 `isAiLandscape()`；`onConfigurationChanged` 额外调用 `refreshWorkbenchAppearance()` 重建横屏工作台条。
+2. **底部居中手势条上滑展开悬浮窗 + 右半屏键盘避让工作台**（`LandscapeWorkbenchOverlay.kt`）：手势条保持 `BOTTOM|CENTER_HORIZONTAL`，上滑改调 `summonLandscapeFloat()`（`WebConsoleActivity.summonFloat(0)` 就地重挂，冷启动退回 `EXTRA_GOTO_SLOT=0`；再幂等展开右半屏键盘）；`showAppList()` 键盘与背景改为右半屏**工作台下方**（`BOTTOM|RIGHT`，`height = screenH - barH`，`barH = WorkbenchSettings.height`），严格 `[W/2, W]`，不再全高覆盖。
+3. **工作台横屏适配**（`WorkbenchOverlay.kt`）：`show()` 横屏不再 return，改为右半屏顶部 `barWidth = W/2`、`gravity = TOP|RIGHT`、高 `settings.height`，`createWorkbenchView(barWidth)`；`refreshAppSlots()` 槽宽按 `workbenchParams.width`；`configChangeReceiver` / `restoreWorkbenchOnScreenOn()` 横屏同时恢复工作台条与手势条；竖屏逻辑完全不变。
+
+**实证（几何不变量脚本 ALL PASS）**：2400×1080、density 2.75、barH=126px 下，AI 窗 `[0,1200]×[32,1048]`、工作台 `[1200,2400]×[0,126]`、键盘 `[1200,2400]×[126,1080]`，零重叠；4 个顶部 tab `x=[132,1200]` 全在左半屏 AI 窗内；底部手势条中心 `x=1200`。红线 3 文件包内=源码；dex「✦ 问 AI」0 处；javap 确认 `isAiLandscape`/`clampPanelToSafeTop`/`onConfigurationChanged`。
+
+**校验**：`assembleRelease` BUILD SUCCESSFUL（R8 + 既定 keystore）；versionCode 288 / `7.50-landscape-left-ai-gesture-workbench-top-tabs`；签名 SHA-256 前缀 `d1bb29c2`；190,405,222 字节 / MD5 `512a992a30de46cdba61c2de7e3fee51`；旧 v7.49 已清理，`/workspace` 只留 v7.50；分享卡 23:20 推送成功。
+
 ## 2026-12-24 22:21 · v7.49-legacy-height-migration-landscape-half-screen（迁移旧 100% 高度 + 横屏左右半屏适配）
 
 **用户反馈**：① 上版本设的窗口高度 100% 造成汉堡被遮挡，v7.48 更新后旧数据遗留依旧遮挡；② 横屏 AI 窗没适配，建议「右半屏键盘、左半屏窗口」。

@@ -185,9 +185,9 @@ class LandscapeWorkbenchOverlay(
                     stripDragging = true
                 }
                 if (stripDragging && dy > (SWIPE_UP_THRESHOLD_DP * context.resources.displayMetrics.density)) {
-                    // 上滑到达阈值：呼出九键面板，消费事件
+                    // v7.50: 上滑到达阈值：呼出 AI 悬浮窗（左半屏）+ 右半屏工作台键盘，消费事件
                     stripDragging = false
-                    showAppList()
+                    summonLandscapeFloat()
                     return true
                 }
                 return stripDragging
@@ -197,13 +197,34 @@ class LandscapeWorkbenchOverlay(
                 val dy = stripDownY - event.y
                 if (dy > (SWIPE_UP_THRESHOLD_DP * context.resources.displayMetrics.density)
                         && kotlin.math.abs(dy) > kotlin.math.abs(dx)) {
-                    showAppList()
+                    summonLandscapeFloat()
                 }
                 stripDragging = false
                 return true
             }
         }
         return false
+    }
+
+    /** v7.50: 横屏底部手势条上滑——优先就地重挂 AI 悬浮窗，冷启动再起 Activity，并展开右半屏键盘。 */
+    private fun summonLandscapeFloat() {
+        val summoned = try {
+            ru.queuejw.lumetro.web.WebConsoleActivity.summonFloat(0)
+        } catch (e: Exception) {
+            Log.w(TAG, "summonFloat unavailable, fallback cold start", e)
+            false
+        }
+        if (!summoned) {
+            try {
+                val intent = Intent(context, ru.queuejw.lumetro.web.WebConsoleActivity::class.java)
+                    .putExtra(ru.queuejw.lumetro.web.WebConsoleActivity.EXTRA_GOTO_SLOT, 0)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                context.startActivity(intent)
+            } catch (e: Exception) {
+                Log.e(TAG, "summon landscape float failed", e)
+            }
+        }
+        if (!isAppListShowing) showAppList()
     }
     
     fun hide() {
@@ -327,39 +348,37 @@ class LandscapeWorkbenchOverlay(
         }
         
         val windowType = getWindowType()
-        
-        // v7.49: 横屏右半屏键盘；背景遮罩只覆盖右半屏，避免拦截左半屏 AI 窗的点击
+
+        // v7.50: 右半屏顶部留给横屏工作台条，键盘与背景只占其下方；
+        // 严格限定在右半屏 [W/2, W]，绝不覆盖左半屏 AI 窗的顶部标签。
         val halfWidth = dm.widthPixels / 2
+        val barHeight = (WorkbenchSettings(context).height * dm.density).toInt()
+        val keyboardHeight = (dm.heightPixels - barHeight).coerceAtLeast(1)
+        val flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
         backgroundParamsRef = WindowManager.LayoutParams(
             halfWidth,
-            WindowManager.LayoutParams.MATCH_PARENT,
+            keyboardHeight,
             windowType,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            flags,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.END
+            gravity = Gravity.BOTTOM or Gravity.RIGHT
             x = 0
             y = 0
         }
 
-        val panelWidth = halfWidth
-        
         appListParams = WindowManager.LayoutParams(
-            panelWidth,
-            WindowManager.LayoutParams.MATCH_PARENT,
+            halfWidth,
+            keyboardHeight,
             windowType,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            flags,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL
+            gravity = Gravity.BOTTOM or Gravity.RIGHT
             x = 0
             y = 0
         }
