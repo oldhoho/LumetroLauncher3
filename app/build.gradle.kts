@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 279
-        versionName = "7.41-dailyhot-app-links-webview-reader"
+        versionCode = 280
+        versionName = "7.42-dailyhot-ask-ai-backup-notes-snapshot"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

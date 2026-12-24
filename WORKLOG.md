@@ -1,5 +1,26 @@
 # 工作日志
 
+## 2026-12-24 12:25 · v7.42-dailyhot-ask-ai-backup-notes-snapshot（新闻「问 AI」接入自有 AR 对话 + 剩余 DailyHot 全量移植）
+
+**用户诉求**：「我觉得它那个每条新闻下面有一个问 AI 那个功能不错，咱们把这个问 AI 集成到咱们的 AI 对话。就是点击文章 AR，把标题和链接信息这一类的东西直接发到 AR 对话框就行。然后其他除了你不推荐移植的，全部都一起移植吧。」
+
+**确认「AR 对话框」入口**：`WebConsoleActivity.sendToAiChat(String)` → `switchSlot(1)` + `window.__cxAIBtnSend(text)`（新建会话/填字/发送，不收 AI 浮层、不动 `codexd.py`/`index.html`）；`SlotPanels.SearchPanel` 通过 `host.sendToAiChat` 传给 `NewsTabController`。
+
+**改动（纯原生、零新依赖、零模型 token 改动）**：
+1. **问 AI 接入自有 AR 对话**：`NewsTabController.buildHotRow` 每条新闻下方新增「✦ 问 AI」按钮，点击直接以「请帮我分析这条新闻 + 标题/来源/排名/热度/日期/链接」调用 `sendToAiChat`；长按该按钮或长按菜单「✦ 问 AI（发给 AR 对话）」弹出自定义问题表单后同样发给自有 AI 对话；保留原「问豆包」入口。
+2. **加密 ZIP 备份**（`QuickSearchDailyHotBackup.kt`，对应 `backup/` 4 文件）：ZIP(`manifest.json` + `payload.json`/`payload.enc`) + AES-256-GCM / PBKDF2WithHmacSHA256(120000, 256bit, 16B salt, 12B IV)、50MB 解压上限；导出缓存/14 天快照/收藏含备注/感想含标签/关注词/设置，导入合并而非覆盖；`WebConsoleActivity.onActivityResult` 分发文件选择器结果（请求码 4103/4104/4105）。`android.util.Base64` 兼容 API 24。
+3. **收藏备注 + 收藏详情**：用户 JSON 收藏项增加 `note` 字段；「收藏」筛选点击行打开收藏详情表单（保存备注），长按菜单增「编辑收藏备注」，副标题展示备注。
+4. **感想自定义标签 + 标签筛选 + 随机回顾 + 导出 Markdown**：感想结构升级为 `{content,tags,title,url,source,date,heat,rank,updatedAt}` 并兼容旧纯字符串；`parseNoteTags` / `allNoteTags` / `noteEntries` / `buildNotesMarkdown`；「感想」顶部标签 chips、随机回顾、导出 MD。
+5. **每日 21:00 定时快照**（`QuickSearchDailyHotScheduler.kt` + `QuickSearchDailyHotSnapshotReceiver`，对应 `WorkScheduler`/`DailySnapshotWorker`）：复用 `SCHEDULE_EXACT_ALARM` + AlarmManager，BOOT_COMPLETED / MY_PACKAGE_REPLACED 重排；「关键词」面板底部集中设置（备份密码、导出/导入、定时快照开关）。
+6. **归一化热度排序 + 「只看关注」开关**（对应 `Ranking.kt`）：`maxHeatBySource` / `normalizedHeatScore` / `sortByNormalizedHeat`，「关注」与「只看关注」均按归一化热度降序；搜索扩展覆盖收藏备注、感想正文与标签。
+7. `AndroidManifest.xml` 注册快照 Receiver；`app/build.gradle.kts` versionCode 279→280。
+
+**逻辑实证（release 编译类 JVM 直调，ALL PASS）**：问 AI 默认上下文包含标题「国产AI芯片取得重大突破」与链接，自定义问题生效；归一化分数 100/50/0 且排序正确；收藏备注「重点关注国产替代」、感想标签 `[AI, 政策]`、Markdown 导出正确；下一次快照 `2026-12-24T21:00+08:00`；加密往返 true、错误密码拒绝、加密/明文 ZIP 导出导入均成功恢复备注与标签。
+
+**红线/校验**：`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 源码与包内一致；BUILD SUCCESSFUL（R8 + 既定 keystore），versionCode 280 / `7.42-dailyhot-ask-ai-backup-notes-snapshot`；签名 SHA-256 前缀 `d1bb29c2`；190,405,866 字节 / MD5 `d60812812880d699d80b2e68427e1810`；dex 复核「✦ 问 AI/发给 AI/导出备份/导入备份/随机回顾/导出 MD/只看关注/本地备份与迁移/每日 21:00 自动快照/DAILYHOT_SNAPSHOT/PBKDF2WithHmacSHA256/payload.enc」均入包。v7.41 已清理，`/workspace` 只留 v7.42；分享卡 12:26 已推送成功。
+
+---
+
 ## 2026-12-24 12:12 · v7.41-dailyhot-app-links-webview-reader（DailyHot 官方 App 跳转 + 内嵌 WebView 阅读器 + 问豆包）
 
 **用户诉求**：「将原项目的跳转逻辑和内嵌web浏览器也移植了」

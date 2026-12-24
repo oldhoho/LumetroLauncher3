@@ -1,11 +1,14 @@
 package ru.queuejw.lumetro.web;
 
+import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
@@ -22,14 +25,19 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.tk.quicksearch.QuickSearchDailyHot;
+import com.tk.quicksearch.QuickSearchDailyHotBackup;
 import com.tk.quicksearch.QuickSearchDailyHotLauncher;
+import com.tk.quicksearch.QuickSearchDailyHotScheduler;
 
+import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Random;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * v7.40: 「新闻」tab — 移植 DailyHot（HY-hyden/DailyHot）六大平台热榜。
@@ -55,34 +63,95 @@ public final class NewsTabController {
     };
     private static final String PREF_FILTER = "lumetro_news_filter";
 
+    /** 由 WebConsoleActivity.onActivityResult 分发文件选择结果。 */
+    public static final int REQ_BACKUP_EXPORT = 4103;
+    public static final int REQ_BACKUP_IMPORT = 4104;
+    public static final int REQ_NOTES_EXPORT = 4105;
+    private static NewsTabController lastInstance;
+
     private final Context c;
     private final LinearLayout chatList;
     private final TextView chatStatus;
     private final TextView clearBtn;
     private final EditText input;
     private final BooleanSupplier isActive;
+    private final Consumer<String> aiChatSender;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private String filter = "全部";
     private String query = "";
     private String historyDate = "";
+    private String noteTag = "";
+    private boolean onlyFollowed = false;
     private boolean loading = false;
     private QuickSearchDailyHot.Outcome outcome;
     private Runnable fetchTask;
 
     public NewsTabController(Context c, LinearLayout chatList, TextView chatStatus,
-                             TextView clearBtn, EditText input, BooleanSupplier isActive) {
+                             TextView clearBtn, EditText input, BooleanSupplier isActive,
+                             Consumer<String> aiChatSender) {
         this.c = c;
         this.chatList = chatList;
         this.chatStatus = chatStatus;
         this.clearBtn = clearBtn;
         this.input = input;
         this.isActive = isActive;
+        this.aiChatSender = aiChatSender;
+        lastInstance = this;
         try {
             String saved = c.getSharedPreferences(PREF_FILTER, Context.MODE_PRIVATE)
                     .getString("filter", "全部");
             filter = java.util.Arrays.asList(FILTERS).contains(saved) ? saved : "全部";
+            onlyFollowed = QuickSearchDailyHot.settings(c).optBoolean("onlyFollowed", false);
         } catch (Throwable ignored) {}
+    }
+
+    /** v7.42: 转发系统文件选择器结果（导出/导入加密备份、导出感想 Markdown）。 */
+    public static void onActivityResult(Context c, int requestCode, int resultCode, Intent data) {
+        NewsTabController self = lastInstance;
+        if (self == null || resultCode != Activity.RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        if (requestCode == REQ_BACKUP_EXPORT) {
+            new Thread(() -> {
+                boolean ok = false;
+                try (OutputStream os = c.getContentResolver().openOutputStream(uri, "wt")) {
+                    if (os != null) {
+                        QuickSearchDailyHotBackup.exportBackup(c, os,
+                                QuickSearchDailyHot.settings(c).optString("backupPassword", ""));
+                        ok = true;
+                    }
+                } catch (Throwable ignored) {}
+                final boolean done = ok;
+                self.ui.post(() -> self.toast(done ? "备份已导出" : "备份导出失败"));
+            }, "dailyhot-backup").start();
+        } else if (requestCode == REQ_BACKUP_IMPORT) {
+            new Thread(() -> {
+                QuickSearchDailyHotBackup.ImportResult r;
+                try {
+                    r = QuickSearchDailyHotBackup.importBackup(c, c.getContentResolver().openInputStream(uri),
+                            QuickSearchDailyHot.settings(c).optString("backupPassword", ""));
+                } catch (Throwable t) {
+                    r = new QuickSearchDailyHotBackup.ImportResult(false, "导入失败：" + t.getMessage());
+                }
+                final QuickSearchDailyHotBackup.ImportResult res = r;
+                self.ui.post(() -> {
+                    self.toast(res.getMessage());
+                    self.render();
+                });
+            }, "dailyhot-backup").start();
+        } else if (requestCode == REQ_NOTES_EXPORT) {
+            new Thread(() -> {
+                boolean ok = false;
+                try (OutputStream os = c.getContentResolver().openOutputStream(uri, "wt")) {
+                    if (os != null) {
+                        os.write(QuickSearchDailyHot.buildNotesMarkdown(c).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        ok = true;
+                    }
+                } catch (Throwable ignored) {}
+                final boolean done = ok;
+                self.ui.post(() -> self.toast(done ? "感想已导出为 Markdown" : "导出失败"));
+            }, "dailyhot-notes").start();
+        }
     }
 
     private static int dp(Context c, int v) {
@@ -122,6 +191,7 @@ public final class NewsTabController {
     public void activate() {
         if (chatStatus != null) chatStatus.setText("●  今日热榜 · 六源聚合");
         if (clearBtn != null) clearBtn.setText("刷新");
+        try { QuickSearchDailyHotScheduler.ensureScheduled(c); } catch (Throwable ignored) {}
         outcome = QuickSearchDailyHot.cached(c);
         render();
         if (outcome.getItems().isEmpty()
@@ -144,6 +214,8 @@ public final class NewsTabController {
             render();
             return true;
         }
+        if (!noteTag.isEmpty()) { noteTag = ""; render(); return true; }
+        if (onlyFollowed) { onlyFollowed = false; QuickSearchDailyHot.setSetting(c, "onlyFollowed", false); render(); return true; }
         if (!"全部".equals(filter) || !historyDate.isEmpty()) {
             setFilter("全部");
             return true;
@@ -154,6 +226,7 @@ public final class NewsTabController {
     private void setFilter(String f) {
         filter = f;
         historyDate = "";
+        noteTag = "";
         try {
             c.getSharedPreferences(PREF_FILTER, Context.MODE_PRIVATE)
                     .edit().putString("filter", f).apply();
@@ -249,6 +322,7 @@ public final class NewsTabController {
         if ("收藏".equals(filter)) {
             rows.addAll(QuickSearchDailyHot.favoriteItems(c));
         } else if ("感想".equals(filter)) {
+            chatList.addView(buildNoteToolbar());
             java.util.Set<String> noted = new java.util.HashSet<>(QuickSearchDailyHot.notedKeys(c));
             java.util.LinkedHashMap<String, QuickSearchDailyHot.HotItem> lookup = new java.util.LinkedHashMap<>();
             for (QuickSearchDailyHot.HotItem it : base) lookup.put(it.getKey(), it);
@@ -262,20 +336,51 @@ public final class NewsTabController {
                     }
                 }
             }
+            if (!noteTag.isEmpty()) {
+                List<QuickSearchDailyHot.HotItem> tagged = new ArrayList<>();
+                for (QuickSearchDailyHot.HotItem it : rows) {
+                    if (QuickSearchDailyHot.getNoteTags(c, it.getKey()).contains(noteTag)) tagged.add(it);
+                }
+                rows = tagged;
+            }
+            if (!q.isEmpty()) {
+                List<QuickSearchDailyHot.HotItem> hit = new ArrayList<>();
+                for (QuickSearchDailyHot.HotItem it : rows) {
+                    String body = QuickSearchDailyHot.getNote(c, it.getKey()).toLowerCase(Locale.ROOT);
+                    String tg = String.join(" ", QuickSearchDailyHot.getNoteTags(c, it.getKey())).toLowerCase(Locale.ROOT);
+                    if (it.getTitle().toLowerCase(Locale.ROOT).contains(q) || body.contains(q) || tg.contains(q)) hit.add(it);
+                }
+                rows = hit;
+            }
         } else {
             for (QuickSearchDailyHot.HotItem it : base) {
-                if ("关注".equals(filter) && !QuickSearchDailyHot.matchesFollow(it.getTitle(), keywords)) continue;
+                if (("关注".equals(filter) || onlyFollowed)
+                        && !QuickSearchDailyHot.matchesFollow(it.getTitle(), keywords)) continue;
                 rows.add(it);
             }
+            if ("关注".equals(filter) || onlyFollowed) {
+                rows = QuickSearchDailyHot.sortByNormalizedHeat(rows);
+            }
+            if (!q.isEmpty()) {
+                List<QuickSearchDailyHot.HotItem> filtered = new ArrayList<>();
+                for (QuickSearchDailyHot.HotItem it : rows) {
+                    if (it.getTitle().toLowerCase(Locale.ROOT).contains(q)
+                            || it.getSourceName().contains(q)
+                            || (it.getTags() != null && it.getTags().toLowerCase(Locale.ROOT).contains(q))
+                            || QuickSearchDailyHot.getFavoriteNote(c, it.getKey()).toLowerCase(Locale.ROOT).contains(q)
+                            || QuickSearchDailyHot.getNote(c, it.getKey()).toLowerCase(Locale.ROOT).contains(q)) filtered.add(it);
+                }
+                rows = filtered;
+            }
         }
-        if (!q.isEmpty()) {
-            List<QuickSearchDailyHot.HotItem> filtered = new ArrayList<>();
+        if ("收藏".equals(filter) && !q.isEmpty()) {
+            List<QuickSearchDailyHot.HotItem> hit = new ArrayList<>();
             for (QuickSearchDailyHot.HotItem it : rows) {
                 if (it.getTitle().toLowerCase(Locale.ROOT).contains(q)
                         || it.getSourceName().contains(q)
-                        || (it.getTags() != null && it.getTags().toLowerCase(Locale.ROOT).contains(q))) filtered.add(it);
+                        || QuickSearchDailyHot.getFavoriteNote(c, it.getKey()).toLowerCase(Locale.ROOT).contains(q)) hit.add(it);
             }
-            rows = filtered;
+            rows = hit;
         }
         if (rows.isEmpty()) {
             addEmpty("暂无热榜内容" + (q.isEmpty() ? "\n点右上角「刷新」抓取" : "（" + query + "）"));
@@ -361,10 +466,112 @@ public final class NewsTabController {
             chip.setOnClickListener(v -> setFilter(f));
             bar.addView(chip);
         }
+        // v7.42: 只看关注开关（对应上游 TodayScreen.toggleOnlyFollowed），开启后按归一化热度排序
+        if (!QuickSearchDailyHot.followKeywords(c).isEmpty() && !"关注".equals(filter)) {
+            TextView only = label(c, onlyFollowed ? "✓只看关注" : "只看关注", 11,
+                    onlyFollowed ? 0xFFFFFFFF : C_SUB);
+            only.setGravity(Gravity.CENTER);
+            only.setSingleLine(true);
+            only.setPadding(dp(c, 9), dp(c, 5), dp(c, 9), dp(c, 5));
+            only.setBackground(cardBg(onlyFollowed ? 0xFF3D7A5E : C_CARD, 7));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = dp(c, 6);
+            only.setLayoutParams(lp);
+            only.setOnClickListener(v -> {
+                onlyFollowed = !onlyFollowed;
+                QuickSearchDailyHot.setSetting(c, "onlyFollowed", onlyFollowed);
+                render();
+            });
+            bar.addView(only);
+        }
         HorizontalScrollView hs = new HorizontalScrollView(c);
         hs.setHorizontalScrollBarEnabled(false);
         hs.addView(bar);
         return hs;
+    }
+
+    /** v7.42: 感想标签筛选条 + 随机回顾 + 导出 Markdown（对应 NotesScreen）。 */
+    private View buildNoteToolbar() {
+        LinearLayout box = new LinearLayout(c);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(c, 6), dp(c, 4), dp(c, 6), dp(c, 2));
+        LinearLayout top = new LinearLayout(c);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView stat = label(c, "感想 " + QuickSearchDailyHot.notedKeys(c).size() + " 条", 10, C_SUB);
+        top.addView(stat, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView random = label(c, "随机回顾", 10, 0xFF9DB4FF);
+        random.setPadding(dp(c, 8), dp(c, 3), dp(c, 8), dp(c, 3));
+        random.setOnClickListener(v -> {
+            List<QuickSearchDailyHot.NoteRecord> all = QuickSearchDailyHot.noteEntries(c);
+            if (all.isEmpty()) { toast("还没有感想"); return; }
+            QuickSearchDailyHot.NoteRecord pick = all.get(new Random().nextInt(all.size()));
+            toast("随机回顾：" + pick.getTitle());
+            showNoteDialog(findHotItem(pick.getKey(), all));
+        });
+        top.addView(random);
+        TextView export = label(c, "导出 MD", 10, 0xFF9DB4FF);
+        export.setPadding(dp(c, 8), dp(c, 3), dp(c, 2), dp(c, 3));
+        export.setOnClickListener(v -> {
+            if (QuickSearchDailyHot.noteEntries(c).isEmpty()) { toast("还没有感想可导出"); return; }
+            try {
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("text/markdown");
+                i.putExtra(Intent.EXTRA_TITLE, "DailyHot-notes.md");
+                ((Activity) c).startActivityForResult(i, REQ_NOTES_EXPORT);
+            } catch (Throwable t) { toast("无法打开保存对话框"); }
+        });
+        top.addView(export);
+        box.addView(top);
+        List<String> tags = QuickSearchDailyHot.allNoteTags(c);
+        if (!tags.isEmpty()) {
+            LinearLayout row = new LinearLayout(c);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            HorizontalScrollView hs = new HorizontalScrollView(c);
+            hs.setHorizontalScrollBarEnabled(false);
+            TextView allTag = label(c, "全部标签", 10, noteTag.isEmpty() ? 0xFFFFFFFF : C_SUB);
+            allTag.setPadding(dp(c, 7), dp(c, 3), dp(c, 7), dp(c, 3));
+            allTag.setBackground(cardBg(noteTag.isEmpty() ? C_ACCENT : C_CARD, 6));
+            allTag.setOnClickListener(v -> { noteTag = ""; render(); });
+            row.addView(allTag);
+            for (final String t : tags) {
+                TextView chip = label(c, "#" + t, 10, t.equals(noteTag) ? 0xFFFFFFFF : C_SUB);
+                chip.setPadding(dp(c, 7), dp(c, 3), dp(c, 7), dp(c, 3));
+                chip.setBackground(cardBg(t.equals(noteTag) ? C_ACCENT : C_CARD, 6));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.leftMargin = dp(c, 4);
+                chip.setLayoutParams(lp);
+                chip.setOnClickListener(v -> { noteTag = t.equals(noteTag) ? "" : t; render(); });
+                row.addView(chip);
+            }
+            hs.addView(row);
+            box.addView(hs);
+        }
+        return box;
+    }
+
+    /** 从当前数据/快照/收藏中找到指定 key 的条目，供随机回顾编辑。 */
+    private QuickSearchDailyHot.HotItem findHotItem(String key, List<QuickSearchDailyHot.NoteRecord> notes) {
+        if (outcome != null) {
+            for (QuickSearchDailyHot.HotItem it : outcome.getItems()) if (it.getKey().equals(key)) return it;
+        }
+        for (QuickSearchDailyHot.HotItem it : QuickSearchDailyHot.favoriteItems(c)) {
+            if (it.getKey().equals(key)) return it;
+        }
+        for (String d : QuickSearchDailyHot.historyDates(c)) {
+            for (QuickSearchDailyHot.HotItem it : QuickSearchDailyHot.historyItems(c, d)) {
+                if (it.getKey().equals(key)) return it;
+            }
+        }
+        for (QuickSearchDailyHot.NoteRecord n : notes) {
+            if (n.getKey().equals(key)) return new QuickSearchDailyHot.HotItem(
+                    n.getSource().isEmpty() ? "weibo" : n.getSource(), 0, n.getTitle(), 0L,
+                    n.getUrl(), n.getDate(), n.getUpdatedAt(), false, "");
+        }
+        return null;
     }
 
     private View buildStatusRow() {
@@ -435,18 +642,56 @@ public final class NewsTabController {
         if (it.getEntertainment()) sub.append(" · 娱乐");
         if (fav) sub.append(" · 已收藏");
         if (!note.isEmpty()) sub.append(" · 有感想");
+        String favNote = QuickSearchDailyHot.getFavoriteNote(c, it.getKey());
+        if (!favNote.isEmpty()) sub.append(" · 备注：").append(favNote);
         TextView s = label(c, sub.toString(), 10, C_SUB);
         s.setSingleLine(true);
         s.setEllipsize(TextUtils.TruncateAt.END);
         text.addView(s);
+
+        // v7.42: 每条新闻下方「问 AI」——点击直接把标题/来源/热度/链接发到自有 AR 对话
+        TextView askAi = label(c, "✦ 问 AI", 10, 0xFF9DB4FF);
+        askAi.setPadding(dp(c, 0), dp(c, 4), dp(c, 6), dp(c, 0));
+        askAi.setOnClickListener(v -> sendToAiChat(it, null));
+        askAi.setOnLongClickListener(v -> { showAskAiDialog(it); return true; });
+        LinearLayout actionRow = new LinearLayout(c);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.addView(askAi);
+        text.addView(actionRow);
+
         row.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView arrow = label(c, "›", 16, C_SUB);
         arrow.setPadding(dp(c, 4), 0, 0, 0);
         row.addView(arrow);
 
-        row.setOnClickListener(v -> openItem(it));
+        row.setOnClickListener(v -> {
+            if ("收藏".equals(filter)) showFavoriteDetail(it);
+            else openItem(it);
+        });
         row.setOnLongClickListener(v -> onItemLongClick(it));
         return row;
+    }
+
+    /** 组装发给自有 AI 对话的上下文（标题/来源/热榜/日期/链接 + 可选提问）。 */
+    private String buildAiContext(QuickSearchDailyHot.HotItem it, String question) {
+        StringBuilder sb = new StringBuilder();
+        String q = question == null || question.trim().isEmpty() ? "请帮我分析这条新闻" : question.trim();
+        sb.append(q).append("\n\n");
+        sb.append("标题：").append(it.getTitle()).append("\n");
+        sb.append("来源：").append(it.getSourceName()).append(" · 排名 ").append(it.getRank());
+        String heat = QuickSearchDailyHot.formatHeat(it.getHeat());
+        if (!heat.isEmpty()) sb.append(" · 热度 ").append(heat);
+        sb.append("\n日期：").append(it.getDate()).append("\n");
+        sb.append("链接：").append(it.getUrl());
+        return sb.toString();
+    }
+
+    private void sendToAiChat(QuickSearchDailyHot.HotItem it, String question) {
+        if (aiChatSender == null) { toast("AI 对话通道未就绪"); return; }
+        try {
+            aiChatSender.accept(buildAiContext(it, question));
+            toast("已发到 AI 对话");
+        } catch (Throwable t) { toast("发送失败：" + t.getMessage()); }
     }
 
     private View buildClusterRow(final QuickSearchDailyHot.Cluster cl) {
@@ -533,6 +778,64 @@ public final class NewsTabController {
         add.setLayoutParams(lp);
         add.setOnClickListener(v -> showKeywordDialog());
         box.addView(add);
+
+        // v7.42: 设置页集中管理（对应 SettingsScreen）——备份与迁移 + 每日定时快照
+        TextView sep = label(c, "本地备份与迁移", 13, C_TEXT);
+        sep.setPadding(dp(c, 4), dp(c, 14), dp(c, 4), dp(c, 4));
+        box.addView(sep);
+        TextView desc = label(c, "备份含历史榜单、收藏与备注、感想与标签、关注关键词；仅存本机，可选密码加密。", 10, C_SUB);
+        desc.setPadding(dp(c, 4), 0, dp(c, 4), dp(c, 8));
+        box.addView(desc);
+
+        EditText pwd = formField("备份密码（可选，留空不加密）", 1,
+                QuickSearchDailyHot.settings(c).optString("backupPassword", ""));
+        pwd.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pwd.setOnFocusChangeListener((v, hasFocus) -> {
+            if (!hasFocus) QuickSearchDailyHot.setSetting(c, "backupPassword", pwd.getText().toString());
+        });
+        box.addView(pwd);
+
+        LinearLayout btns = new LinearLayout(c);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        TextView exp = formButton("导出备份", C_ACCENT, 0xFFFFFFFF, () -> {
+            QuickSearchDailyHot.setSetting(c, "backupPassword", pwd.getText().toString());
+            try {
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("application/zip");
+                i.putExtra(Intent.EXTRA_TITLE, "DailyHot-backup-" + QuickSearchDailyHot.todayInChina() + ".zip");
+                ((Activity) c).startActivityForResult(i, REQ_BACKUP_EXPORT);
+            } catch (Throwable t) { toast("无法打开保存对话框"); }
+        });
+        TextView imp = formButton("导入备份", C_ELEVATED, C_TEXT, () -> {
+            QuickSearchDailyHot.setSetting(c, "backupPassword", pwd.getText().toString());
+            try {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("*/*");
+                ((Activity) c).startActivityForResult(i, REQ_BACKUP_IMPORT);
+            } catch (Throwable t) { toast("无法打开文件选择器"); }
+        });
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        btns.addView(exp, bp);
+        LinearLayout.LayoutParams bp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        bp2.leftMargin = dp(c, 8);
+        btns.addView(imp, bp2);
+        box.addView(btns);
+
+        final boolean snapOn = QuickSearchDailyHot.dailySnapshotEnabled(c);
+        TextView snap = label(c, snapOn ? "✓ 每日 21:00 自动快照：已开启" : "每日 21:00 自动快照：已关闭", 11,
+                snapOn ? C_OK : C_SUB);
+        snap.setPadding(dp(c, 4), dp(c, 12), dp(c, 4), dp(c, 4));
+        snap.setOnClickListener(v -> {
+            boolean next = !QuickSearchDailyHot.dailySnapshotEnabled(c);
+            QuickSearchDailyHot.setSetting(c, "dailySnapshot", next);
+            if (next) QuickSearchDailyHotScheduler.ensureScheduled(c);
+            else QuickSearchDailyHotScheduler.cancel(c);
+            toast(next ? "已开启每日 21:00 自动快照" : "已关闭定时快照");
+            render();
+        });
+        box.addView(snap);
         return box;
     }
 
@@ -557,6 +860,8 @@ public final class NewsTabController {
             try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
             if (!QuickSearchDailyHotLauncher.openBrowser(c, it.getUrl())) toast("无法打开浏览器");
         });
+        items.add("✦ 问 AI（发给 AR 对话）");
+        handlers.add(() -> showAskAiDialog(it));
         items.add("问豆包");
         handlers.add(() -> showAskDoubaoDialog(it));
         items.add(fav ? "取消收藏" : "收藏");
@@ -565,6 +870,10 @@ public final class NewsTabController {
             toast(now ? "已收藏" : "已取消收藏");
             render();
         });
+        if (fav) {
+            items.add("编辑收藏备注");
+            handlers.add(() -> showFavoriteDetail(it));
+        }
         items.add(note.isEmpty() ? "写感想" : "编辑感想");
         handlers.add(() -> showNoteDialog(it));
         items.add("复制标题");
@@ -655,15 +964,54 @@ public final class NewsTabController {
     }
 
     private void showNoteDialog(final QuickSearchDailyHot.HotItem it) {
-        EditText et = formField("写下这条新闻的感想…", 4, QuickSearchDailyHot.getNote(c, it.getKey()));
+        if (it == null) return;
+        String k = it.getKey();
+        EditText et = formField("写下这条新闻的感想…", 4, QuickSearchDailyHot.getNote(c, k));
+        EditText tags = formField("标签（逗号或空格分隔，如：AI,政策）", 1,
+                String.join("，", QuickSearchDailyHot.getNoteTags(c, k)));
         LinearLayout form = new LinearLayout(c);
         form.setOrientation(LinearLayout.VERTICAL);
         form.addView(et);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp.topMargin = dp(c, 8);
+        form.addView(tags, tp);
         showFormDialog("新闻感想", it.getTitle(), form, () -> {
-            QuickSearchDailyHot.saveNote(c, it.getKey(), et.getText().toString());
+            QuickSearchDailyHot.saveNoteWithTags(c, it, et.getText().toString(), tags.getText().toString());
             toast("感想已保存");
             render();
         });
+    }
+
+    /** v7.42: 收藏详情 + 备注编辑（对应 FavoriteDetailScreen）。 */
+    private void showFavoriteDetail(final QuickSearchDailyHot.HotItem it) {
+        if (it == null) return;
+        String k = it.getKey();
+        String heat = QuickSearchDailyHot.formatHeat(it.getHeat());
+        String sub = it.getSourceName() + " · 排名 " + it.getRank()
+                + (heat.isEmpty() ? "" : " · 热度 " + heat) + " · " + it.getDate();
+        EditText et = formField("给这条收藏写备注…", 4, QuickSearchDailyHot.getFavoriteNote(c, k));
+        LinearLayout form = new LinearLayout(c);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.addView(et);
+        showFormDialog("收藏详情", sub + "\n" + it.getTitle(), form, "保存备注", () -> {
+            QuickSearchDailyHot.saveFavoriteNote(c, it, et.getText().toString());
+            toast("备注已保存");
+            render();
+        });
+    }
+
+    /** v7.42: 把标题/来源/热度/链接连同自定义问题直接发到自有 AI 对话（AR 对话框）。 */
+    private void showAskAiDialog(final QuickSearchDailyHot.HotItem it) {
+        EditText et = formField("你想问什么？（留空则默认请 AI 分析这条新闻）", 3, "");
+        LinearLayout form = new LinearLayout(c);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.addView(et);
+        TextView tip = label(c, "发送时自动附上标题、来源、榜单热度、日期与链接", 10, C_SUB);
+        tip.setPadding(dp(c, 2), dp(c, 6), dp(c, 2), 0);
+        form.addView(tip);
+        showFormDialog("✦ 问 AI", it.getTitle(), form, "发给 AI", () ->
+                sendToAiChat(it, et.getText().toString()));
     }
 
     private void showKeywordDialog() {

@@ -2671,6 +2671,12 @@ public class WebConsoleActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == NewsTabController.REQ_BACKUP_EXPORT
+                || requestCode == NewsTabController.REQ_BACKUP_IMPORT
+                || requestCode == NewsTabController.REQ_NOTES_EXPORT) {
+            NewsTabController.onActivityResult(this, requestCode, resultCode, data);
+            return;
+        }
         if (requestCode == REQ_STYLE_IMAGE) {
             final String key = pendingStyleImageKey;
             pendingStyleImageKey = null;

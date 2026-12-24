@@ -317,6 +317,17 @@
                 <action android:name="android.intent.action.USER_PRESENT" />
             </intent-filter>
         </receiver>
+
+        <!-- v7.42: 每日 21:00 热榜快照（移植 DailyHot WorkScheduler / DailySnapshotWorker） -->
+        <receiver
+            android:name="com.tk.quicksearch.QuickSearchDailyHotSnapshotReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.tk.quicksearch.DAILYHOT_SNAPSHOT" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

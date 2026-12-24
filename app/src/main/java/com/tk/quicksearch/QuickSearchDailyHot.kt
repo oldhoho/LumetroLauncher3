@@ -470,7 +470,9 @@ object QuickSearchDailyHot {
         return if (favs.has(k)) {
             favs.remove(k); saveUser(context, o); false
         } else {
-            favs.put(k, itemJson(item)); saveUser(context, o); true
+            val entry = itemJson(item)
+            entry.put("favoriteAt", System.currentTimeMillis())
+            favs.put(k, entry); saveUser(context, o); true
         }
     }
 
@@ -483,28 +485,151 @@ object QuickSearchDailyHot {
         return out.sortedByDescending { it.fetchedAt }
     }
 
+    /** v7.42: 收藏备注（对应上游 FavoriteEntity.note）。旧版纯 itemJson 无 note 时返回空串。 */
     @JvmStatic
-    fun getNote(context: Context, key: String): String =
-        userJson(context).optJSONObject("notes")?.optString(key, "") ?: ""
+    fun getFavoriteNote(context: Context, key: String): String =
+        userJson(context).optJSONObject("favorites")?.optJSONObject(key)?.optString("note", "") ?: ""
+
+    @JvmStatic
+    fun saveFavoriteNote(context: Context, item: HotItem, note: String) {
+        val o = userJson(context)
+        val favs = o.optJSONObject("favorites") ?: JSONObject().also { o.put("favorites", it) }
+        val k = item.key
+        val entry = favs.optJSONObject(k) ?: itemJson(item).also { favs.put(k, it) }
+        val text = note.trim()
+        if (text.isEmpty()) entry.remove("note") else entry.put("note", text)
+        saveUser(context, o)
+    }
+
+    @JvmStatic
+    fun getNote(context: Context, key: String): String {
+        val v = userJson(context).optJSONObject("notes")?.opt(key) ?: return ""
+        return if (v is JSONObject) v.optString("content", "") else v.toString()
+    }
+
+    private fun noteEntry(context: Context, key: String, item: HotItem? = null): JSONObject? {
+        val o = userJson(context)
+        val notes = o.optJSONObject("notes") ?: JSONObject().also { o.put("notes", it) }
+        val cur = notes.opt(key)
+        if (cur is JSONObject) return cur
+        val obj = JSONObject()
+        if (cur != null) obj.put("content", cur.toString())
+        item?.let {
+            obj.put("title", it.title); obj.put("url", it.url); obj.put("source", it.source)
+            obj.put("date", it.date); obj.put("heat", it.heat); obj.put("rank", it.rank)
+        }
+        return obj
+    }
 
     @JvmStatic
     fun saveNote(context: Context, key: String, text: String) {
         val o = userJson(context)
         val notes = o.optJSONObject("notes") ?: JSONObject().also { o.put("notes", it) }
-        if (text.trim().isEmpty()) notes.remove(key) else notes.put(key, text.trim())
+        if (text.trim().isEmpty()) {
+            notes.remove(key)
+        } else {
+            val entry = noteEntry(context, key)
+            entry?.put("content", text.trim())
+            entry?.put("updatedAt", System.currentTimeMillis())
+            notes.put(key, entry ?: JSONObject().put("content", text.trim())
+                .put("updatedAt", System.currentTimeMillis()))
+        }
         saveUser(context, o)
+    }
+
+    /** v7.42: 感想 + 用户自定义标签（'|' 分隔，对应上游 NewsNoteEntity.tags / NotesFormat）。 */
+    @JvmStatic
+    fun saveNoteWithTags(context: Context, item: HotItem, text: String, tags: String) {
+        val o = userJson(context)
+        val notes = o.optJSONObject("notes") ?: JSONObject().also { o.put("notes", it) }
+        val k = item.key
+        if (text.trim().isEmpty()) {
+            notes.remove(k)
+        } else {
+            val entry = noteEntry(context, k, item) ?: JSONObject()
+            entry.put("content", text.trim())
+            entry.put("title", item.title); entry.put("url", item.url)
+            entry.put("source", item.source); entry.put("date", item.date)
+            entry.put("heat", item.heat); entry.put("rank", item.rank)
+            entry.put("updatedAt", System.currentTimeMillis())
+            val parsed = parseNoteTags(tags)
+            if (parsed.isEmpty()) entry.remove("tags") else entry.put("tags", parsed.joinToString("|"))
+            notes.put(k, entry)
+        }
+        saveUser(context, o)
+    }
+
+    @JvmStatic
+    fun parseNoteTags(value: String?): List<String> =
+        (value ?: "").split('|', ',', '，', '、', ' ').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+    @JvmStatic
+    fun getNoteTags(context: Context, key: String): List<String> {
+        val v = userJson(context).optJSONObject("notes")?.opt(key) ?: return emptyList()
+        return if (v is JSONObject) parseNoteTags(v.optString("tags", "")) else emptyList()
+    }
+
+    @JvmStatic
+    fun allNoteTags(context: Context): List<String> {
+        val notes = userJson(context).optJSONObject("notes") ?: return emptyList()
+        val out = LinkedHashSet<String>()
+        val keys = notes.keys()
+        while (keys.hasNext()) {
+            val v = notes.opt(keys.next())
+            if (v is JSONObject) out.addAll(parseNoteTags(v.optString("tags", "")))
+        }
+        return out.sorted()
+    }
+
+    /** 供笔记按标签筛选：返回带自定义标签的感想条目 key -> content。 */
+    @JvmStatic
+    fun noteEntries(context: Context): List<NoteRecord> {
+        val notes = userJson(context).optJSONObject("notes") ?: return emptyList()
+        val out = ArrayList<NoteRecord>()
+        val keys = notes.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = notes.opt(k) ?: continue
+            if (v is JSONObject) {
+                out.add(NoteRecord(k, v.optString("title", k), v.optString("url", ""),
+                    v.optString("source", ""), v.optString("date", ""),
+                    v.optString("content", ""), parseNoteTags(v.optString("tags", "")),
+                    v.optLong("updatedAt", 0L)))
+            } else {
+                out.add(NoteRecord(k, k, "", "", "", v.toString(), emptyList(), 0L))
+            }
+        }
+        return out.sortedByDescending { it.updatedAt }
+    }
+
+    data class NoteRecord(
+        val key: String, val title: String, val url: String, val source: String,
+        val date: String, val content: String, val tags: List<String>, val updatedAt: Long,
+    )
+
+    /** 对应上游 buildNotesMarkdown：导出全部感想为 Markdown。 */
+    @JvmStatic
+    fun buildNotesMarkdown(context: Context): String = buildString {
+        appendLine("# DailyHot 我的笔记")
+        appendLine()
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT)
+        for (n in noteEntries(context)) {
+            appendLine("## ${n.title}")
+            appendLine()
+            if (n.source.isNotEmpty()) appendLine("- 来源：${sourceDisplayName(n.source)}")
+            if (n.updatedAt > 0L) appendLine("- 更新时间：${fmt.format(Date(n.updatedAt))}")
+            if (n.tags.isNotEmpty()) appendLine("- 标签：${n.tags.joinToString("、")}")
+            if (n.url.isNotEmpty()) appendLine("- 原文：${n.url}")
+            appendLine()
+            appendLine(n.content)
+            appendLine()
+        }
     }
 
     @JvmStatic
     fun notedItems(context: Context): List<Pair<String, String>> {
         // Java 侧用 notedKeys / getNote 访问；此重载供 Kotlin 使用
-        val notes = userJson(context).optJSONObject("notes") ?: return emptyList()
-        val out = ArrayList<Pair<String, String>>()
-        val keys = notes.keys()
-        while (keys.hasNext()) {
-            val k = keys.next(); out.add(k to notes.optString(k, ""))
-        }
-        return out
+        return noteEntries(context).map { it.key to it.content }
     }
 
     @JvmStatic
@@ -513,6 +638,112 @@ object QuickSearchDailyHot {
         val out = ArrayList<String>()
         val keys = notes.keys()
         while (keys.hasNext()) out.add(keys.next())
+        return out
+    }
+
+    // ==================== 设置 / 快照开关 ====================
+
+    @JvmStatic
+    fun settings(context: Context): JSONObject =
+        userJson(context).optJSONObject("settings") ?: JSONObject()
+
+    @JvmStatic
+    fun setSetting(context: Context, key: String, value: Any?) {
+        val o = userJson(context)
+        val s = o.optJSONObject("settings") ?: JSONObject().also { o.put("settings", it) }
+        if (value == null) s.remove(key) else s.put(key, value)
+        saveUser(context, o)
+    }
+
+    @JvmStatic
+    fun dailySnapshotEnabled(context: Context): Boolean =
+        settings(context).optBoolean("dailySnapshot", true)
+
+    // ==================== 数据导入导出（供加密 ZIP 备份） ====================
+
+    @JvmStatic
+    fun exportPayload(context: Context): JSONObject {
+        val o = JSONObject()
+        o.put("schemaVersion", 2)
+        o.put("createdAt", System.currentTimeMillis())
+        o.put("cache", context.getSharedPreferences(PREF_CACHE, Context.MODE_PRIVATE).getString("data", null) ?: "")
+        val snaps = JSONObject()
+        for (d in historyDates(context)) {
+            val raw = context.getSharedPreferences("${PREF_SNAP}_$d", Context.MODE_PRIVATE)
+                .getString("data", null)
+            if (raw != null) snaps.put(d, raw)
+        }
+        o.put("snapshots", snaps)
+        o.put("user", userJson(context).toString())
+        return o
+    }
+
+    @JvmStatic
+    fun importPayload(context: Context, payload: JSONObject): Int {
+        val cache = payload.optString("cache", "")
+        if (cache.isNotEmpty()) {
+            context.getSharedPreferences(PREF_CACHE, Context.MODE_PRIVATE)
+                .edit().putString("data", cache).apply()
+        }
+        val snaps = payload.optJSONObject("snapshots")
+        val dates = LinkedHashSet<String>()
+        if (snaps != null) {
+            val keys = snaps.keys()
+            while (keys.hasNext()) {
+                val d = keys.next()
+                val raw = snaps.optString(d, "")
+                if (raw.isNotEmpty() && d.matches(Regex("\\d{4}-\\d{2}-\\d{2}"))) {
+                    context.getSharedPreferences("${PREF_SNAP}_$d", Context.MODE_PRIVATE)
+                        .edit().putString("data", raw).apply()
+                    dates.add(d)
+                }
+            }
+        }
+        if (dates.isNotEmpty()) {
+            val keep = dates.sortedDescending().take(MAX_SNAPSHOT_DAYS)
+            for (old in dates.sortedDescending().drop(MAX_SNAPSHOT_DAYS)) {
+                context.getSharedPreferences("${PREF_SNAP}_$old", Context.MODE_PRIVATE).edit().clear().apply()
+            }
+            context.getSharedPreferences(PREF_DATES, Context.MODE_PRIVATE)
+                .edit().putStringSet("dates", keep.toSet()).apply()
+        }
+        val user = payload.optString("user", "")
+        if (user.isNotEmpty()) {
+            // 合并：备份数据补齐当前缺失项，不覆盖本机已有的收藏/感想（保住现有数据）
+            val cur = userJson(context)
+            val inc = try { JSONObject(user) } catch (t: Throwable) { JSONObject() }
+            for (section in arrayOf("favorites", "notes")) {
+                val target = cur.optJSONObject(section) ?: JSONObject().also { cur.put(section, it) }
+                val incoming = inc.optJSONObject(section)
+                if (incoming != null) {
+                    val ks = incoming.keys()
+                    while (ks.hasNext()) {
+                        val k = ks.next()
+                        if (!target.has(k)) target.put(k, incoming.opt(k))
+                    }
+                }
+            }
+            val kws = LinkedHashSet(followKeywords(context))
+            kws.addAll(followKeywordsFrom(inc))
+            val arr = JSONArray(); kws.forEach { arr.put(it) }; cur.put("keywords", arr)
+            val s = cur.optJSONObject("settings") ?: JSONObject().also { cur.put("settings", it) }
+            val incS = inc.optJSONObject("settings")
+            if (incS != null) {
+                val sk = incS.keys()
+                while (sk.hasNext()) { val k = sk.next(); if (!s.has(k)) s.put(k, incS.opt(k)) }
+            }
+            saveUser(context, cur)
+        }
+        return dates.size
+    }
+
+    private fun followKeywordsFrom(o: JSONObject): List<String> {
+        val arr = o.optJSONArray("keywords") ?: return emptyList()
+        val out = ArrayList<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i).trim()
+            if (s.isNotEmpty()) out.add(s)
+        }
         return out
     }
 
@@ -605,6 +836,32 @@ object QuickSearchDailyHot {
         val merged = if (anySuccess) Outcome(items, statuses, now, false) else old
         if (anySuccess) saveCache(context, merged)
         return merged
+    }
+
+    // ==================== 归一化热度排序（移植 Ranking.kt） ====================
+
+    /** 各源内热度归一化到 0–100，解决微博千万级与澎湃无 heat 混排失真。 */
+    @JvmStatic
+    fun normalizedHeatScore(item: HotItem, maxHeatBySource: Map<String, Long>): Int {
+        val max = maxHeatBySource[item.source] ?: 0L
+        return if (max <= 0L || item.heat <= 0L) 0 else ((item.heat * 100.0) / max).toInt().coerceIn(0, 100)
+    }
+
+    @JvmStatic
+    fun maxHeatBySource(items: List<HotItem>): Map<String, Long> =
+        items.groupBy { it.source }.mapValues { (_, list) -> list.maxOfOrNull { it.heat } ?: 0L }
+
+    /** 对应上游 sortByNormalizedHeat：归一化分数 → 原始热度 → 源顺序 → 名次。 */
+    @JvmStatic
+    fun sortByNormalizedHeat(items: List<HotItem>): List<HotItem> {
+        val maxima = maxHeatBySource(items)
+        val order = SOURCE_KEYS.toList()
+        return items.sortedWith(
+            compareByDescending<HotItem> { normalizedHeatScore(it, maxima) }
+                .thenByDescending { it.heat }
+                .thenBy { order.indexOf(it.source).let { i -> if (i < 0) 99 else i } }
+                .thenBy { it.rank }
+        )
     }
 
     // ==================== 跨平台热点聚合（移植 CrossPlatformClusterer） ====================

@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-24 12:12**，当前版本 **v7.41-dailyhot-app-links-webview-reader / versionCode 279**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40–v7.41 移植 DailyHot 到「新闻」tab（含官方 App 跳转与内嵌 WebView 阅读器）**，当前交付 v7.41；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.41 本地已提交待推送。
+> 最后更新：**2026-12-24 12:25**，当前版本 **v7.42-dailyhot-ask-ai-backup-notes-snapshot / versionCode 280**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40–v7.42 移植 DailyHot 到「新闻」tab（含官方 App 跳转、内嵌 WebView 阅读器、问 AI 接入自有 AR 对话、备份/笔记/定时快照全量）**，当前交付 v7.42；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.42 本地已提交待推送。
 
 ---
 
@@ -11,18 +11,26 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.41，已构建）
+### 当前交付状态（v7.42，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.41-dailyhot-app-links-webview-reader.apk` |
-| 大小 / MD5 | 190,394,842 字节 / `06120b0c572194a7acc3b13d8763bc62` |
-| 版本 | versionCode 279 / `7.41-dailyhot-app-links-webview-reader` |
+| APK | `/workspace/Lumetro-v7.42-dailyhot-ask-ai-backup-notes-snapshot.apk` |
+| 大小 / MD5 | 190,405,866 字节 / `d60812812880d699d80b2e68427e1810` |
+| 版本 | versionCode 280 / `7.42-dailyhot-ask-ai-backup-notes-snapshot` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | v7.41 12:13 `-32603 user cancelled`，已用文件卡片兜底；v7.40 12:04 已推送成功；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
-| 旧包 | v7.40 及更早 `/workspace/*.apk` 已归档清理，只留 v7.41 |
-| WORKLOG | 已记录到 v7.41 |
+| 分享卡 | v7.42 12:26 已推送成功；v7.41 12:13 `-32603 user cancelled`，已用文件卡片兜底；v7.40 12:04 已推送成功；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
+| 旧包 | v7.41 及更早 `/workspace/*.apk` 已归档清理，只留 v7.42 |
+| WORKLOG | 已记录到 v7.42 |
+
+### v7.42 关键实现要点
+- **问 AI 接入自有 AR 对话**：`NewsTabController` 新增 `Consumer<String> aiChatSender`（`SlotPanels` 传 `host.sendToAiChat` → `WebConsoleActivity.sendToAiChat` → `switchSlot(1)` + `window.__cxAIBtnSend`，不收浮层、不动红线）。每条新闻下方「✦ 问 AI」点击直接发送「标题/来源/排名/热度/日期/链接」，长按或菜单「✦ 问 AI（发给 AR 对话）」可带自定义问题；保留原「问豆包」。
+- **加密 ZIP 备份**：`QuickSearchDailyHotBackup.kt` 移植 `BackupArchive`/`BackupCrypto`（AES-256-GCM + PBKDF2 120000、50MB 上限、manifest schemaVersion=1），导出/导入缓存/14 天快照/收藏含备注/感想含标签/关注词/设置，导入合并不覆盖；通过 `WebConsoleActivity.onActivityResult` 分发文件选择器（4103/4104/4105）。
+- **收藏备注与详情**：收藏项加 `note`，收藏筛选点击行打开详情表单，副标题展示备注，搜索覆盖备注。
+- **感想标签/随机回顾/导出 MD**：感想升级为对象结构（兼容旧字符串），标签 chips 筛选、随机回顾、导出 Markdown。
+- **每日 21:00 快照**：`QuickSearchDailyHotScheduler.kt` + `QuickSearchDailyHotSnapshotReceiver`（AlarmManager + SCHEDULE_EXACT_ALARM，BOOT_COMPLETED/MY_PACKAGE_REPLACED 重排），「关键词」面板底部集中管理密码/导出导入/定时开关。
+- **归一化热度排序 + 只看关注**：`sortByNormalizedHeat` / `normalizedHeatScore` / `maxHeatBySource`，搜索覆盖收藏备注与感想正文/标签。
 
 ### v7.41 关键实现要点
 - **DailyHot 跳转逻辑**：`QuickSearchDailyHotLauncher.kt`（194 行）移植 `ExternalVideoLauncher`（六平台官方 App 深链，启动失败返回 false）、`DoubaoLauncher`/`AskDoubaoDialog`（问题 + 标题/来源/热度/链接 → `com.larus.nova`，失败回退剪贴板）、`ArticleReaderScreen.resolveAppLink`（`intent` fallback + bilibili/douyin scheme 回映射 https）。
