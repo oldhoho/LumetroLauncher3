@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-24 13:03**，当前版本 **v7.43-news-click-askai-online-ephemeral-refresh-time / versionCode 281**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40–v7.42 移植 DailyHot 到「新闻」tab；v7.43 按用户偏好收敛为「关注 + 跨平台聚合」主线，修复键盘态点击冲突与问 AI 交互/联网裸连一次性会话**，当前交付 v7.43；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.43 本地已提交待推送。
+> 最后更新：**2026-12-24 13:14**，当前版本 **v7.44-news-pull-to-refresh / versionCode 282**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40–v7.42 移植 DailyHot 到「新闻」tab；v7.43 按用户偏好收敛为「关注 + 跨平台聚合」主线，修复键盘态点击冲突与问 AI 交互/联网裸连一次性会话；v7.44 新闻页改为顶部下拉刷新并移除刷新按钮**，当前交付 v7.44；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.44 本地已提交待推送。
 
 ---
 
@@ -11,18 +11,22 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.43，已构建）
+### 当前交付状态（v7.44，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.43-news-click-askai-online-ephemeral-refresh-time.apk` |
-| 大小 / MD5 | 190,399,842 字节 / `a33d85c8a2a2b395d5c0480d4620d17f` |
-| 版本 | versionCode 281 / `7.43-news-click-askai-online-ephemeral-refresh-time` |
+| APK | `/workspace/Lumetro-v7.44-news-pull-to-refresh.apk` |
+| 大小 / MD5 | 190,401,178 字节 / `79ecb25df168bbaeddd195a9de601c95` |
+| 版本 | versionCode 282 / `7.44-news-pull-to-refresh` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致；`chat.html` 仅加新闻问 AI 可选参数，包内=源码 `bf8834de…` |
-| 分享卡 | v7.43 待推；v7.42 12:26 已推送成功；v7.41 12:13 `-32603 user cancelled`，已用文件卡片兜底；v7.40 12:04 已推送成功；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
-| 旧包 | v7.42 及更早 `/workspace/*.apk` 已归档清理，只留 v7.43 |
-| WORKLOG | 已记录到 v7.43 |
+| 分享卡 | v7.44 待推；v7.43 推送被用户中断；v7.42 12:26 已推送成功；v7.41 12:13 `-32603 user cancelled`，已用文件卡片兜底；v7.40 12:04 已推送成功；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
+| 旧包 | v7.43 及更早 `/workspace/*.apk` 已归档清理，只留 v7.44 |
+| WORKLOG | 已记录到 v7.44 |
+
+### v7.44 关键实现要点
+- **顶部下拉刷新**：新增 `NewsPullRefresh.java` 包裹 `chatScroll`，仅新闻 tab 启用；列表在顶部继续下拉（阻尼 0.5、64dp 阈值）显示 `↓ 下拉刷新` / `↑ 释放刷新` / `⟳ 正在刷新…`，松手越阈值调 `newsTab.refresh(true)` 强制抓取，成功/失败均收起提示条；接管时向子 View 发 `ACTION_CANCEL` 防长按误触；横向滑动/上滚透传，上滑可收回未达阈值的提示条。
+- **移除刷新按钮**：新闻 tab 的 `globalClearBtn` 设为 GONE，其它 tab 恢复正常；标题栏刷新时间显示不变。
 
 ### v7.43 关键实现要点
 - **键盘态点击**：`NewsTabController.openItem` 主动 hideSoftInputFromWindow + 700ms 同源防重；内嵌阅读器延迟 120ms 打开，`NewsArticleReader.active` 单例同 URL 不叠开，改 `prepareInputDialog` 挂 `aiFloatRoot` token。

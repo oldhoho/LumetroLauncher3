@@ -84,6 +84,7 @@ public final class NewsTabController {
     private Runnable fetchTask;
     private long lastOpenAt = 0L;
     private String lastOpenKey = "";
+    private Runnable onRefreshFinished;
 
     public NewsTabController(Context c, LinearLayout chatList, TextView chatStatus,
                              TextView clearBtn, EditText input, BooleanSupplier isActive,
@@ -193,9 +194,17 @@ public final class NewsTabController {
         chatStatus.setText("● 今日热榜 · " + when + " 刷新" + (loading ? " · 抓取中…" : ""));
     }
 
+    /** v7.44: 下拉刷新提示条收起回调。 */
+    public void setOnRefreshFinished(Runnable r) { onRefreshFinished = r; }
+
+    private void notifyRefreshFinished() {
+        if (onRefreshFinished != null) onRefreshFinished.run();
+    }
+
     /** 切到新闻 tab 时调用：显示缓存并按需后台刷新。 */
     public void activate() {
-        if (clearBtn != null) clearBtn.setText("刷新");
+        // v7.44: 刷新按钮已移除，改为列表顶部下拉刷新
+        if (clearBtn != null) clearBtn.setVisibility(View.GONE);
         try { QuickSearchDailyHotScheduler.ensureScheduled(c); } catch (Throwable ignored) {}
         outcome = QuickSearchDailyHot.cached(c);
         render();
@@ -249,6 +258,7 @@ public final class NewsTabController {
                 ui.post(() -> {
                     if (!isActive.getAsBoolean()) return;
                     loading = false;
+                    notifyRefreshFinished();
                     render();
                     toast("热榜抓取失败：" + t.getMessage());
                 });
@@ -257,6 +267,7 @@ public final class NewsTabController {
             ui.post(() -> {
                 if (!isActive.getAsBoolean()) return;
                 loading = false;
+                notifyRefreshFinished();
                 outcome = res;
                 render();
                 int ok = 0, fail = 0;

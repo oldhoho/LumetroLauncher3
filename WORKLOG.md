@@ -1,5 +1,16 @@
 # 工作日志
 
+## 2026-12-24 13:14 · v7.44-news-pull-to-refresh（新闻页顶部下拉刷新 + 移除刷新按钮）
+
+**用户诉求**：确认 7.42 已完成；在 7.42 基础上（实际在已修好点击/问 AI 的 7.43 之上继续）实现「新闻列表在顶部时继续下拉即刷新，像 B 站」，并移除顶部刷新按钮。
+
+**实现（纯原生、零新依赖、零模型 token、红线未动）**：
+1. 新增 `NewsPullRefresh.java`：包裹 `chatScroll` 的顶部下拉刷新容器（顶部提示条 + ScrollView）。仅在 `setPullEnabled(true)`（新闻 tab）生效；`ACTION_DOWN` 后首次 `MOVE` 超过 touchSlop 且判定「纵向向下 + ScrollView 位于顶部」或「提示条已展开 + 上滑收回」才接管，横向滑动/上滚一律透传；接管时先给子 View 发 `ACTION_CANCEL` 取消长按/点击定时器，避免下拉误弹新闻菜单。阻尼 0.5、触发阈值 64dp、提示条最大高 38dp，状态文案 `↓ 下拉刷新` / `↑ 释放刷新` / `⟳ 正在刷新…`，越过阈值调 `newsTab.refresh(true)` 强制抓取；刷新成功或失败均经 `NewsTabController.setOnRefreshFinished` 收起提示条。
+2. `SlotPanels.java`：新闻 tab 时 `globalClearBtn.setVisibility(GONE)` 且 `newsPullRefresh.setPullEnabled(true)`；其它 tab 恢复按钮显示并关闭下拉；`applyAppearance()` 同步下拉提示条背景与文字 DIY 颜色。
+3. `NewsTabController.java`：`activate()` 不再设置「刷新」按钮文字、保持 GONE；`refresh()` 成功/失败回调均触发 `notifyRefreshFinished()`；标题栏刷新时间显示不变。
+
+**校验**：`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468` 包内=源码；versionCode 282；签名前缀 `d1bb29c2`；190,401,178 字节 / MD5 `79ecb25df168bbaeddd195a9de601c95`；javap 确认 `NewsPullRefresh.setPullEnabled/finishRefresh/setOnRefreshListener` 与 `NewsTabController.setOnRefreshFinished/refresh(boolean)`；dex 含三条下拉提示文案。v7.43 分享卡推送被用户中断，本版替代交付。
+
 ## 2026-12-24 13:03 · v7.43-news-click-askai-online-ephemeral-refresh-time（新闻点击/问 AI/联网裸连一次性会话/刷新时间/收敛到关注+聚合）
 
 **用户反馈**：① 键盘存在时点击新闻条目只收键盘不弹网页，二次点击打开两个相同网页（直跳官方 App 正常）；② 「✦ 问 AI」按钮不弹输入框，长按「问 AR（AI）」有输入框但取消无效、发送后不自动跳 AI 对话；③ 问 AI 默认联网模式、不使用提示词裸连、一次性会话离开销毁；④ 原项目只喜欢「关注」和「跨平台聚合」；⑤ 标题栏刷新那行显示刷新时间。

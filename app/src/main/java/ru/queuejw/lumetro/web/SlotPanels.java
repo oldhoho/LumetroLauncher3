@@ -157,6 +157,7 @@ public final class SlotPanels {
         // ============ v6.66: 原生对话区 + 侧边汉堡栏 ============
         private LinearLayout chatList;                 // 对话气泡容器（user/assistant）
         private android.widget.ScrollView chatScroll;  // 顶部约5行高滚动对话区
+        private NewsPullRefresh newsPullRefresh;       // v7.44: 新闻页顶部下拉刷新容器
         private LinearLayout chatWrap;                  // 对话区外层（含分割线），无对话时隐藏
         private final java.util.List<String> renderedChatSignatures = new java.util.ArrayList<>();
         private final java.util.Set<Integer> expandedTaskSeqs = new java.util.HashSet<>(); // 手动展开的旧任务
@@ -265,10 +266,14 @@ public final class SlotPanels {
 
             // ① 上方对话框（原「AI 栏」）
             android.graphics.drawable.Drawable chatBg = diyBg(style.getAiBarColor(), 100, store.AI_BAR);
-            chatWrap.setBackgroundDrawable(chatBg);
-            chatScroll.setBackgroundDrawable(chatBg);
             int chatTextColor = ru.queuejw.lumetro.components.freeform.WorkbenchStyle.Companion
                     .colorOf(style.getAiBarTextColor());
+            chatWrap.setBackgroundDrawable(chatBg);
+            chatScroll.setBackgroundDrawable(chatBg);
+            if (newsPullRefresh != null) {
+                newsPullRefresh.setHeaderBackground(chatBg);
+                newsPullRefresh.setHeaderTextColor(chatTextColor);
+            }
             applyTextColorTree(chatWrap, chatTextColor);
             chatWrap.setVisibility(style.getAiBarVisible() ? View.VISIBLE : View.GONE);
             // 隐藏上方对话框时，快捷栏自动撑满剩余空间，避免留白
@@ -726,7 +731,9 @@ public final class SlotPanels {
             chatHeader.addView(clearBtn);
             chatWrap.addView(chatHeader, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            chatWrap.addView(chatScroll);
+            newsPullRefresh = new NewsPullRefresh(c, chatScroll);
+            chatWrap.addView(newsPullRefresh, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
             // 底部分割线
             chatDivider = new View(c);
             chatWrap.addView(chatDivider, new LinearLayout.LayoutParams(
@@ -784,6 +791,13 @@ public final class SlotPanels {
             // v7.40: 新闻页控制器（在 input / chatList / chatStatus / globalClearBtn 全部就绪后构造）
             newsTab = new NewsTabController(c, chatList, chatStatus, globalClearBtn, input,
                     () -> activeTab == 3, text -> host.sendNewsAskToAiChat(text));
+            newsTab.setOnRefreshFinished(() -> {
+                if (newsPullRefresh != null) newsPullRefresh.finishRefresh();
+            });
+            if (newsPullRefresh != null) {
+                newsPullRefresh.setOnRefreshListener(() -> newsTab.refresh(true));
+                newsPullRefresh.setPullEnabled(activeTab == 3);
+            }
             // v6.67: 回车/软键盘动作 = 把整句作为指令发给手机控制（device 模式）。
             // 兼容 DONE（部分中文输入法把 IME_ACTION_SEND 强制显示为「完成」时仍返回 DONE）。
             input.setOnEditorActionListener((v, actionId, event) -> {
@@ -2096,7 +2110,11 @@ public final class SlotPanels {
                 }
                 shortcutScroll.setVisibility(View.VISIBLE);
                 if (chatStatus != null) chatStatus.setText("●  手机控制 · 就绪");
-                if (globalClearBtn != null) globalClearBtn.setText("清空");
+                if (globalClearBtn != null) {
+                    globalClearBtn.setText("清空");
+                    globalClearBtn.setVisibility(View.VISIBLE);
+                }
+                if (newsPullRefresh != null) newsPullRefresh.setPullEnabled(false);
                 renderedChatSignatures.clear();
                 renderShortcuts();
                 refreshChat();
@@ -2106,21 +2124,29 @@ public final class SlotPanels {
                 chatWrap.setVisibility(View.VISIBLE);
                 if (chatStatus != null) chatStatus.setText(idx == 1
                         ? "●  Quick Search · 全局检索" : "●  Quick Search · 文件检索");
-                if (globalClearBtn != null) globalClearBtn.setText("语法");
+                if (globalClearBtn != null) {
+                    globalClearBtn.setText("语法");
+                    globalClearBtn.setVisibility(View.VISIBLE);
+                }
+                if (newsPullRefresh != null) newsPullRefresh.setPullEnabled(false);
                 renderedChatSignatures.clear();
                 String q = input.getText() == null ? "" : input.getText().toString().trim();
                 renderGlobalResults(q, idx);
             } else if (idx == 3) {
-                // v7.40: DailyHot 六源热榜「新闻」页
+                // v7.40: DailyHot 六源热榜「新闻」页；v7.44: 移除顶部刷新按钮，改顶部下拉刷新
                 shortcutScroll.setVisibility(View.GONE);
                 chatList.removeAllViews();
                 chatWrap.setVisibility(View.VISIBLE);
+                if (globalClearBtn != null) globalClearBtn.setVisibility(View.GONE);
+                if (newsPullRefresh != null) newsPullRefresh.setPullEnabled(true);
                 renderedChatSignatures.clear();
                 if (newsTab != null) newsTab.activate();
                 else chatList.addView(label(c, "新闻页初始化中…", 13, C_SUB));
             } else {
                 shortcutScroll.setVisibility(View.GONE);
                 chatList.removeAllViews();
+                if (globalClearBtn != null) globalClearBtn.setVisibility(View.VISIBLE);
+                if (newsPullRefresh != null) newsPullRefresh.setPullEnabled(false);
                 TextView hint = label(c, tabNames[idx] + "搜索即将支持\n切回「快捷」页使用手机控制",
                         13, C_SUB);
                 hint.setGravity(Gravity.CENTER);

@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 281
-        versionName = "7.43-news-click-askai-online-ephemeral-refresh-time"
+        versionCode = 282
+        versionName = "7.44-news-pull-to-refresh"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
