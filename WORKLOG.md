@@ -13,7 +13,7 @@
 
 **实证（release 编译类 JVM 直调真实公网 + dex 校验，ALL PASS）**：六源抓取 90 条 / 6 源成功；`cluster(全量)` 产出 3 组跨平台热点（如「官方否认明星赵丽颖获评一级演员」微博+百度+头条 score=373、「山西化工厂爆炸现场浓烟未灭」score=340）；`sourceItems(全部/聚合/关注/关键词)` 均 90，`sourceItems(微博)` 15；`buildStatusRow` 已移除；dex「✦ 问 AI」0 处、「六源正常」1 处。
 
-**红线/校验**：`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468` 包内=源码；versionCode 283；签名前缀 `d1bb29c2`；190,401,190 字节 / MD5 `ff08c7c7dbd508fef999d50f78c5411f`。
+**红线/校验**：`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468` 包内=源码；versionCode 283；签名前缀 `d1bb29c2`；190,401,190 字节 / MD5 `ff08c7c7dbd508fef999d50f78c5411f`；v7.45 分享卡已推送成功。
 
 ## 2026-12-24 13:14 · v7.44-news-pull-to-refresh（新闻页顶部下拉刷新 + 移除刷新按钮）
 
