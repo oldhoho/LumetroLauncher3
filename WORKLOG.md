@@ -1,5 +1,22 @@
 # 工作日志
 
+## 2026-12-24 12:03 · v7.40-shortcut-height-40-fix-dailyhot-news（快捷栏 40dp 真解限 + 移植 DailyHot 到新闻页）
+
+**用户诉求**：「快捷区域高度虽然滑块解限但实际还是卡在140。解决完上个问题继续移植新项目 https://github.com/HY-hyden/DailyHot.git 到新闻页」
+
+**① 快捷栏 40dp 卡 140 根因与修复**：v7.39 滑块/布局下限均改 40，但 `WorkbenchStyle.keyboardHeightDp` setter 仍 `coerceIn(140, 320)`，值被持久化层夹回 140。改为 `coerceIn(40, 320)`；`SlotPanels` 的 `applyDiy`、快捷区 LayoutParams 与 `AppListPanel.createKeyboardView()` 同步生效。release 编译类 JVM 实证：set 0/20/40→40、140→140、320→320、500→320。
+
+**② 移植 DailyHot 到「新闻」tab**（上游 `HY-hyden/DailyHot`，88 Kotlin / 5,558 行；移植 2 文件 / 1,340 行，纯原生 HttpURLConnection + org.json + SharedPreferences，零 Compose/Room/Hilt/OkHttp 新依赖、零模型 token）：
+- `QuickSearchDailyHot.kt`（667 行）：1:1 移植六源适配器（微博 `weibo.com/ajax/side/hotSearch`、百度 `top.baidu.com/api/board?platform=wise&tab=realtime`、抖音 `douyin.com/aweme/v1/web/hot/search/list/`、今日头条 `toutiao.com/hot-event/hot-board/?origin=toutiao_pc`、B站 `api.bilibili.com/x/web-interface/popular?pn=1&ps=20`、澎湃 `cache.thepaper.cn/contentapi/wwwIndex/rightSidebar`）、`normalizeTitle` 去重 + 每源 15 条 + 重排 rank、`ContentClassifier` 娱乐/主题分类、`FetchTodayHotlistUseCase` 6 线程并发抓取（7s 超时，单源失败保留旧缓存）、10min 缓存与断网回退、14 天有界每日快照、历史跨日期搜索、收藏/感想/关注关键词 SP JSON、`CrossPlatformClusterer` bigram Jaccard 跨平台热点聚合、`SnapshotMerger` 语义。
+- `NewsTabController.java`（673 行）：新闻 tab 原生 UI——13 项筛选条（全部/微博/百度/抖音/头条/B站/澎湃/关注/聚合/收藏/感想/历史/关键词）、状态行与刷新、热榜行（来源色块+排名+标题+热度+标签+关注/收藏/感想标记）、跨平台聚合簇详情、历史日期切换与历史检索、关键词管理、新闻感想深色表单、长按菜单（打开原链接/收藏/写感想/复制标题/复制链接/关注关键词）、返回键逐级复位、输入框实时过滤。
+- `SlotPanels.SearchPanel` 5 处接线：字段、`globalClearBtn` 刷新、`input` 监听、`onTab(3)`、`onBack()`；版本 277→278。
+
+**线上实证（release 编译类直调六个私有 fetch 方法，真实公网请求）**：六源全部 HTTP 200，每源解析恰好 15 条——微博「副省长主动投案降为副处再次被查」heat=1,106,454；百度「这一年 世界这样读懂中国式现代化」；抖音「山西新绛一化工厂爆炸5人失联」heat=11,540,278；头条「山西一化工厂爆炸致5失联1轻伤」heat=12,982,025；B站「复联五观后感」heat=764,520；澎湃「郭二娃被执行死刑…」heat=919。跨平台聚合同标题双源合并得分 335；`formatHeat(12345)=1.2万`、`formatHeat(250000000)=2.5亿`。百度新接口置顶条目无 `hotScore`，UI 排序按名次补位，展示不伪造热度。
+
+**红线/校验**：`codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`、`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 源码与包内一致；BUILD SUCCESSFUL（R8 + 既定 keystore），versionCode 278 / `7.40-shortcut-height-40-fix-dailyhot-news`；签名 SHA-256 前缀 `d1bb29c2`；190,390,186 字节 / MD5 `9cc5ac36c13ee12650b6baa63a0a46a7`；dex 复核「今日热榜/跨平台热点/关注关键词/新闻感想/正在抓取六大热榜/澎湃新闻」均入包。v7.39 已清理，`/workspace` 只留 v7.40。
+
+**交付**：`/workspace/Lumetro-v7.40-shortcut-height-40-fix-dailyhot-news.apk`；分享卡待推。
+
 ## 2026-12-23 22:28 · v7.39-shortcut-height-40-list-keepfloat-file-chooser-cn-contacts（快捷高度下限 40 + 列表键保浮层 + 文件多选打开 + 中文联系人）
 
 **用户诉求**：「快捷界面的快捷区域高度设置下限改为40。点击"已冻结""未冻结""全部列表"这三个按钮时不要隐藏悬浮窗。文件搜索结果能不能增加在其他可打开应用中打开选项？联系人搜索支持中文名。」

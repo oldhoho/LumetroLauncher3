@@ -203,6 +203,8 @@ public final class SlotPanels {
         private int lastResultTab = -1;
         /** v7.31: 空输入建议区顶部管理条（书签增删导入导出 / 清空历史）。 */
         private View suggestionsHeader = null;
+        /** v7.40: 「新闻」tab — DailyHot 六源热榜控制器。 */
+        private NewsTabController newsTab;
 
         public void setPanelAlpha(float alpha) {
             panelAlpha = Math.min(Math.max(alpha, 0.3f), 1.0f);
@@ -435,6 +437,7 @@ public final class SlotPanels {
         /** v7.11: 原生搜索面板返回键逐级消费：抽屉 → 非默认 tab → 展开的历史区。 */
         public boolean onBack() {
             if (drawerOpen) { closeDrawer(); return true; }
+            if (activeTab == 3 && newsTab != null && newsTab.onBack()) return true;
             if (activeTab != 0) { onTab(0); return true; }
             if (historyExpanded) {
                 historyExpanded = false;
@@ -713,6 +716,7 @@ public final class SlotPanels {
             globalClearBtn = label(c, "清空", 11, C_SUB); // 移除 🗑 图标、文字视觉弱化
             globalClearBtn.setPadding(dp(c, 10), dp(c, 4), dp(c, 10), dp(c, 4));
             globalClearBtn.setOnClickListener(v -> {
+                if (activeTab == 3 && newsTab != null) { newsTab.refresh(true); return; }
                 if (activeTab == 1 || activeTab == 2) showGlobalSyntaxDialog();
                 else clearTaskRecords();
             });
@@ -772,8 +776,12 @@ public final class SlotPanels {
                     // v5.1.1: 触摸清空期间屏蔽，避免 setText("") 触发重建导致点击失效/列表抖动。
                     if (activeTab == 0 && !suppressShortcutRender) renderShortcuts(tok);
                     else if (activeTab == 1 || activeTab == 2) scheduleGlobalQuery(now);
+                    else if (activeTab == 3 && newsTab != null) newsTab.onInput(now);
                 }
             });
+            // v7.40: 新闻页控制器（在 input / chatList / chatStatus / globalClearBtn 全部就绪后构造）
+            newsTab = new NewsTabController(c, chatList, chatStatus, globalClearBtn, input,
+                    () -> activeTab == 3);
             // v6.67: 回车/软键盘动作 = 把整句作为指令发给手机控制（device 模式）。
             // 兼容 DONE（部分中文输入法把 IME_ACTION_SEND 强制显示为「完成」时仍返回 DONE）。
             input.setOnEditorActionListener((v, actionId, event) -> {
@@ -2100,6 +2108,14 @@ public final class SlotPanels {
                 renderedChatSignatures.clear();
                 String q = input.getText() == null ? "" : input.getText().toString().trim();
                 renderGlobalResults(q, idx);
+            } else if (idx == 3) {
+                // v7.40: DailyHot 六源热榜「新闻」页
+                shortcutScroll.setVisibility(View.GONE);
+                chatList.removeAllViews();
+                chatWrap.setVisibility(View.VISIBLE);
+                renderedChatSignatures.clear();
+                if (newsTab != null) newsTab.activate();
+                else chatList.addView(label(c, "新闻页初始化中…", 13, C_SUB));
             } else {
                 shortcutScroll.setVisibility(View.GONE);
                 chatList.removeAllViews();

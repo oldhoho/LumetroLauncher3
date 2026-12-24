@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 277
-        versionName = "7.39-shortcut-height-40-list-keepfloat-file-chooser-cn-contacts"
+        versionCode = 278
+        versionName = "7.40-shortcut-height-40-fix-dailyhot-news"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

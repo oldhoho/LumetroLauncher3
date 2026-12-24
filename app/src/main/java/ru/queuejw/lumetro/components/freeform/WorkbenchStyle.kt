@@ -16,7 +16,7 @@ class WorkbenchStyle(context: Context) {
     // ========== 九键面板 ==========
     var keyboardHeightDp: Int
         get() = prefs.getInt("keyboard_height", 200)
-        set(value) = prefs.edit().putInt("keyboard_height", value.coerceIn(140, 320)).apply()
+        set(value) = prefs.edit().putInt("keyboard_height", value.coerceIn(40, 320)).apply()
 
     var keyboardPanelColor: String
         get() = prefs.getString("keyboard_panel_color", "#141414")!!

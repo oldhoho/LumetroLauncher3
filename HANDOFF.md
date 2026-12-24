@@ -2,8 +2,8 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-23 22:28**，当前版本 **v7.39-shortcut-height-40-list-keepfloat-file-chooser-cn-contacts / versionCode 277**。
-> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT）**，当前交付 v7.39；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.39 本地已提交待推送。
+> 最后更新：**2026-12-24 12:03**，当前版本 **v7.40-shortcut-height-40-fix-dailyhot-news / versionCode 278**。
+> ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40 移植 DailyHot 到「新闻」tab**，当前交付 v7.40；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.40 本地已提交待推送。
 
 ---
 
@@ -11,18 +11,25 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.39，已构建）
+### 当前交付状态（v7.40，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.39-shortcut-height-40-list-keepfloat-file-chooser-cn-contacts.apk` |
-| 大小 / MD5 | 190,373,230 字节 / `b3d1a9172bcae52f6051b92c0138e906` |
-| 版本 | versionCode 277 / `7.39-shortcut-height-40-list-keepfloat-file-chooser-cn-contacts` |
+| APK | `/workspace/Lumetro-v7.40-shortcut-height-40-fix-dailyhot-news.apk` |
+| 大小 / MD5 | 190,390,186 字节 / `9cc5ac36c13ee12650b6baa63a0a46a7` |
+| 版本 | versionCode 278 / `7.40-shortcut-height-40-fix-dailyhot-news` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致 |
-| 分享卡 | v7.39 22:32 已推送成功；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
-| 旧包 | v7.38 及更早 `/workspace/*.apk` 已归档清理，只留 v7.39 |
-| WORKLOG | 已记录到 v7.39 |
+| 分享卡 | v7.40 待推；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
+| 旧包 | v7.39 及更早 `/workspace/*.apk` 已归档清理，只留 v7.40 |
+| WORKLOG | 已记录到 v7.40 |
+
+### v7.40 关键实现要点
+- **40dp 卡 140 根因**：`WorkbenchStyle.keyboardHeightDp` setter 仍 `coerceIn(140, 320)`，v7.39 只改了滑块/布局下限；改 `coerceIn(40, 320)` 后 release 编译类实测 0/20/40→40、140→140、320→320、500→320。
+- **移植 DailyHot 到「新闻」tab**：上游 `HY-hyden/DailyHot`（88 Kotlin / 5,558 行），移植 2 文件 / 1,340 行（纯原生 HttpURLConnection + org.json + SharedPreferences，零新依赖、零 token）。
+  - `QuickSearchDailyHot.kt`：六源（微博/百度/抖音/头条/B站/澎湃）1:1 抓取解析、去重每源 15 条、娱乐/主题分类、6 线程并发（7s 超时）、10min 缓存与失败源保留旧缓存、14 天有界每日快照、历史检索、收藏/感想/关注关键词、跨平台 bigram Jaccard 聚合。
+  - `NewsTabController.java`：13 项筛选条、状态行与刷新、热榜行与长按菜单、跨平台聚合详情、历史日期/检索、关键词管理、感想深色表单；`SlotPanels.SearchPanel` 5 处接线（`onTab(3)` / 输入监听 / 刷新按钮 / `onBack()`）。
+  - **线上实证**：六源 HTTP 200 各 15 条真实解析；百度新接口置顶条目无 `hotScore`（heat=0），UI 排序按名次补位且展示不伪造热度。
 
 ### v7.39 关键实现要点
 - **快捷栏高度下限 40dp**：`AiFloatStyleActivity` 与 `SlotPanels` DIY 滑块下限 140→40；快捷区 `Math.max(40, keyboardHeightDp)` 与 `setMinimumHeight(40)`、`applyDiy()` 同步。
