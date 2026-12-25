@@ -29,7 +29,7 @@
 - versionCode 290 / versionName `7.52-landscape-perf-tabcap`；签名 SHA-256 前缀 `d1bb29c2`；
 - APK 190,408,986 字节 / MD5 `ee6a253901141a7568d08e21bd565808`；
 - 红线 3 文件包内=源码：`codexd.py` `a5680a0d9200e7c520fa5cfa95804150`、`index.html` `5c02b9015db5e622f9a0fa29aae9084c`、`chat.html` `bf8834ded8bb24136c8e819fae650468`；
-- dex 字符串：`AI 窗口键帽`/`顶部标签按钮键帽`/`底部标签按钮键帽`/`立体大键帽`/`双层窗框`/`玻璃标签`/`下划线条`/`胶囊软键` 各 1 处；R8 mapping 确认 `UiKeycap`/`UiKeycapDrawable`/`aiImeInsetsGot`/`lastFloatApplyKey` 保留；旧 v7.51 APK 已清理，`/workspace` 只留 v7.52。
+- dex 字符串：`AI 窗口键帽`/`顶部标签按钮键帽`/`底部标签按钮键帽`/`立体大键帽`/`双层窗框`/`玻璃标签`/`下划线条`/`胶囊软键` 各 1 处；R8 mapping 确认 `UiKeycap`/`UiKeycapDrawable`/`aiImeInsetsGot`/`lastFloatApplyKey` 保留；旧 v7.51 APK 已清理，`/workspace` 只留 v7.52；分享卡 12-25 08:07 推送成功。
 
 ## 2026-12-24 23:27 · v7.51-landscape-remove-legacy-keypad（移除老版横屏九键键盘）
 
