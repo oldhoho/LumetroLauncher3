@@ -13,7 +13,7 @@
 3. **Toast 全改顶部不受遮挡**：重写 `FloatToast` 三级链路：① 无障碍服务 `showTopToastOverlay`（`TYPE_ACCESSIBILITY_OVERLAY` 顶部居中，盖在 AI 窗/工作台/键盘之上，单例复用、自动消失）；② 服务未连接时用 AI 窗内顶部提示条；③ 兜底系统 Toast 强制 `Gravity.TOP`。无障碍服务把本包 `ACCESSIBILITY_OVERLAY` 窗口纳入基线，避免误判为附着菜单。
 4. **AI 窗口键帽入口**：实际设置入口在汉堡栏内嵌的「AI窗外观 DIY」（`SlotPanels.buildDiyPanel`），上一版只加到了外部 `AiFloatStyleActivity` 所以看不到。新增 3 个可折叠分组：「AI 窗口键帽」「顶部标签按钮键帽」「底部标签按钮键帽」（风格选择 + 圆角/厚度/配色），改动经 `applyDiy()` 即时生效。
 
-**校验**：`assembleRelease` BUILD SUCCESSFUL；versionCode 291 / `7.53-landscape-hwaccel-toptoast-keycapdiy`；签名前缀 `d1bb29c2`；APK 190,410,662 字节 / MD5 `9c21358efd0f3687b0ae303367a94e62`；红线 3 文件包内=源码（`a5680a0d…` / `5c02b901…` / `bf8834de…`）；dex 中「AI 窗口键帽」「顶部标签按钮键帽」「底部标签按钮键帽」「窗框键帽风格」「标签键帽风格」各 1 处；旧 v7.52 已清理，`/workspace` 只留 v7.53。分享卡 12-25 08:38 推送成功。
+**校验**：`assembleRelease` BUILD SUCCESSFUL；versionCode 291 / `7.53-landscape-hwaccel-toptoast-keycapdiy`；签名前缀 `d1bb29c2`；APK 190,410,662 字节 / MD5 `9c21358efd0f3687b0ae303367a94e62`；红线 3 文件包内=源码（`a5680a0d…` / `5c02b901…` / `bf8834de…`）；dex 中「AI 窗口键帽」「顶部标签按钮键帽」「底部标签按钮键帽」「窗框键帽风格」「标签键帽风格」各 1 处；旧 v7.52 已清理，`/workspace` 只留 v7.53。分享卡 12-25 08:38 推送成功；08:46 重推 cancelled/timeout，已用文件卡片兜底。
 
 ## 2026-12-24 23:52 · v7.52-landscape-perf-tabcap（横屏卡顿修复 + AI 窗/顶部标签/底部标签专属键帽）
 
