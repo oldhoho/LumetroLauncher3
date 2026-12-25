@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 292
-        versionName = "7.54-landscape-rotate-fix"
+        versionCode = 293
+        versionName = "7.55-dragloop-landscape-fix"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

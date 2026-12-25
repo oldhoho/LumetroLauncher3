@@ -124,6 +124,8 @@ public class WebConsoleActivity extends Activity {
     private boolean aiLastAppliedLandscape = false; // v7.54: 上次应用的屏幕方向，用于旋转时清旧方向 IME 缓存
     private int aiLastFloatRootW = 0;           // v7.54: 浮层根上次尺寸，旋转重排后自动重算布局
     private int aiLastFloatRootH = 0;
+    private android.hardware.display.DisplayManager.DisplayListener aiDisplayListener = null; // v7.55: 全局显示旋转监听
+    private int aiLastDisplayRotation = -1;
     private boolean consoleTapOutsideHide = true;   // v6.88: 点窗外自动收起
 
     // ===== v6.93: 真·系统浮层（覆盖前台应用，面板外透明）=====
@@ -1064,6 +1066,7 @@ public class WebConsoleActivity extends Activity {
             aiImeInsetsGot = false;
             aiImeInsetsInstalled = null;   // v7.52: 新根重新挂 insets 监听
             logD(TAG_AI_FLOAT, "added TYPE_APPLICATION_OVERLAY root");
+            installDisplayRotationWatcher();   // v7.55: 全局显示旋转监听（后台也能实时感知横竖屏）
             notifyFloatYieldSnapshot();
 
             // Activity 自身窗口彻底透明 + 退到后台，让原来的前台应用回到前台，浮层盖其上
@@ -1257,16 +1260,26 @@ public class WebConsoleActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
-    /** v7.53: 真实显示宽高（旋转后不依赖可能滞后的 Activity resources）。 */
+    /** v7.55: 全局默认显示器——用 DisplayManager 的 display 0，避免 Activity 退后台后
+     *  WindowManager 里绑定的 display 信息滞后（横屏被误判成竖屏 → 居中/高度按 0.9 屏算）。 */
+    private android.view.Display globalDefaultDisplay() {
+        try {
+            android.hardware.display.DisplayManager dmgr =
+                    (android.hardware.display.DisplayManager) getApplicationContext()
+                            .getSystemService(DISPLAY_SERVICE);
+            if (dmgr != null) {
+                android.view.Display d = dmgr.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+                if (d != null) return d;
+            }
+        } catch (Throwable ignored) {}
+        try { if (aiWm != null) return aiWm.getDefaultDisplay(); } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /** v7.53/v7.55: 真实显示宽高（全局默认显示器优先，旋转后不依赖可能滞后的 Activity resources）。 */
     private int[] realDisplaySize() {
         try {
-            android.view.Display d = null;
-            if (aiWm != null) d = aiWm.getDefaultDisplay();
-            if (d == null) {
-                android.hardware.display.DisplayManager dmgr =
-                        (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
-                if (dmgr != null) d = dmgr.getDisplay(android.view.Display.DEFAULT_DISPLAY);
-            }
+            android.view.Display d = globalDefaultDisplay();
             if (d != null) {
                 android.graphics.Point p = new android.graphics.Point();
                 d.getRealSize(p);
@@ -1277,23 +1290,21 @@ public class WebConsoleActivity extends Activity {
         return new int[]{dm.widthPixels, dm.heightPixels};
     }
 
-    /** v7.53: 横屏判定——以真实显示尺寸为第一来源（旋转后 Activity 退后台/配置滞后时
-     *  resources 可能仍是旧方向，导致横屏被误判为竖屏而居中）；再兜底 root 真实尺寸、
-     *  配置方向、resources 尺寸。 */
+    /** v7.53/v7.55: 横屏判定——全局显示器旋转角优先（90/270 即横屏，系统全局实时，
+     *  不依赖后台 Activity 的配置/资源），再看真实尺寸、浮层根尺寸、配置方向。 */
     private boolean isAiLandscape() {
-        // 1) 默认显示器真实宽高（随系统旋转即时更新）
+        // 1) 全局默认显示器的旋转角 / 真实尺寸
         try {
-            android.view.Display d = null;
-            if (aiWm != null) d = aiWm.getDefaultDisplay();
-            if (d == null) {
-                android.hardware.display.DisplayManager dmgr =
-                        (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
-                if (dmgr != null) d = dmgr.getDisplay(android.view.Display.DEFAULT_DISPLAY);
-            }
+            android.view.Display d = globalDefaultDisplay();
             if (d != null) {
+                int rot = d.getRotation();
+                if (rot == android.view.Surface.ROTATION_90
+                        || rot == android.view.Surface.ROTATION_270) return true;
                 android.graphics.Point p = new android.graphics.Point();
                 d.getRealSize(p);
-                if (p.x > 0 && p.y > 0 && p.x != p.y) return p.x > p.y;
+                if (p.x > 0 && p.y > 0 && p.x != p.y) return p.x > p.y;  // 兼容平板横屏
+                if (rot == android.view.Surface.ROTATION_0
+                        || rot == android.view.Surface.ROTATION_180) return false;
             }
         } catch (Throwable ignored) {}
         // 2) 浮层根实际宽高
@@ -1314,6 +1325,48 @@ public class WebConsoleActivity extends Activity {
         } catch (Throwable ignored) {}
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
         return dm.widthPixels > dm.heightPixels;
+    }
+
+    /** v7.55: 监听全局显示旋转——浮层模式下 Activity 已退后台，onConfigurationChanged
+     *  可能延迟/不回调，导致横竖屏后浮层保留旧方向几何（横屏仍居中、高度按竖屏算）。
+     *  旋转回调后立即与延迟一拍各重算一次（等根窗 relayout 完成）。 */
+    private void installDisplayRotationWatcher() {
+        if (aiDisplayListener != null) return;
+        try {
+            android.hardware.display.DisplayManager dmgr =
+                    (android.hardware.display.DisplayManager) getApplicationContext()
+                            .getSystemService(DISPLAY_SERVICE);
+            if (dmgr == null) return;
+            try {
+                android.view.Display d0 = globalDefaultDisplay();
+                if (d0 != null) aiLastDisplayRotation = d0.getRotation();
+            } catch (Throwable ignored) {}
+            aiDisplayListener = new android.hardware.display.DisplayManager.DisplayListener() {
+                @Override public void onDisplayAdded(int displayId) {}
+                @Override public void onDisplayRemoved(int displayId) {}
+                @Override public void onDisplayChanged(int displayId) {
+                    if (displayId != android.view.Display.DEFAULT_DISPLAY) return;
+                    int rot = -1;
+                    try {
+                        android.view.Display d = globalDefaultDisplay();
+                        if (d == null) return;
+                        rot = d.getRotation();
+                    } catch (Throwable ignored) { return; }
+                    if (rot == aiLastDisplayRotation) return;
+                    aiLastDisplayRotation = rot;
+                    ui.post(() -> {
+                        if (!aiFloatShown) return;
+                        try { applyFloatingWindow(); } catch (Throwable ignored) {}
+                        ui.postDelayed(() -> {
+                            if (!aiFloatShown) return;
+                            try { applyFloatingWindow(); } catch (Throwable ignored) {}
+                            clampPanelToSafeTop();
+                        }, 160);
+                    });
+                }
+            };
+            dmgr.registerDisplayListener(aiDisplayListener, ui);
+        } catch (Throwable ignored) {}
     }
 
     /** v7.49: 状态栏高度多来源取最大值（避免浮层 Context 下 WindowInsets 返回 0 导致漏扣）。 */
@@ -5466,6 +5519,16 @@ public class WebConsoleActivity extends Activity {
                 aiWm.removeView(aiFloatRoot);
             } catch (Throwable ignored) {}
             aiFloatShown = false;
+        }
+        // v7.55: 注销全局显示旋转监听
+        if (aiDisplayListener != null) {
+            try {
+                android.hardware.display.DisplayManager dmgr =
+                        (android.hardware.display.DisplayManager) getApplicationContext()
+                                .getSystemService(DISPLAY_SERVICE);
+                if (dmgr != null) dmgr.unregisterDisplayListener(aiDisplayListener);
+            } catch (Throwable ignored) {}
+            aiDisplayListener = null;
         }
         // v6.21: 解除日志 sink，避免持有本 Activity 引用；tail 仍在 BackendService
         // 内保留，下次进控制台 setLogSink 会回放，日志不丢。

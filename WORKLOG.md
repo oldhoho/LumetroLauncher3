@@ -1,5 +1,20 @@
 # 工作日志
 
+## 2026-12-25 11:50 · v7.55-dragloop-landscape-fix（页面卡片拖拽抖动 + 切页循环 + 横屏适配再修）
+
+**用户反馈**：① 页面卡片拖动抖动；② 新闻页左滑没有下一页变成点击动作，建议页面循环；③ 横屏 AI 窗适配又异常（居中、高度异常）。
+
+**根因与修复**：
+1. **拖拽抖动**：`SlotPanels.SearchPanel.dispatchTouchEvent` 用 `ev.getX()` 算位移，但 root 自身 `setTranslationX(dragOffset)` 后，后续事件经 ViewGroup 反变换后 `getX()` 已减掉 translationX → `dragOffset = 真实位移 - dragOffset` 反复相减振荡。全部改用 `getRawX()/getRawY()`（`dragDownRawX/Y`），跟手无抖动。
+2. **页面循环**：拖拽切页目标 `next` 改为 `(activeTab ± 1 + n) % n`（首尾相接：新闻左滑→快捷，快捷右滑→新闻）；`showNeighborPreview` 的 `neighborSide` 改按循环步长判定（不再用 `next > activeTab`，否则末页→首页预览会出现在错误侧）；松手 commit 条件去掉 `next` 越界判断。
+3. **横屏又居中/高度异常**：v7.54 新增的根窗尺寸监听在「根窗先 relayout 成横屏、Display 信息尚未刷新」时序下触发，`isAiLandscape()` 读 `aiWm.getDefaultDisplay().getRealSize()` 拿到滞后值判成竖屏 → 用竖屏参数（0.85 宽居中、0.9 高）写入 `lastFloatApplyKey` 后去重挡住后续重算。
+   - 新增 `globalDefaultDisplay()`：用 `getApplicationContext()` 的 `DisplayManager` 取 display 0（全局显示，后台也不滞后）；
+   - `isAiLandscape()` 改为旋转角优先（`ROTATION_90/270` 即横屏）→ `getRealSize` 兼容平板横屏 → 根窗尺寸 → 配置；
+   - `realDisplaySize()` 同样改用全局显示器；
+   - 新增 `installDisplayRotationWatcher()`：注册 `DisplayManager.DisplayListener`，旋转变化时连续两次（立即 + 160ms）重算 `applyFloatingWindow()` + `clampPanelToSafeTop()`（浮层模式下 Activity 在后台，config 回调可能延迟/不来）；`onDestroy` 注销。
+
+**校验**：`assembleRelease` BUILD SUCCESSFUL；versionCode 293 / `7.55-dragloop-landscape-fix`；签名前缀 `d1bb29c2`；APK 190,411,030 字节 / MD5 `f2bb3965a815e5478602b306bda3c744`；红线 3 文件包内=源码（`a5680a0d…` / `5c02b901…` / `bf8834de…`）；旧 v7.54 已清理，`/workspace` 只留 v7.55；分享卡 11:50 推送成功。
+
 ## 2026-12-25 10:45 · v7.54-landscape-rotate-fix（修复横屏切回竖屏窗口异常）
 
 **用户反馈**：v7.53 之后从横屏切回竖屏，AI 窗窗口异常。

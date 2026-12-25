@@ -654,7 +654,9 @@ public final class SlotPanels {
             android.widget.LinearLayout root = new android.widget.LinearLayout(c) {
                 // v7.45: 真实卡片拖拽切页——跟手平移、松手按位移/速度判定切换并带回弹。
                 // 启动阈值 16dp 且水平位移须显著大于垂直位移，避免误触、也不干扰新闻下拉刷新。
-                private float dragDownX = -1f, dragDownY = -1f, dragOffset = 0f;
+                // v7.55: 位移一律用 getRawX/Y 计算——root 自身 setTranslationX 后，getX()
+                // 会随平移被系统反变换（dx 变成 真实位移 - 已平移量），反复相减导致页面抖动。
+                private float dragDownRawX = -1f, dragDownRawY = -1f, dragOffset = 0f;
                 private long downTimeMs = 0L;
                 private boolean dragging = false;
 
@@ -706,7 +708,7 @@ public final class SlotPanels {
                         hideNeighborPreview();
                         setTranslationX(0f);
                         setAlpha(1f);
-                        dragDownX = ev.getX(); dragDownY = ev.getY();
+                        dragDownRawX = ev.getRawX(); dragDownRawY = ev.getRawY();
                         downTimeMs = ev.getEventTime();
                         dragging = false;
                         dragOffset = 0f;
@@ -723,24 +725,25 @@ public final class SlotPanels {
                             }
                         }
                     } else if (action == android.view.MotionEvent.ACTION_MOVE) {
-                        if (!dragging && dragDownX >= 0f && !drawerOpen) {
-                            float dx = ev.getX() - dragDownX;
-                            float dy = ev.getY() - dragDownY;
+                        if (!dragging && dragDownRawX >= 0f && !drawerOpen) {
+                            float dx = ev.getRawX() - dragDownRawX;
+                            float dy = ev.getRawY() - dragDownRawY;
                             int startSlop = dp(c, 12);
                             if (Math.abs(dx) > startSlop
                                     && Math.abs(dx) > Math.abs(dy) * 1.6f
-                                    && !onInputArea(ev.getRawX(), ev.getRawY())) {
-                                int next = activeTab + (dx < 0 ? 1 : -1);
-                                if (next >= 0 && next < tabNames.length) {
-                                    dragging = true;
-                                    pendingTouchClear = false;
-                                    cancelChildTouch(ev);
-                                    showNeighborPreview(next, Math.max(1, getWidth()));
-                                }
+                                    && !onInputArea(ev.getRawX(), ev.getRawY())
+                                    && tabNames.length > 1) {
+                                // v7.55: 循环切页——首尾相接，最后一页（新闻）左滑回到第一页
+                                int n = tabNames.length;
+                                int next = (activeTab + (dx < 0 ? 1 : -1) + n) % n;
+                                dragging = true;
+                                pendingTouchClear = false;
+                                cancelChildTouch(ev);
+                                showNeighborPreview(next, Math.max(1, getWidth()));
                             }
                         }
                         if (dragging) {
-                            float dx = ev.getX() - dragDownX;
+                            float dx = ev.getRawX() - dragDownRawX;
                             float w = Math.max(1f, getWidth());
                             // v7.48: 1:1 跟手（不再 0.6 阻尼 / 45% 截断），邻接页同步从边缘滑入
                             dragOffset = Math.max(-w, Math.min(w, dx));
@@ -754,13 +757,16 @@ public final class SlotPanels {
                             || action == android.view.MotionEvent.ACTION_CANCEL) {
                         if (dragging) {
                             dragging = false;
-                            float vx = (ev.getX() - dragDownX)
+                            float vx = (ev.getRawX() - dragDownRawX)
                                     / Math.max(1L, ev.getEventTime() - downTimeMs);
-                            dragDownX = -1f;
+                            dragDownRawX = -1f;
+                            dragDownRawY = -1f;
                             float w = Math.max(1f, getWidth());
-                            int next = activeTab + (dragOffset < 0 ? 1 : -1);
+                            int nTabs = tabNames.length;
+                            // v7.55: 循环切页（末页左滑 → 第一页，首页右滑 → 末页）
+                            int next = (activeTab + (dragOffset < 0 ? 1 : -1) + nTabs) % nTabs;
                             boolean commit = action == android.view.MotionEvent.ACTION_UP
-                                    && next >= 0 && next < tabNames.length
+                                    && nTabs > 1
                                     && (Math.abs(dragOffset) >= w * 0.2f
                                         || (Math.abs(vx) > 0.35f && dragOffset * vx > 0));
                             if (commit) {
@@ -779,7 +785,8 @@ public final class SlotPanels {
                             dragOffset = 0f;
                             return true;
                         }
-                        dragDownX = -1f;
+                        dragDownRawX = -1f;
+                        dragDownRawY = -1f;
                         if (pendingTouchClear) {
                             pendingTouchClear = false;
                             post(() -> {
@@ -2273,7 +2280,9 @@ public final class SlotPanels {
         /** v7.48: 构造下一页轻量预览（同配色 tab 行 + 页标题），贴在当前页侧边跟手滑入。 */
         private void showNeighborPreview(int next, int width) {
             if (neighborPreview == null) return;
-            neighborSide = next > activeTab ? 1 : -1;
+            // v7.55: 循环切页后 next 可能小于 activeTab（末页 → 首页），方向按循环步长判定
+            int nTabs = Math.max(1, tabNames.length);
+            neighborSide = ((next - activeTab + nTabs) % nTabs == 1) ? 1 : -1;
             neighborPreview.removeAllViews();
             neighborPreview.setBackgroundColor(C_BG);
             LinearLayout bar = new LinearLayout(c);
