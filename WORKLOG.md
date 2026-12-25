@@ -1,5 +1,12 @@
 # 工作日志
 
+## 2026-12-25 12:08 · GitHub 推送恢复（v7.32–v7.55 共 45 提交 + README 重做 + About）
+
+用户提供具备写权限的 GitHub Token 后补推成功：
+- `git push main` 推送 `bcfbe85..5e2c4c7`（45 个提交，含 v7.32–v7.55 与 README 重做/8 张截图）。
+- 仓库 About 描述更新为「以 AI 悬浮窗为核心的 Android 第三方桌面…」，topics 设置为 android/launcher/ai/deepseek/llm/accessibility-service/kotlin/webview/float-window/codexweb（经 `/topics` 接口生效）。
+- 此前只读集成凭据导致的 403 问题解除；README 内 `github/screens/*.jpg` 相对路径在 GitHub 主页可直接渲染。
+
 ## 2026-12-25 12:06 · docs: 重做 README 主页介绍 + 最新界面截图（推送被 GitHub 只读凭据拒绝）
 
 **用户要求**：推送到 GitHub，并连同主页介绍重做。
