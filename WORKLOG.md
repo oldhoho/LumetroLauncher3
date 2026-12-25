@@ -1,6 +1,6 @@
 # 工作日志
 
-## 2026-12-25 11:50 · v7.55-dragloop-landscape-fix（页面卡片拖拽抖动 + 切页循环 + 横屏适配再修）
+## 2026-12-25 11:42 · v7.55-dragloop-landscape-fix（页面卡片拖拽抖动 + 切页循环 + 横屏适配再修）
 
 **用户反馈**：① 页面卡片拖动抖动；② 新闻页左滑没有下一页变成点击动作，建议页面循环；③ 横屏 AI 窗适配又异常（居中、高度异常）。
 
@@ -13,7 +13,7 @@
    - `realDisplaySize()` 同样改用全局显示器；
    - 新增 `installDisplayRotationWatcher()`：注册 `DisplayManager.DisplayListener`，旋转变化时连续两次（立即 + 160ms）重算 `applyFloatingWindow()` + `clampPanelToSafeTop()`（浮层模式下 Activity 在后台，config 回调可能延迟/不来）；`onDestroy` 注销。
 
-**校验**：`assembleRelease` BUILD SUCCESSFUL；versionCode 293 / `7.55-dragloop-landscape-fix`；签名前缀 `d1bb29c2`；APK 190,411,030 字节 / MD5 `f2bb3965a815e5478602b306bda3c744`；红线 3 文件包内=源码（`a5680a0d…` / `5c02b901…` / `bf8834de…`）；旧 v7.54 已清理，`/workspace` 只留 v7.55；分享卡 11:50 推送成功。
+**校验**：`assembleRelease` BUILD SUCCESSFUL；versionCode 293 / `7.55-dragloop-landscape-fix`；签名前缀 `d1bb29c2`；APK 190,411,030 字节 / MD5 `f2bb3965a815e5478602b306bda3c744`；红线 3 文件包内=源码（`a5680a0d…` / `5c02b901…` / `bf8834de…`）；旧 v7.54 已清理，`/workspace` 只留 v7.55；分享卡 11:42 推送成功。
 
 ## 2026-12-25 10:45 · v7.54-landscape-rotate-fix（修复横屏切回竖屏窗口异常）
 
