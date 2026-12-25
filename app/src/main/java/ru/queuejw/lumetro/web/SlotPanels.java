@@ -1919,6 +1919,41 @@ public final class SlotPanels {
             diyColor(s8, "未选中底色", style::getSlotBarInactiveBgColor, style::setSlotBarInactiveBgColor);
             diyImage(s8, "底部栏背景图片", store.SLOT_BAR);
 
+            // 9. v7.52: AI 窗口键帽（专属窗框风格，0=原生圆角）
+            LinearLayout s9 = diySection(box, "AI 窗口键帽");
+            diyOption(s9, "窗框键帽风格", style.getAiWindowKeycapStyle(),
+                    ru.queuejw.lumetro.components.ui.keycap.UiKeycap.WIN_STYLE_NAMES,
+                    style::setAiWindowKeycapStyle);
+            diySlider(s9, "窗框圆角", 0, 48, style.getAiWindowKeycapCornerDp(), "dp", style::setAiWindowKeycapCornerDp);
+            diySlider(s9, "键帽厚度", 0, 20, style.getAiWindowKeycapDepthDp(), "dp", style::setAiWindowKeycapDepthDp);
+            diyColor(s9, "键面顶部色", style::getAiWindowKeycapTopColor, style::setAiWindowKeycapTopColor);
+            diyColor(s9, "底座/底唇色", style::getAiWindowKeycapBottomColor, style::setAiWindowKeycapBottomColor);
+            diySlider(s9, "边框不透明度", 0, 100, style.getAiWindowKeycapFrameAlpha(), "%", style::setAiWindowKeycapFrameAlpha);
+
+            // 10. v7.52: 顶部标签按钮键帽（快捷/全局/文件/新闻）
+            LinearLayout s10 = diySection(box, "顶部标签按钮键帽");
+            diyOption(s10, "标签键帽风格", style.getTopTabKeycapStyle(),
+                    ru.queuejw.lumetro.components.ui.keycap.UiKeycap.TAB_STYLE_NAMES,
+                    style::setTopTabKeycapStyle);
+            diySlider(s10, "键帽圆角", 0, 24, style.getTopTabKeycapCornerDp(), "dp", style::setTopTabKeycapCornerDp);
+            diySlider(s10, "键帽厚度", 0, 8, style.getTopTabKeycapDepthDp(), "dp", style::setTopTabKeycapDepthDp);
+            diyColor(s10, "选中键面顶部色", style::getTopTabKeycapTopColor, style::setTopTabKeycapTopColor);
+            diyColor(s10, "选中底座/下划线色", style::getTopTabKeycapBottomColor, style::setTopTabKeycapBottomColor);
+            diyColor(s10, "未选中顶部色", style::getTopTabInactiveTopColor, style::setTopTabInactiveTopColor);
+            diyColor(s10, "未选中底座色", style::getTopTabInactiveBottomColor, style::setTopTabInactiveBottomColor);
+
+            // 11. v7.52: 底部标签按钮键帽（搜索/对话/自定义模式）
+            LinearLayout s11 = diySection(box, "底部标签按钮键帽");
+            diyOption(s11, "标签键帽风格", style.getSlotTabKeycapStyle(),
+                    ru.queuejw.lumetro.components.ui.keycap.UiKeycap.TAB_STYLE_NAMES,
+                    style::setSlotTabKeycapStyle);
+            diySlider(s11, "键帽圆角", 0, 24, style.getSlotTabKeycapCornerDp(), "dp", style::setSlotTabKeycapCornerDp);
+            diySlider(s11, "键帽厚度", 0, 8, style.getSlotTabKeycapDepthDp(), "dp", style::setSlotTabKeycapDepthDp);
+            diyColor(s11, "选中键面顶部色", style::getSlotTabKeycapTopColor, style::setSlotTabKeycapTopColor);
+            diyColor(s11, "选中底座/下划线色", style::getSlotTabKeycapBottomColor, style::setSlotTabKeycapBottomColor);
+            diyColor(s11, "未选中顶部色", style::getSlotTabInactiveTopColor, style::setSlotTabInactiveTopColor);
+            diyColor(s11, "未选中底座色", style::getSlotTabInactiveBottomColor, style::setSlotTabInactiveBottomColor);
+
             box.addView(drawerItem("恢复外观默认", () ->
                     confirmAction("恢复 AI 窗外观默认？", "将清空所有 DIY 外观与导入的图片。", () -> {
                         style.reset();

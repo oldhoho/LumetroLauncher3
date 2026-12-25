@@ -190,6 +190,12 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
     private var isFullscreen = false
     private var fullscreenCheckHandler = Handler(Looper.getMainLooper())
     private var fullscreenCheckRunnable: Runnable? = null
+    private var fullscreenCheckPending = false
+
+    // v7.53: 顶部浮层 Toast（无障碍浮层 z-order 最高，不被 AI 窗/工作台/键盘遮挡）
+    private var topToastView: android.view.View? = null
+    private var topToastRunnable: Runnable? = null
+    private val topToastHandler = Handler(Looper.getMainLooper())
 
     // ===== v7.06: AI 浮层层级让出——窗口列表快照差集 =====
     // 不依赖 AccessibilityEvent 的 packageName/windowId 归属（AI 窗内触发的
@@ -212,13 +218,88 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
     private val screenshotExecutor: ExecutorService =
         ThreadPoolExecutor(1, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(10))
 
+    /**
+     * v7.53: 顶部居中系统级提示条（TYPE_ACCESSIBILITY_OVERLAY，层级高于 AI 窗/工作台/键盘），
+     * 替代会被遮挡的系统 Toast；单例复用，重复调用只替换文本并顺延消失时间。
+     */
+    fun showTopToastOverlay(text: String, durationMs: Long): Boolean {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            topToastHandler.post { showTopToastOverlay(text, durationMs) }
+            return true
+        }
+        return try {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+                ?: return false
+            val dm = resources.displayMetrics
+            val d = dm.density
+            topToastRunnable?.let { topToastHandler.removeCallbacks(it) }
+            topToastView?.let { runCatching { wm.removeView(it) } }
+            topToastView = null
+            topToastRunnable = null
+
+            val tv = android.widget.TextView(this).apply {
+                this.text = text
+                setTextColor(0xFFFFFFFF.toInt())
+                textSize = 13f
+                gravity = android.view.Gravity.CENTER
+                maxLines = 2
+                setPadding((16 * d).toInt(), (9 * d).toInt(), (16 * d).toInt(), (9 * d).toInt())
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(0xEE26262A.toInt())
+                    cornerRadius = 12f * d
+                    setStroke((1 * d).toInt().coerceAtLeast(1), 0x44FFFFFF)
+                }
+            }
+            var statusH = 0
+            try {
+                val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+                if (id > 0) statusH = resources.getDimensionPixelSize(id)
+            } catch (_: Throwable) {}
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1)
+                android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            else
+                @Suppress("DEPRECATION") android.view.WindowManager.LayoutParams.TYPE_SYSTEM_OVERLAY
+            val lp = android.view.WindowManager.LayoutParams(
+                android.view.WindowManager.LayoutParams.WRAP_CONTENT,
+                android.view.WindowManager.LayoutParams.WRAP_CONTENT,
+                type,
+                android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                        android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                android.graphics.PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL
+                y = statusH + (10 * d).toInt()
+            }
+            wm.addView(tv, lp)
+            topToastView = tv
+            val r = Runnable {
+                try {
+                    if (topToastView === tv) {
+                        topToastView = null
+                        topToastRunnable = null
+                        runCatching { wm.removeView(tv) }
+                    }
+                } catch (_: Throwable) {}
+            }
+            topToastRunnable = r
+            topToastHandler.postDelayed(r, durationMs.coerceIn(1200L, 5000L))
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
 
         try {
             serviceInfo?.let { info ->
-                info.eventTypes = AccessibilityEvent.TYPES_ALL_MASK
+                info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                        AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+                        AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED
                 info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
                 info.flags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                         AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE or
@@ -423,6 +504,11 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
             }
             // v7.10: 浮层自身触发的附属菜单不收起 AI 窗——菜单是浮层窗口的子窗口，
             // 收起浮层会连菜单一起销毁；且子窗口 z-order 本就在浮层之上，无需让出。
+            // v7.53: 本包 ACCESSIBILITY_OVERLAY（工作台/手势条/顶部 Toast）不是弹窗，直接纳入基线。
+            if (pkg == selfPkg && type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) {
+                floatYieldSnapshot.add(w.id)
+                continue
+            }
             if (isFloatAttachedMenu(w, type, pkg, aiFloatWindowId, selfPkg, screenW, screenH)) {
                 floatYieldSnapshot.add(w.id)
                 floatAttachedMenuIds.add(w.id)
@@ -565,12 +651,18 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
                     }
                 }
                 AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                    // v7.52: 复用同一个 Runnable，避免每次内容变化都新建对象；防抖 500ms 不变。
-                    if (fullscreenCheckRunnable == null) {
-                        fullscreenCheckRunnable = Runnable { checkFullscreenState(lastPackage) }
+            // v7.53: 只接受三类事件（去掉 TYPES_ALL_MASK 的点击/滚动/焦点/文本变化洪流），
+            // 内容变化继续做 500ms 节流，且排队期间不再每次 remove/post 抢占主线程消息队列。
+            if (!fullscreenCheckPending) {
+                fullscreenCheckPending = true
+                if (fullscreenCheckRunnable == null) {
+                    fullscreenCheckRunnable = Runnable {
+                        fullscreenCheckPending = false
+                        checkFullscreenState(lastPackage)
                     }
-                    fullscreenCheckHandler.removeCallbacks(fullscreenCheckRunnable!!)
-                    fullscreenCheckHandler.postDelayed(fullscreenCheckRunnable!!, 500)
+                }
+                fullscreenCheckHandler.postDelayed(fullscreenCheckRunnable!!, 500)
+            }
                 }
             }
         } catch (e: Exception) {
@@ -769,6 +861,16 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
         screenContentController = null
         screenshotExecutor.shutdownNow()
         fullscreenCheckHandler.removeCallbacksAndMessages(null)
+        fullscreenCheckPending = false
+        topToastRunnable?.let { topToastHandler.removeCallbacks(it) }
+        topToastRunnable = null
+        topToastView?.let { v ->
+            try {
+                (getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager)
+                    ?.removeView(v)
+            } catch (_: Throwable) {}
+        }
+        topToastView = null
         try {
             receiver?.let { unregisterReceiver(it) }
             appReceiver?.let { unregisterReceiver(it) }

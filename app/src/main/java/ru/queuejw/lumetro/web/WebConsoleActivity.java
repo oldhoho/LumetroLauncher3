@@ -1026,7 +1026,8 @@ public class WebConsoleActivity extends Activity {
                     android.view.WindowManager.LayoutParams.MATCH_PARENT,
                     android.view.WindowManager.LayoutParams.MATCH_PARENT,
                     type,
-                    android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                            | android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                             // v6.95: 去掉 FLAG_LAYOUT_NO_LIMITS——它让浮层窗口无视系统窗口
                             // 边界，getWindowVisibleDisplayFrame 拿不到键盘高度，键盘避让失效。
                             | android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
@@ -1106,9 +1107,9 @@ public class WebConsoleActivity extends Activity {
                 return;
             }
 
-            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-            int screenW = dm.widthPixels;
-            int screenH = dm.heightPixels;
+            int[] real = realDisplaySize();
+            int screenW = real[0];
+            int screenH = real[1];
             boolean landscape = isAiLandscape();
             int statusBarH = aiStatusBarHeight();
             // v7.49: 以浮层根实际高度为准（首次未 layout 时退回 screenH）；
@@ -1188,14 +1189,15 @@ public class WebConsoleActivity extends Activity {
             android.view.Window win = getWindow();
             if (win == null) return;
             android.view.WindowManager.LayoutParams lp = win.getAttributes();
-            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-            boolean landscape = dm.widthPixels > dm.heightPixels;
+            int[] real = realDisplaySize();
+            int screenW = real[0], screenH = real[1];
+            boolean landscape = isAiLandscape();
             int bottomPx = landscape ? 0 : dp(vOffset);
-            int wPx = landscape ? Math.max(1, dm.widthPixels / 2)
-                    : Math.max(1, (int) (dm.widthPixels * Math.min(Math.max(wRatio, 0.5f), 1.0f)));
-            int hPx = landscape ? dm.heightPixels
-                    : Math.max(1, (int) (dm.heightPixels * Math.min(Math.max(hRatio, 0.1f), 1.0f)));
-            int maxH = Math.max(1, dm.heightPixels - aiStatusBarHeight() - bottomPx);
+            int wPx = landscape ? Math.max(1, screenW / 2)
+                    : Math.max(1, (int) (screenW * Math.min(Math.max(wRatio, 0.5f), 1.0f)));
+            int hPx = landscape ? screenH
+                    : Math.max(1, (int) (screenH * Math.min(Math.max(hRatio, 0.1f), 1.0f)));
+            int maxH = Math.max(1, screenH - aiStatusBarHeight() - bottomPx);
             if (hPx > maxH) hPx = maxH;
             lp.width = wPx; lp.height = hPx;
             lp.gravity = landscape
@@ -1222,21 +1224,59 @@ public class WebConsoleActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
-    /** v7.50/v7.52: 横屏判定——配置方向优先（旋转瞬间 root 仍是旧尺寸，优先读 cfg 避免错判），
-     *  其次浮层根真实尺寸，最后 DisplayMetrics。 */
-    private boolean isAiLandscape() {
+    /** v7.53: 真实显示宽高（旋转后不依赖可能滞后的 Activity resources）。 */
+    private int[] realDisplaySize() {
         try {
-            android.content.res.Configuration cfg = getResources().getConfiguration();
-            if (cfg != null) {
-                if (cfg.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) return true;
-                if (cfg.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT) return false;
+            android.view.Display d = null;
+            if (aiWm != null) d = aiWm.getDefaultDisplay();
+            if (d == null) {
+                android.hardware.display.DisplayManager dmgr =
+                        (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
+                if (dmgr != null) d = dmgr.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+            }
+            if (d != null) {
+                android.graphics.Point p = new android.graphics.Point();
+                d.getRealSize(p);
+                if (p.x > 0 && p.y > 0) return new int[]{p.x, p.y};
             }
         } catch (Throwable ignored) {}
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        return new int[]{dm.widthPixels, dm.heightPixels};
+    }
+
+    /** v7.53: 横屏判定——以真实显示尺寸为第一来源（旋转后 Activity 退后台/配置滞后时
+     *  resources 可能仍是旧方向，导致横屏被误判为竖屏而居中）；再兜底 root 真实尺寸、
+     *  配置方向、resources 尺寸。 */
+    private boolean isAiLandscape() {
+        // 1) 默认显示器真实宽高（随系统旋转即时更新）
+        try {
+            android.view.Display d = null;
+            if (aiWm != null) d = aiWm.getDefaultDisplay();
+            if (d == null) {
+                android.hardware.display.DisplayManager dmgr =
+                        (android.hardware.display.DisplayManager) getSystemService(DISPLAY_SERVICE);
+                if (dmgr != null) d = dmgr.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+            }
+            if (d != null) {
+                android.graphics.Point p = new android.graphics.Point();
+                d.getRealSize(p);
+                if (p.x > 0 && p.y > 0 && p.x != p.y) return p.x > p.y;
+            }
+        } catch (Throwable ignored) {}
+        // 2) 浮层根实际宽高
         try {
             if (aiFloatRoot != null) {
                 int rw = aiFloatRoot.getWidth();
                 int rh = aiFloatRoot.getHeight();
                 if (rw > 0 && rh > 0) return rw > rh;
+            }
+        } catch (Throwable ignored) {}
+        // 3) 配置方向
+        try {
+            android.content.res.Configuration cfg = getResources().getConfiguration();
+            if (cfg != null) {
+                if (cfg.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) return true;
+                if (cfg.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT) return false;
             }
         } catch (Throwable ignored) {}
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
@@ -1354,8 +1394,10 @@ public class WebConsoleActivity extends Activity {
                     int newIme = ime.bottom;
                     boolean changed = newIme != aiImeInsetsHeight;
                     aiImeInsetsHeight = newIme;
-                    updateKeyboardLift();
-                    if (changed) logD(TAG_AI_FLOAT, "ime insets=" + aiImeInsetsHeight);
+                    if (changed) {
+                        updateKeyboardLift();
+                        logD(TAG_AI_FLOAT, "ime insets=" + aiImeInsetsHeight);
+                    }
                 } catch (Throwable t) { logD(TAG_AI_FLOAT, "ime insets err=" + t); }
                 return insets;   // 不消费，继续分发给子 View
             });

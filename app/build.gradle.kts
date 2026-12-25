@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 290
-        versionName = "7.52-landscape-perf-tabcap"
+        versionCode = 291
+        versionName = "7.53-landscape-hwaccel-toptoast-keycapdiy"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

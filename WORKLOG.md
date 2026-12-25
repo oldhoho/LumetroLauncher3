@@ -1,5 +1,20 @@
 # 工作日志
 
+## 2026-12-25 08:38 · v7.53-landscape-hwaccel-toptoast-keycapdiy（横屏仍卡追因 + 横屏窗口回左半屏 + 全量顶部 Toast + 键帽设置进汉堡 DIY）
+
+**用户反馈**：① 卡顿稍好但仍卡；② 横屏 AI 窗又居中了；③ 启动器 toast 全改顶部不受遮挡；④ 没看到 AI 窗口键帽设置在哪。
+
+**根因与修复**：
+1. **横屏窗口居中**：v7.52 把 `isAiLandscape()` 改为 Configuration 优先，但 `WebConsoleActivity` 退后台时 resources 配置会滞后仍为竖屏 → 横屏被误判、回退 `BOTTOM|CENTER_HORIZONTAL`。改为：真实 Display 尺寸（`getRealSize`）→ root 真实尺寸 → Configuration → DisplayMetrics；新增 `realDisplaySize()`，`applyFloatingWindow`/`applyFallbackActivityWindow` 的屏幕宽高也改用真实显示尺寸。
+2. **仍卡**：
+   - 无障碍服务 `info.eventTypes = TYPES_ALL_MASK` 导致点击/滚动/焦点/文本变化等洪流事件全部跨进程回调主线程；收窄为 `WINDOW_STATE_CHANGED | WINDOW_CONTENT_CHANGED | NOTIFICATION_STATE_CHANGED`；内容变化 500ms 节流加 `fullscreenCheckPending`，排队期间不再逐事件 remove/post。
+   - AI 浮层 `WindowManager.LayoutParams` 缺少 `FLAG_HARDWARE_ACCELERATED`，浮层里的 WebView 实际走软件绘制；给 `aiFloatLp`、工作台窗口、横屏手势条补上硬件加速标志。
+   - Insets 回调仅在 IME 高度变化时才调 `updateKeyboardLift()`（避免每次 insets 分发都反射）。
+3. **Toast 全改顶部不受遮挡**：重写 `FloatToast` 三级链路：① 无障碍服务 `showTopToastOverlay`（`TYPE_ACCESSIBILITY_OVERLAY` 顶部居中，盖在 AI 窗/工作台/键盘之上，单例复用、自动消失）；② 服务未连接时用 AI 窗内顶部提示条；③ 兜底系统 Toast 强制 `Gravity.TOP`。无障碍服务把本包 `ACCESSIBILITY_OVERLAY` 窗口纳入基线，避免误判为附着菜单。
+4. **AI 窗口键帽入口**：实际设置入口在汉堡栏内嵌的「AI窗外观 DIY」（`SlotPanels.buildDiyPanel`），上一版只加到了外部 `AiFloatStyleActivity` 所以看不到。新增 3 个可折叠分组：「AI 窗口键帽」「顶部标签按钮键帽」「底部标签按钮键帽」（风格选择 + 圆角/厚度/配色），改动经 `applyDiy()` 即时生效。
+
+**校验**：`assembleRelease` BUILD SUCCESSFUL；versionCode 291 / `7.53-landscape-hwaccel-toptoast-keycapdiy`；签名前缀 `d1bb29c2`；APK 190,410,662 字节 / MD5 `9c21358efd0f3687b0ae303367a94e62`；红线 3 文件包内=源码（`a5680a0d…` / `5c02b901…` / `bf8834de…`）；dex 中「AI 窗口键帽」「顶部标签按钮键帽」「底部标签按钮键帽」「窗框键帽风格」「标签键帽风格」各 1 处；旧 v7.52 已清理，`/workspace` 只留 v7.53。
+
 ## 2026-12-24 23:52 · v7.52-landscape-perf-tabcap（横屏卡顿修复 + AI 窗/顶部标签/底部标签专属键帽）
 
 **用户反馈**：① 横屏模式非常卡，排查原因；② 给 AI 窗以及窗内顶部、底部标签按钮增加键帽设置，键帽风格要针对性重新设计几种。

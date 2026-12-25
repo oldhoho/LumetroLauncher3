@@ -2,7 +2,7 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-24 23:52**，当前版本 **v7.52-landscape-perf-tabcap / versionCode 290**。
+> 最后更新：**2026-12-25 08:38**，当前版本 **v7.53-landscape-hwaccel-toptoast-keycapdiy / versionCode 291**。
 > ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40–v7.42 移植 DailyHot 到「新闻」tab；v7.43 按用户偏好收敛为「关注 + 跨平台聚合」主线，修复键盘态点击冲突与问 AI 交互/联网裸连一次性会话；v7.44 新闻页改为顶部下拉刷新并移除刷新按钮；v7.45 卡片拖拽切页、筛选保滚动、移除问 AI、状态行整合与聚合修复；v7.46 小选择卡保横向滚动、状态文字弱化、关闭 AI 窗全复位、切换卡片新闻回主页；v7.47 新闻序号/排序对齐原项目、阅读器存活时禁收 AI 浮层、切页去回弹；v7.48 切页 1:1 跟手 + 邻接页预览整页衔接、工作台键帽上下左右四向间距、AI 窗高度上限锁状态栏下沿（含垂直偏移）；v7.49 迁移旧 100% 高度遗留 + 以浮层根真实高度二次校准、横屏左半屏 AI 窗 + 右半屏九键键盘联动；v7.50 横屏 AI 窗强制左半屏（多来源判定 + 布局后二次校准）、底部居中手势条上滑展开悬浮窗、工作台适配到右半屏顶部、修复横屏顶部标签点击无效；v7.51 移除老版横屏九键键盘，右半屏仅保留工作台条 + 底部手势条；v7.52 修复横屏卡顿（无障碍窗口轮询限时/快路径、IME 轮询 insets 生效即停、applyFloatingWindow 去重与旋转尺寸回退）+ AI 窗/顶部标签/底部标签专属键帽**，当前交付 v7.52；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，v7.32–v7.51 本地已提交待推送（v7.52 一并提交推送）。
 
 ---
@@ -11,18 +11,24 @@
 
 LumetroLauncher3 是基于无障碍服务的 Android 第三方桌面，内置 CodexWeb AI 对话 sidecar（proot + Alpine + Python 后端 + WebView，直连 DeepSeek）。当前迭代重点已从"视觉闭环/任务记录"转向**浮层交互体验**：把搜索/AI对话/模式做成**真·系统浮层**（TYPE_APPLICATION_OVERLAY），覆盖在任意前台应用上方；HOME 恢复为**纯壁纸空白桌面**；修键盘避让、系统键收浮层。
 
-### 当前交付状态（v7.52，已构建）
+### 当前交付状态（v7.53，已构建）
 
 | 项 | 值 |
 |---|---|
-| APK | `/workspace/Lumetro-v7.52-landscape-perf-tabcap.apk` |
-| 大小 / MD5 | 190,408,986 字节 / `ee6a253901141a7568d08e21bd565808` |
-| 版本 | versionCode 290 / `7.52-landscape-perf-tabcap` |
+| APK | `/workspace/Lumetro-v7.53-landscape-hwaccel-toptoast-keycapdiy.apk` |
+| 大小 / MD5 | 190,410,662 字节 / `9c21358efd0f3687b0ae303367a94e62` |
+| 版本 | versionCode 291 / `7.53-landscape-hwaccel-toptoast-keycapdiy` |
 | 签名 | SHA-256 前缀 `d1bb29c2`（与 v7.02–v7.23 同签名，可直接覆盖安装；原 `6cf443dc` 的 debug.keystore 随沙箱重置丢失，从 v7.01 及更早升级需先卸载） |
 | 后端红线 | `codexd.py` MD5 `a5680a0d9200e7c520fa5cfa95804150`（包内=源码，未动）；`index.html` MD5 `5c02b9015db5e622f9a0fa29aae9084c` 与 v7.01 一致；`chat.html` 仅加新闻问 AI 可选参数，包内=源码 `bf8834de…` |
 | 分享卡 | v7.52 12-25 08:07 推送成功；v7.51 23:27 推送成功；v7.50 23:20 推送成功；v7.49 22:21 推送成功；v7.48 22:09 推送成功；v7.47 15:38 重推成功、15:39 用户指定 app 再推成功；v7.46 14:27 重推成功；v7.45 已推送成功；v7.44 13:16 已推送成功；v7.43 推送被用户中断；v7.42 12:26 已推送成功；v7.41 12:13 `-32603 user cancelled`，已用文件卡片兜底；v7.40 12:04 已推送成功；v7.39 22:32 已推送成功（推过两次）；v7.38 21:57 已推送成功；v7.37 21:05 已推送成功；v7.36 20:59 已推送成功；v7.35 19:46 已推送成功；v7.34 19:26 已推送成功；v7.33 19:06 已推送成功；v7.31 16:49 已推成功；v7.32 首次 `-32001` 超时、重试 `-32603 user cancelled`，已用文件卡片兜底 |
-| 旧包 | v7.51 及更早 `/workspace/*.apk` 已归档清理，只留 v7.52 |
-| WORKLOG | 已记录到 v7.52 |
+| 旧包 | v7.52 及更早 `/workspace/*.apk` 已归档清理，只留 v7.53 |
+| WORKLOG | 已记录到 v7.53 |
+
+### v7.53 关键实现要点
+- **横屏回左半屏**：`isAiLandscape()` 改为真实 Display `getRealSize()` 优先（Activity 退后台 resources 配置滞后不再误判）→ root 真实尺寸 → Configuration → DisplayMetrics；新增 `realDisplaySize()` 统一屏幕宽高。
+- **持续降卡**：无障碍事件收窄为 3 类（去掉 `TYPES_ALL_MASK` 点击/滚动/焦点/文本变化洪流），`WINDOW_CONTENT_CHANGED` 改 `fullscreenCheckPending` 节流；`aiFloatLp`/工作台/横屏手势条补 `FLAG_HARDWARE_ACCELERATED`（浮层内 WebView 不再软件绘制）；Insets 仅变化时反射/重算。
+- **顶部 Toast**：`FloatToast` 优先走无障碍服务 `showTopToastOverlay`（`TYPE_ACCESSIBILITY_OVERLAY` 顶部居中，最顶层且不抢焦点/不拦触摸），其次 AI 窗内顶部条，最后 `Gravity.TOP` 系统 Toast。
+- **键帽设置入口**：在 `SlotPanels.buildDiyPanel`（汉堡 → AI窗外观 DIY）新增「AI 窗口键帽」「顶部标签按钮键帽」「底部标签按钮键帽」三个折叠分组；`AiFloatStyleActivity` 内保留同项。
 
 ### v7.52 关键实现要点
 - **横屏卡顿修复**：① `SidebarAccessibilityService` 浮动窗让出差集轮询由永久 120ms 改为浮层隐藏/超过 2.5s 自动停（250ms），无新窗口时纯内存快路径，`WINDOW_CONTENT_CHANGED` 复用单例 Runnable；② `WebConsoleActivity` IME 兜底轮询在 API30+ insets 回调生效后自行退出、去掉每 tick `logD`；③ `applyFloatingWindow(boolean force)` 用 `applyKey` 去重避免焦点/新 Intent/配置回调反复重建 Drawable/模糊窗/遍历 View 树/注入 CSS；④ `isAiLandscape()` 改为 Configuration 方向优先，root 尺寸与方向不符回退 screen 尺寸；横屏模糊窗 gravity 改 `BOTTOM|LEFT`。
