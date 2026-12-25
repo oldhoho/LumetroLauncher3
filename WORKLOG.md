@@ -8,7 +8,7 @@
 1. **数字匹配缺失**：`AppListPanel.matchAppsFromAiQuery` / `AppMatcher.match` / `QuickMatcher.score` 都是严格两层（完全命中 + 首字母/T9 前缀），`交管12123` 的 `firstLetters=jg12123`、`firstEncoded=5412123`，输入 `123` 既不完全相等也不是前缀 → 0 命中。新增 `digitMatchBase`：仅当 q 全为数字时，提取名称中的连续数字段做「完全=50000 / 前缀=30000 / 包含=20000」，兜底 `nameLow.contains(q)=15000`，并入层2 的 max 基座；层1 完全命中仍 100000 压顶，字母输入不触发数字层零噪音。等价逻辑核算：`交管12123` 输 `123`→20000、`12`→30000、`12123`→50000；`铁路12306` 输 `123`→30000；`微信` 输 `123`→0。
 2. **已冻结首点误收窗**：`WorkbenchOverlay.createAppItem` 的 `Mode.NORMAL` 点击开头无条件 `hideFloatForOutsideAction()`，导致只解冻（未启动）就收起 AI 窗、清空搜索框与结果。改为先判 `isFrozen && packageName.isNotEmpty()` → 仅 `unfreezeApp()`，不调 `hideFloatForOutsideAction()`；`isSearchMode` 下 `getFilteredApps()` 不过滤冻结项，`refreshAppSlots()` 只刷新图标（❄ 消失）并保留当前搜索结果，Toast 提示「已解冻 xx，再次点击启动」；第二次点击才 `switchToApp()` 启动，隐藏交由「已启动/新窗口」契机统一处理。
 
-**校验**：`assembleRelease` BUILD SUCCESSFUL；versionCode 294 / `7.56-t9-digit-unfreeze-tap`；签名前缀 `d1bb29c2`；APK 190,411,590 字节 / MD5 `99b826288ba44151086142ee3a5a66d8`；红线 3 文件包内=源码（`a5680a0d…` / `5c02b901…` / `bf8834de…`）；R8 mapping 确认 `AppListPanel.digitMatchBase`、`QuickMatcher.digitMatchBase` 编入，dex 含「已解冻 」「再次点击启动」；旧 v7.55 已清理，`/workspace` 只留 v7.56。
+**校验**：`assembleRelease` BUILD SUCCESSFUL；versionCode 294 / `7.56-t9-digit-unfreeze-tap`；签名前缀 `d1bb29c2`；APK 190,411,590 字节 / MD5 `99b826288ba44151086142ee3a5a66d8`；红线 3 文件包内=源码（`a5680a0d…` / `5c02b901…` / `bf8834de…`）；R8 mapping 确认 `AppListPanel.digitMatchBase`、`QuickMatcher.digitMatchBase` 编入，dex 含「已解冻 」「再次点击启动」；旧 v7.55 已清理，`/workspace` 只留 v7.56。分享卡 14:18 推送成功；已推送 GitHub 远端 `3ab1eff`。
 
 ## 2026-12-25 12:08 · GitHub 推送恢复（v7.32–v7.55 共 45 提交 + README 重做 + About）
 
