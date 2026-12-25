@@ -1,5 +1,16 @@
 # 工作日志
 
+## 2026-12-25 12:15 · docs: 重做 README 主页介绍 + 最新界面截图（推送被 GitHub 只读凭据拒绝）
+
+**用户要求**：推送到 GitHub，并连同主页介绍重做。
+
+**已完成**：
+- 重写 `README.md`：以「AI 悬浮窗」为核心重写定位（顶部快捷/全局/文件/新闻四标签 + 底部搜索/对话/模式三槽、卡片拖拽循环切页、键帽 DIY、顶部 Toast、横屏左半屏、内置 CodexWeb 后端、手机控制视觉闭环、新闻热榜六源聚合、系统与性能），版本徽章更新 7.55，保留 CodexWeb 协作接口表 / 权限表 / 安装 / 开发环境 / GPL-3.0 声明，删除已过时的 v6.66 双页架构段落。
+- 新增 `github/screens/` 8 张最新实机截图（主屏 / 快捷 / 全局 / 文件 / 新闻 / 对话 / 模式 / 运行中），压缩到宽 540px（共约 844KB），README 顶部两行四列展示。
+- 本地提交 `9595677`。
+
+**推送失败**：通过 GitHub 连接器获取的 token 为只读集成凭据（`GET /user` = oldhoho、`GET /repo` permissions 显示 admin 但写接口均返回 `403 Resource not accessible by integration`；`git push` 返回 `403 Permission ... denied`）。无法推送 v7.32–v7.55 共 43 个本地提交，也无法更新仓库 About（description/topics）。需在 CodeBuddy 设置 → 连接器 → GitHub 重新授权具备写权限的凭据后再推。
+
 ## 2026-12-25 11:42 · v7.55-dragloop-landscape-fix（页面卡片拖拽抖动 + 切页循环 + 横屏适配再修）
 
 **用户反馈**：① 页面卡片拖动抖动；② 新闻页左滑没有下一页变成点击动作，建议页面循环；③ 横屏 AI 窗适配又异常（居中、高度异常）。
