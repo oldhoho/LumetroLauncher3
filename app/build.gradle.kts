@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 293
-        versionName = "7.55-dragloop-landscape-fix"
+        versionCode = 294
+        versionName = "7.56-t9-digit-unfreeze-tap"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

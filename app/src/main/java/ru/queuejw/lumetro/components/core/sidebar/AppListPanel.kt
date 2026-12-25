@@ -2307,6 +2307,31 @@ class AppListPanel(
         onAppsChanged(visibleApps.sortedBy { it.mName })
     }
 
+    /** v7.56: 纯数字输入（如 "123"）与名称中的数字段（如 "交管12123"）匹配。
+     *  原先只比 firstLetters / firstEncoded 的前缀，数字夹在中文后面时永远搜不到。
+     *  数字段完全命中 > 前缀 > 包含 > 名称任意处包含；仅对纯数字 q 生效，避免字母输入噪音。 */
+    private fun digitMatchBase(nameLow: String, q: String): Int {
+        if (q.isEmpty() || !q.all { it in '0'..'9' }) return 0
+        var best = 0
+        var i = 0
+        while (i < nameLow.length) {
+            if (nameLow[i] in '0'..'9') {
+                val start = i
+                while (i < nameLow.length && nameLow[i] in '0'..'9') i++
+                val seg = nameLow.substring(start, i)
+                val s = when {
+                    seg == q -> 50000
+                    seg.startsWith(q) -> 30000
+                    seg.contains(q) -> 20000
+                    else -> 0
+                }
+                if (s > best) best = s
+            } else i++
+        }
+        if (best == 0 && nameLow.contains(q)) best = 15000
+        return best
+    }
+
     /** v3.2.34: AI 窗严格两层匹配（用户定调）——
      *  层1「完全命中」：仅当输入与 App 英文名 / 中文名 / 数字名**完全相等**才算精确，
      *     给压倒性 tier，永远排在最前；不再认全拼前缀、包含、英文名前缀、应用名包含等
@@ -2416,9 +2441,11 @@ class AppListPanel(
                     cache.firstEncoded.startsWith(t9) -> 450  // T9 首字母前缀（短输入）
                     else -> 0
                 }
-                val base = maxOf(firstBase, t9Base)
+                val digitBase = digitMatchBase(nameLow, q)     // v7.56: 纯数字 → 名称数字段
+                val base = maxOf(firstBase, t9Base, digitBase)
                 if (base > 0) {
-                    if (firstBase >= t9Base) firstHits++ else t9Hits++
+                    if (digitBase >= firstBase && digitBase >= t9Base) t9Hits++
+                    else if (firstBase >= t9Base) firstHits++ else t9Hits++
                     scored.add(SearchResult(app, 10000 + base + clickBonus, ""))
                 }
             }

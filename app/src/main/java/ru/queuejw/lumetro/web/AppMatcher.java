@@ -129,6 +129,33 @@ public final class AppMatcher {
         return parts;
     }
 
+    /** v7.56: 纯数字输入（如 "123"）与名称中的数字段（如 "交管12123"）匹配。 */
+    private static int digitMatchBase(String nameLow, String q) {
+        if (q.isEmpty()) return 0;
+        for (int i = 0; i < q.length(); i++) {
+            char c = q.charAt(i);
+            if (c < '0' || c > '9') return 0;
+        }
+        int best = 0;
+        int i = 0;
+        while (i < nameLow.length()) {
+            char ch = nameLow.charAt(i);
+            if (ch >= '0' && ch <= '9') {
+                int start = i;
+                while (i < nameLow.length() && nameLow.charAt(i) >= '0' && nameLow.charAt(i) <= '9') i++;
+                String seg = nameLow.substring(start, i);
+                int s;
+                if (seg.equals(q)) s = 50000;
+                else if (seg.startsWith(q)) s = 30000;
+                else if (seg.contains(q)) s = 20000;
+                else s = 0;
+                if (s > best) best = s;
+            } else i++;
+        }
+        if (best == 0 && nameLow.contains(q)) best = 15000;
+        return best;
+    }
+
     /** 与 AppListPanel 两层匹配一致，返回排序后的应用（最多 50）。 */
     public static List<App> match(String query, List<App> apps) {
         List<App> empty = new ArrayList<>();
@@ -176,7 +203,8 @@ public final class AppMatcher {
             if (cache.firstEncoded.equals(t9)) t9Base = 600;
             else if (cache.firstEncoded.startsWith(t9)) t9Base = 450;
             else t9Base = 0;
-            int base = Math.max(firstBase, t9Base);
+            int digitBase = digitMatchBase(nameLow, q); // v7.56: 纯数字 → 名称数字段
+            int base = Math.max(Math.max(firstBase, t9Base), digitBase);
             if (base > 0) scored.add(new Scored(app, 10000 + base));
         }
         scored.sort((x, y) -> Integer.compare(y.score, x.score));

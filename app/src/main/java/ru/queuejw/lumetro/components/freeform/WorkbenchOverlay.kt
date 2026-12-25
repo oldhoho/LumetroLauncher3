@@ -2609,43 +2609,45 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
         setOnClickListener {
             when (currentMode) {
                 Mode.NORMAL -> {
-                    // v6.99: 除「需要在悬浮窗内完成的操作」外，任何窗口外操作都收起 AI 浮层。
-                    // 点击应用键帽 / 快捷 / 任务流 = 离开浮层去执行别的事，先隐藏浮层。
-                    // 搜索键(createSlot1View)与上滑走 resetToLocalSearch 呼出，不在这里。
-                    hideFloatForOutsideAction()
-                    // v5.0: 字母匹配命中的快捷/任务虚拟项分流（不按包名启动应用）
-                    if (packageName.startsWith("cxsc:")) {
-                        val digit = packageName.substringAfter("cxsc:")
-                        val binding = ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings
-                            .getInstance(context).getBinding(digit)
-                        if (binding.type == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK) {
-                            // 任务回放：交给 Activity 弹窗（纯本地、零 token）
+                    // v7.56: 已冻结图标第一次点击只是「解冻」，不是启动，因此不是「已启动」的隐藏契机——
+                    // 保持 AI 窗与当前搜索结果不变，解冻后刷新图标（❄ 消失），第二次点击才启动并隐藏。
+                    if (isFrozen && packageName.isNotEmpty()) {
+                        unfreezeApp(packageName, appName)
+                    } else {
+                        // v6.99: 除「需要在悬浮窗内完成的操作」外，任何窗口外操作都收起 AI 浮层。
+                        // 点击应用键帽 / 快捷 / 任务流 = 离开浮层去执行别的事，先隐藏浮层。
+                        // 搜索键(createSlot1View)与上滑走 resetToLocalSearch 呼出，不在这里。
+                        hideFloatForOutsideAction()
+                        // v5.0: 字母匹配命中的快捷/任务虚拟项分流（不按包名启动应用）
+                        if (packageName.startsWith("cxsc:")) {
+                            val digit = packageName.substringAfter("cxsc:")
+                            val binding = ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings
+                                .getInstance(context).getBinding(digit)
+                            if (binding.type == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.AI_TASK) {
+                                // 任务回放：交给 Activity 弹窗（纯本地、零 token）
+                                try {
+                                    context.startActivity(
+                                        android.content.Intent(context, ru.queuejw.lumetro.web.WebConsoleActivity::class.java)
+                                            .putExtra("cx_replay_task", binding.value)
+                                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                    )
+                                } catch (e: Exception) {}
+                            } else {
+                                ru.queuejw.lumetro.components.core.sidebar.AppListPanel.Companion
+                                    .executeBindingForShortcut(context, binding)
+                            }
+                            resetWorkbench()
+                        } else if (packageName.startsWith("cxtask:")) {
+                            val taskId = packageName.substringAfter("cxtask:")
                             try {
                                 context.startActivity(
                                     android.content.Intent(context, ru.queuejw.lumetro.web.WebConsoleActivity::class.java)
-                                        .putExtra("cx_replay_task", binding.value)
-                                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                            .putExtra("cx_replay_task", taskId)
+                                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
                                 )
                             } catch (e: Exception) {}
-                        } else {
-                            ru.queuejw.lumetro.components.core.sidebar.AppListPanel.Companion
-                                .executeBindingForShortcut(context, binding)
-                        }
-                        resetWorkbench()
-                    } else if (packageName.startsWith("cxtask:")) {
-                        val taskId = packageName.substringAfter("cxtask:")
-                        try {
-                            context.startActivity(
-                                android.content.Intent(context, ru.queuejw.lumetro.web.WebConsoleActivity::class.java)
-                                    .putExtra("cx_replay_task", taskId)
-                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                            )
-                        } catch (e: Exception) {}
-                        resetWorkbench()
-                    } else if (packageName.isNotEmpty()) {
-                        if (isFrozen) {
-                            unfreezeApp(packageName, appName)
-                        } else {
+                            resetWorkbench()
+                        } else if (packageName.isNotEmpty()) {
                             switchToApp(packageName, appName)
                         }
                     }
@@ -3519,6 +3521,8 @@ private fun createAppItem(packageName: String, appName: String, isForeground: Bo
         manager.unfreezeApp(pkg) { success ->
             if (success) {
                 refreshAppSlots()
+                // v7.56: 明确「第一次点击只解冻、不启动」，避免用户以为启动失败
+                ru.queuejw.lumetro.utils.FloatToast.show(context, "已解冻 $name，再次点击启动", Toast.LENGTH_SHORT)
             }
         }
     }

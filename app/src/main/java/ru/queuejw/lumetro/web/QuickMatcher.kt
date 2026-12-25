@@ -57,6 +57,29 @@ object QuickMatcher {
     }
     private fun Char.isASCIIletter(): Boolean = (this in 'a'..'z') || (this in 'A'..'Z')
 
+    /** v7.56: 纯数字输入（如 "123"）与名称中的数字段（如 "交管12123"）匹配。 */
+    private fun digitMatchBase(nameLow: String, q: String): Int {
+        if (q.isEmpty() || !q.all { it in '0'..'9' }) return 0
+        var best = 0
+        var i = 0
+        while (i < nameLow.length) {
+            if (nameLow[i] in '0'..'9') {
+                val start = i
+                while (i < nameLow.length && nameLow[i] in '0'..'9') i++
+                val seg = nameLow.substring(start, i)
+                val s = when {
+                    seg == q -> 50000
+                    seg.startsWith(q) -> 30000
+                    seg.contains(q) -> 20000
+                    else -> 0
+                }
+                if (s > best) best = s
+            } else i++
+        }
+        if (best == 0 && nameLow.contains(q)) best = 15000
+        return best
+    }
+
     /**
      * 打分：0=不匹配；越高越靠前。
      * @param name 项显示名
@@ -89,7 +112,8 @@ object QuickMatcher {
             fe.startsWith(qt) -> 450
             else -> 0
         }
-        val base = maxOf(firstBase, t9Base)
+        val digitBase = digitMatchBase(nameLow, q) // v7.56: 纯数字 → 名称数字段
+        val base = maxOf(firstBase, t9Base, digitBase)
         return if (base > 0) 10000 + base + bonus else 0
     }
 }
