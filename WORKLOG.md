@@ -1,5 +1,23 @@
 # 工作日志
 
+## 2026-12-25 10:45 · v7.54-landscape-rotate-fix（修复横屏切回竖屏窗口异常）
+
+**用户反馈**：v7.53 之后从横屏切回竖屏，AI 窗窗口异常。
+
+**根因（3 处，均与旋转瞬间时序/旧方向缓存有关）**：
+1. **布局后校准拿旧方向根窗尺寸砍高度**：`clampPanelToSafeTop()` 直接读 `aiFloatRoot.getHeight()` 算 `maxH`。横屏（root 2400×1080）切竖屏瞬间 root 尚未重排，rootH=1080，而竖屏面板刚设为 0.9×2400≈2160，被 clamp 到 ~1080 并写坏 `aiPanelBaseHeight` → 竖屏窗口只剩半高。
+2. **旧方向 IME 缓存残留**：v7.52 后 API30+ insets 生效即停兜底轮询，`aiVisibleDiff` 停在横屏最后一次值；横屏输入过再切竖屏（键盘已收）时 `updateKeyboardLift()` 仍取 `max(insets=0, aiVisibleDiff=旧键盘高)` → 竖屏面板继续被压扁。
+3. **旋转时序错位无兜底**：`onConfigurationChanged` 与 Display/根窗尺寸更新时机不一致时，可能整次 apply 用旧方向 key 被去重跳过，之后 root 尺寸变了也没人再算。
+
+**修复**：
+- `clampPanelToSafeTop()`：root 宽高方向与 `isAiLandscape()` 不一致时回退 `realDisplaySize()`；`screenH` 同步用真实高度；横屏 wantW 用校准后的 rootW。
+- 新增 `aiLastAppliedLandscape`：`applyFloatingWindow()` 检测方向变化 `dirChanged` 时清零 `aiVisibleDiff/aiVisibleBaseH/aiImeInsetsHeight/aiKeyboardHeight`，应用后 `requestApplyInsets()` 重建新方向键盘高度。
+- `aiFloatRoot` 增加 OnLayoutChangeListener（`aiLastFloatRootW/H` 判重）：根窗尺寸变化（系统旋转重排）时 post 重跑 `applyFloatingWindow()` + `clampPanelToSafeTop()`。
+- `onConfigurationChanged` 先 apply 一次，再 `postDelayed 150ms` 复算一次兜住 Display 滞后。
+- `updateKeyboardLift()` 的屏幕高度改用 `realDisplaySize()[1]`，避免旋转瞬间 resources 尺寸滞后。
+
+**校验**：`assembleRelease` BUILD SUCCESSFUL；versionCode 292 / `7.54-landscape-rotate-fix`；签名前缀 `d1bb29c2`；APK 190,410,798 字节 / MD5 `c72130144f45ca0ce2d104c019467de4`；红线 3 文件包内=源码（`a5680a0d…` / `5c02b901…` / `bf8834de…`）；旧 v7.53 已清理，`/workspace` 只留 v7.54；分享卡两次 `-32001 Request timed out`，已用文件卡片兜底。
+
 ## 2026-12-25 08:38 · v7.53-landscape-hwaccel-toptoast-keycapdiy（横屏仍卡追因 + 横屏窗口回左半屏 + 全量顶部 Toast + 键帽设置进汉堡 DIY）
 
 **用户反馈**：① 卡顿稍好但仍卡；② 横屏 AI 窗又居中了；③ 启动器 toast 全改顶部不受遮挡；④ 没看到 AI 窗口键帽设置在哪。

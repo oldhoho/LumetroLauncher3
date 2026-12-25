@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 291
-        versionName = "7.53-landscape-hwaccel-toptoast-keycapdiy"
+        versionCode = 292
+        versionName = "7.54-landscape-rotate-fix"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

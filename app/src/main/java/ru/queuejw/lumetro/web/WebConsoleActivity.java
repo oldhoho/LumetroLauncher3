@@ -121,6 +121,9 @@ public class WebConsoleActivity extends Activity {
     private boolean aiPanelBlurEnabled = false;
     private boolean consoleFloatingApplied = false;
     private String lastFloatApplyKey = null;   // v7.52: 同几何/同外观重复 apply 去重（防焦点/回调风暴反复注入 CSS）
+    private boolean aiLastAppliedLandscape = false; // v7.54: 上次应用的屏幕方向，用于旋转时清旧方向 IME 缓存
+    private int aiLastFloatRootW = 0;           // v7.54: 浮层根上次尺寸，旋转重排后自动重算布局
+    private int aiLastFloatRootH = 0;
     private boolean consoleTapOutsideHide = true;   // v6.88: 点窗外自动收起
 
     // ===== v6.93: 真·系统浮层（覆盖前台应用，面板外透明）=====
@@ -1040,6 +1043,23 @@ public class WebConsoleActivity extends Activity {
             // 且在部分 ROM 上与手动 bottomMargin 双重叠加；恒高 + 手动避让最可控。
             aiFloatLp.softInputMode = android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
             aiWm.addView(aiFloatRoot, aiFloatLp);
+            // v7.54: 根窗尺寸变化（系统旋转后重排 MATCH_PARENT 根窗）时自动重算布局——
+            // 兜住 onConfigurationChanged 与 Display 尺寸更新时机错位导致横竖屏几何失效。
+            aiLastFloatRootW = 0;
+            aiLastFloatRootH = 0;
+            aiFloatRoot.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                int nw = r - l, nh = b - t;
+                if (nw <= 0 || nh <= 0) return;
+                if (nw == aiLastFloatRootW && nh == aiLastFloatRootH) return;
+                aiLastFloatRootW = nw;
+                aiLastFloatRootH = nh;
+                if (!aiFloatShown || !consoleFloatingApplied) return;
+                v.post(() -> {
+                    if (!aiFloatShown) return;
+                    try { applyFloatingWindow(); } catch (Throwable ignored) {}
+                    clampPanelToSafeTop();
+                });
+            });
             aiFloatShown = true;
             aiImeInsetsGot = false;
             aiImeInsetsInstalled = null;   // v7.52: 新根重新挂 insets 监听
@@ -1111,6 +1131,16 @@ public class WebConsoleActivity extends Activity {
             int screenW = real[0];
             int screenH = real[1];
             boolean landscape = isAiLandscape();
+            boolean dirChanged = consoleFloatingApplied && landscape != aiLastAppliedLandscape;
+            if (dirChanged) {
+                // v7.54: 旋转后旧方向残留的键盘/可见高度缓存会继续压扁新方向面板
+                //（横屏输入过再切竖屏、键盘已收，aiVisibleDiff 仍留着横屏键盘高度），清零重建。
+                aiVisibleDiff = 0;
+                aiVisibleBaseH = -1;
+                aiImeInsetsHeight = 0;
+                aiKeyboardHeight = 0;
+            }
+            aiLastAppliedLandscape = landscape;
             int statusBarH = aiStatusBarHeight();
             // v7.49: 以浮层根实际高度为准（首次未 layout 时退回 screenH）；
             // 若 root 覆盖全屏才需额外扣状态栏，否则 root 本身已在状态栏下沿，避免双重扣减/漏扣。
@@ -1171,6 +1201,9 @@ public class WebConsoleActivity extends Activity {
             ensureAiBlurWindow(blurEnabled, wPx, hPx, bottomPx, landscape);
             consoleFloatingApplied = true;
             installImeAwarePanel(wPx, hPx, landscape ? 0 : vOffset);
+            if (dirChanged && aiFloatRoot != null) {
+                try { aiFloatRoot.requestApplyInsets(); } catch (Throwable ignored) {}
+            }
             // 首次调用时 root 可能尚未 layout，布局完成后用真实高度二次校准
             if (aiFloatRoot != null) aiFloatRoot.post(this::clampPanelToSafeTop);
             // v7.51: 老版横屏九键已移除，右半屏只保留顶部工作台条 + 底部手势条
@@ -1303,17 +1336,23 @@ public class WebConsoleActivity extends Activity {
             int rootW = aiFloatRoot.getWidth();
             int rootH = aiFloatRoot.getHeight();
             if (rootH <= 0) return;
-            int screenH = getResources().getDisplayMetrics().heightPixels;
-            int safeTop = rootH >= screenH - 2 ? aiStatusBarHeight() : 0;
+            // v7.54: 旋转瞬间 root 可能仍是旧方向尺寸（横屏切竖屏时 rootH 只有竖屏宽度），
+            // 拿它当上限会把刚设好的竖屏面板高度直接截半 —— 方向不符时按真实屏幕尺寸校准。
+            int[] real = realDisplaySize();
             boolean landscape = isAiLandscape();
+            if ((rootW > rootH) != landscape) {
+                rootW = real[0];
+                rootH = real[1];
+            }
+            int screenH = real[1];
+            int safeTop = rootH >= screenH - 2 ? aiStatusBarHeight() : 0;
             android.widget.FrameLayout.LayoutParams pp =
                     (android.widget.FrameLayout.LayoutParams) aiFloatPanel.getLayoutParams();
             if (pp == null) return;
             boolean changed = false;
             if (landscape) {
                 int wantGravity = android.view.Gravity.BOTTOM | android.view.Gravity.LEFT;
-                int wantW = Math.max(1, (rootW > 0 ? rootW
-                        : getResources().getDisplayMetrics().widthPixels) / 2);
+                int wantW = Math.max(1, rootW / 2);
                 if (pp.gravity != wantGravity) { pp.gravity = wantGravity; changed = true; }
                 if (pp.width != wantW) { pp.width = wantW; changed = true; }
                 if (aiPanelBaseBottom >= 0 && pp.bottomMargin != aiPanelBaseBottom) {
@@ -1416,7 +1455,7 @@ public class WebConsoleActivity extends Activity {
         if (aiFloatPanel == null) return;
         int reflect = getImeReflectHeight();
         int kb = Math.max(aiImeInsetsHeight, Math.max(aiVisibleDiff, reflect > 0 ? reflect : 0));
-        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int screenH = realDisplaySize()[1];   // v7.54: 用真实屏幕高度，旋转瞬间 resources 尺寸可能滞后
         int maxKb = screenH * 45 / 100;   // 上限：滤异常值/导航栏偏差
         if (kb > maxKb) kb = maxKb;
         int threshold = screenH * 10 / 100;   // 下限：滤状态栏/动画抖动
@@ -5641,7 +5680,19 @@ public class WebConsoleActivity extends Activity {
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         // v7.50: 横竖屏切换后重算半屏布局（横屏左半屏 AI 窗 + 右半屏顶部工作台/下部九键）
-        try { if (aiFloatShown) applyFloatingWindow(); } catch (Throwable ignored) {}
+        try {
+            if (aiFloatShown) {
+                applyFloatingWindow();
+                // v7.54: 旋转瞬间 Display/根窗尺寸可能尚未刷新，延迟一拍重算保证切回竖屏几何正确
+                if (aiFloatRoot != null) {
+                    aiFloatRoot.postDelayed(() -> {
+                        if (!aiFloatShown) return;
+                        try { applyFloatingWindow(); } catch (Throwable ignored) {}
+                        clampPanelToSafeTop();
+                    }, 150);
+                }
+            }
+        } catch (Throwable ignored) {}
         try {
             ru.queuejw.lumetro.components.freeform.WorkbenchManager.Companion.getInstance()
                     .refreshWorkbenchAppearance();
