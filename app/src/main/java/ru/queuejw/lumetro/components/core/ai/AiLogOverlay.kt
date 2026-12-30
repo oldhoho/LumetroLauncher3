@@ -39,9 +39,15 @@ class AiLogOverlay(private val service: AccessibilityService) {
         /** 当前存活的日志浮层实例（弱引用），供外部操作（跳 Web/控制台/设置）统一收起。 */
         private var activeRef: java.lang.ref.WeakReference<AiLogOverlay>? = null
 
-        /** 收起当前日志浮层，若不存在则空操作。线程安全：切到主线程执行。 */
+        /** 收起当前日志浮层，若不存在则空操作。线程安全：切到主线程执行。
+         *  v7.75: 挂起等待用户补充时常驻入口是唯一提示，瞬态收起入口一律不得误杀；
+         *  只有用户点「点此回复」(clearPending) 或新任务 start / 服务销毁才真正收起。 */
         fun hideActive() {
             val overlay = activeRef?.get() ?: return
+            if (AiConsoleClient.isPending()) {
+                ExternalLogger.log(TAG, "hideActive skipped: pending_user sticky", force = true)
+                return
+            }
             overlay.main.post { overlay.hide() }
         }
     }
@@ -67,39 +73,81 @@ class AiLogOverlay(private val service: AccessibilityService) {
     private var finishFailed = false
     /** v6.6.1: 完成态自动收起的定时任务；新任务/主动收起时撤销。 */
     private var finishHideRunnable: Runnable? = null
+    /** v7.73: 等待用户补充下一步指令的提问；非空时常驻显示，不自动收起。 */
+    private var pendingPrompt = ""
+    /** v7.75: 挂起常驻看门狗——窗口被任何外部路径移除时自动重挂，直到 pending 被清。 */
+    private var pendingWatch: Runnable? = null
 
     /** 同进程监听器驱动：更新状态与日志。线程安全，切主线程操作窗口。 */
-    fun onState(running: Boolean, statusText: String?, step: String?, process: String?, logText: String?) {
+    fun onState(running: Boolean, statusText: String?, step: String?, process: String?, logText: String?,
+                pending: String = "", stepNo: Int = 0) {
         main.post {
-            ExternalLogger.log(TAG, "onState running=$running status=$statusText step=$step bodyLen=${process?.length ?: 0}")
+            // v7.76: 关键状态强制落盘（v7.36 后普通日志不落盘，导致反馈包无法区分
+            // 「bridge 未置位」与「浮层被收起」）。force=true 纯本地零 token。
+            ExternalLogger.log(TAG, "onState running=$running status=$statusText step=$step stepNo=$stepNo bodyLen=${process?.length ?: 0} pending=${pending.take(40)}", force = true)
             val st = statusText.orEmpty()
             val stp = step.orEmpty()
             val body = if (!process.isNullOrBlank()) process else logText.orEmpty()
+            val pend = pending.orEmpty().trim()
+            if (pend.isNotBlank()) {
+                // v7.78: 顶层挂起常驻条（PendingStickyBar，TYPE_APPLICATION_OVERLAY）已接管时，
+                // 无障碍层让位并收起运行层，避免贴底出现两条重叠；若顶层条因权限失败未挂上，
+                // 仍走下方原有常驻兜底，保证至少有一条入口可见。
+                if (ru.queuejw.lumetro.components.core.ai.PendingStickyBar.isShown()) {
+                    ExternalLogger.log(TAG, "pending delegated to PendingStickyBar", force = true)
+                    hide()
+                    return@post
+                }
+                // v7.73 分级确定性：确定部分已执行、缺关键槽位，常驻询问下一步，
+                // 不进入完成态也不自动收起，等用户点此回复。
+                cancelFinishHide()
+                wasRunning = false
+                finishShown = false
+                pendingPrompt = pend
+                show(st, stp, body, finishing = false, stepNo = stepNo)
+                schedulePendingWatch()
+                return@post
+            }
+            if (pendingPrompt.isNotBlank()) {
+                cancelPendingWatch()
+                pendingPrompt = ""
+            }
             if (running) {
                 // 新任务开始：撤销任何待执行的完成态收起，正常展示运行日志。
                 cancelFinishHide()
                 wasRunning = true
                 finishShown = false
-                show(st, stp, body, finishing = false)
+                show(st, stp, body, finishing = false, stepNo = stepNo)
                 return@post
             }
             if (finishShown) {
                 // 完成态展示期间的后续 false 帧（归档等触发）：只刷新正文到最终结果，
                 // 成败图标与收起计时保持不变——绝不再 hide，否则又变成"闪一下就没"。
-                show(st, stp, body, finishing = true)
+                show(st, stp, body, finishing = true, stepNo = stepNo)
                 return@post
             }
             // running=false 且未在展示完成态，有两类：(1) 刚从 true 跳到 false 的真实
             // 结束边沿；(2) 空闲期监听器被其他事件反复触发。只有 (1) 才展示完成态。
             if (!wasRunning) {
+                // v7.76 末尾兜底：若 SSE step 被前端去重/闩锁漏掉导致的挂起未呈现，
+                // 结束边沿从后端跨进程信号文件恢复常驻入口（纯本地零 token）。
+                if (AiConsoleClient.restorePending(false)) {
+                    val pend = AiConsoleClient.logSnapshot().split("\u0001", limit = 5).getOrElse(4) { "" }
+                    if (pend.isNotBlank()) {
+                        pendingPrompt = pend
+                        show("等待你的下一步指令", "", pend, finishing = false)
+                        schedulePendingWatch()
+                        return@post
+                    }
+                }
                 hide()
                 return@post
             }
             wasRunning = false
             finishShown = true
             finishFailed = looksFailed(body, stp)
-            ExternalLogger.log(TAG, "finish edge locked failed=$finishFailed step=$stp bodyLen=${body.length}")
-            show(st, stp, body, finishing = true)
+            ExternalLogger.log(TAG, "finish edge locked failed=$finishFailed step=$stp bodyLen=${body.length}", force = true)
+            show(st, stp, body, finishing = true, stepNo = stepNo)
             scheduleFinishHide()
         }
     }
@@ -108,7 +156,7 @@ class AiLogOverlay(private val service: AccessibilityService) {
     private fun scheduleFinishHide() {
         finishHideRunnable?.let { main.removeCallbacks(it) }
         val r = Runnable {
-            ExternalLogger.log(TAG, "finish state visible timeout -> hide")
+            ExternalLogger.log(TAG, "finish state visible timeout -> hide", force = true)
             hide()
         }
         finishHideRunnable = r
@@ -120,6 +168,37 @@ class AiLogOverlay(private val service: AccessibilityService) {
         finishHideRunnable = null
     }
 
+    /** v7.75: 挂起态常驻看门狗（1s 一次，纯本地零 token）。
+     *  覆盖层可能被 Activity 跳转/窗口重建等路径移除，而任务已 end 不再有
+     *  后续 SSE 事件驱动 onState；只要 webPending 仍在，就自动重挂常驻入口。 */
+    private fun schedulePendingWatch() {
+        if (pendingWatch != null) return
+        val r = object : Runnable {
+            override fun run() {
+                if (!AiConsoleClient.isPending()) {
+                    pendingWatch = null
+                    return
+                }
+                if (pendingPrompt.isBlank()) {
+                    pendingPrompt = AiConsoleClient.logSnapshot().split("\u0001", limit = 5).getOrElse(4) { "" }
+                }
+                val c = container
+                if (c == null || c.parent == null) {
+                    ExternalLogger.log(TAG, "pending watchdog: re-attach sticky overlay", force = true)
+                    show("等待你的下一步指令", "", pendingPrompt, finishing = false)
+                }
+                main.postDelayed(this, 1000L)
+            }
+        }
+        pendingWatch = r
+        main.postDelayed(r, 1000L)
+    }
+
+    private fun cancelPendingWatch() {
+        pendingWatch?.let { main.removeCallbacks(it) }
+        pendingWatch = null
+    }
+
     fun release() {
         main.post {
             cancelFinishHide()
@@ -127,22 +206,25 @@ class AiLogOverlay(private val service: AccessibilityService) {
         }
     }
 
-    private fun show(statusText: String, step: String, log: String, finishing: Boolean = false) {
+    private fun show(statusText: String, step: String, log: String, finishing: Boolean = false,
+                     stepNo: Int = 0) {
         val c = container ?: buildView().also { container = it }
         val head = statusView ?: return
         val body = bodyView ?: return
 
-        if (finishing) {
+        if (pendingPrompt.isNotBlank()) {
+            head.text = "❓ 等你补充\n↳ 点此回复"
+        } else if (finishing) {
             // v6.6.1: 结束边沿不再直接 removeView。给出明确终态：成败在结束边沿锁定，
             // 后续帧只刷新正文不改图标。正文保留最近几行（通常含最终"回复 › …"或错误原因）。
             head.text = if (finishFailed) "❌ 任务未完成\n↳ 已记入失败记录" else "✅ 任务已完成\n↳ 结果见对话"
         } else {
-            // v166: 左侧图标随当前步骤类型切换（不再固定眼睛）：
-            //   🔵 运行/思考(decide) · 🔍 搜索(appsearch/text) · 👁 看屏(observe/ocr) · ✅ 结束(finish)。
-            // 状态文案与 step 分行，单行单步、不换行不溢出；step 仍走 flat 去 emoji。
+            // v166/v7.76: 左侧图标随当前步骤类型切换，并附 a13n-go 风格的步骤进度
+            // （#N = 已执行动作数，纯本地计数，零 token、不进模型字节）。
             val (icon, phase) = phaseIcon(step)
             head.text = buildString {
                 append(icon).append(' ').append(phase)
+                if (stepNo > 0) append(" #").append(stepNo)
                 val s = flat(step)
                 if (s.isNotBlank()) append("\n↳ " + s.take(30))
             }
@@ -152,7 +234,9 @@ class AiLogOverlay(private val service: AccessibilityService) {
         val recent = if (log.isNotBlank()) {
             log.trimEnd().split("\n").takeLast(3).joinToString("\n")
         } else ""
-        body.text = if (recent.isNotBlank()) recent else "等待日志…"
+        body.text = if (pendingPrompt.isNotBlank()) {
+            flat(pendingPrompt).take(100)
+        } else if (recent.isNotBlank()) recent else "等待日志…"
         scrollerView?.post { scrollerView?.fullScroll(View.FOCUS_DOWN) }
 
         val lp = buildParams()
@@ -160,7 +244,7 @@ class AiLogOverlay(private val service: AccessibilityService) {
         if (c.parent == null) {
             try {
                 wm.addView(c, lp)
-                ExternalLogger.log(TAG, "addView OK h=${lp.height} y=${lp.y} gravity=${lp.gravity} w=${lp.width}")
+                ExternalLogger.log(TAG, "addView OK h=${lp.height} y=${lp.y} gravity=${lp.gravity} w=${lp.width}", force = true)
             } catch (e: Exception) {
                 ExternalLogger.log(TAG, "addView FAILED: ${e.message}")
             }
@@ -175,13 +259,15 @@ class AiLogOverlay(private val service: AccessibilityService) {
 
     private fun hide() {
         cancelFinishHide()
+        cancelPendingWatch()
         finishShown = false
         wasRunning = false
+        pendingPrompt = ""
         val c = container ?: return
         if (c.parent == null) return
         try {
             wm.removeViewImmediate(c)
-            ExternalLogger.log(TAG, "removeView OK")
+            ExternalLogger.log(TAG, "removeView OK", force = true)
         } catch (e: Exception) {
             ExternalLogger.log(TAG, "removeView FAILED: ${e.message}")
         }
@@ -247,6 +333,23 @@ class AiLogOverlay(private val service: AccessibilityService) {
             // WebView 静态引用直接 evaluateJavascript("doStop()")，走前端已验证链路；
             // native stopWebJob/stopJob 作兜底（万一 WebView 已销毁）。
             setOnClickListener {
+                // v7.79: 等待补充态点击=唤起内联问答条直接回复，不跳转 AI 窗、不打断进程。
+                if (pendingPrompt.isNotBlank()) {
+                    ExternalLogger.log(TAG, "clicked -> pending_user reply: inline bar", force = true)
+                    hide()
+                    try {
+                        if (AiConsoleClient.isPending()) {
+                            ru.queuejw.lumetro.components.core.ai.PendingStickyBar.show(
+                                service.applicationContext, AiConsoleClient.pendingQuestion(),
+                                AiConsoleClient.pendingMode())
+                        } else {
+                            AiConsoleClient.restorePending()
+                        }
+                    } catch (e: Exception) {
+                        ExternalLogger.log(TAG, "pending reply inline FAILED: ${e.message}", force = true)
+                    }
+                    return@setOnClickListener
+                }
                 ExternalLogger.log(TAG, "clicked -> emergency brake (native latch first + front doStop + fallback)")
                 // v6.6.3: 第一步同步闩住 native 运行态——不依赖 SSE end（doStop 故意不发），
                 // 也不等 evaluateJavascript 回调。闩锁后所有迟到 observe 帧被 pushWebLog
@@ -310,7 +413,7 @@ class AiLogOverlay(private val service: AccessibilityService) {
                 title = "AI_LOG_OVERLAY"
             }
         }
-        ExternalLogger.log(TAG, "buildParams screen=${dm.x}x${dm.y} workbenchPx=$workbenchPx heightPx=$heightPx")
+        ExternalLogger.log(TAG, "buildParams screen=${dm.x}x${dm.y} workbenchPx=$workbenchPx heightPx=$heightPx", force = true)
         return lp
     }
 
@@ -327,7 +430,8 @@ class AiLogOverlay(private val service: AccessibilityService) {
             // 成"点击中"，否则指示与动作错位。此分支须排在 tap/点击 之前。
             s.contains("准备") || s.contains("思考") || s.contains("think") ||
                 s.contains("即将") -> "🤔" to "准备中"
-            s.contains("finish") || s.contains("end") || s.contains("结束") -> "✅" to "已结束"
+            s.contains("finish") || s.contains("end") || s.contains("结束") ->
+                if (looksFailed("", step)) "❌" to "未结束" else "✅" to "已结束"
             s.contains("sense") || s.contains("感知") -> "📡" to "感知中"
             s.contains("observe") || s.contains("ocr") || s.contains("看") ||
                 s.contains("识别") || s.contains("识屏") -> "👁" to "查看中"
@@ -338,6 +442,7 @@ class AiLogOverlay(private val service: AccessibilityService) {
             s.contains("tap_text") || s.contains("do_tap") || s.contains("点击") ||
                 s.contains("tap") -> "👆" to "点击中"
             s.contains("key") || s.contains("按键") -> "⌨️" to "按键中"
+            s.contains("下一步指令") || s.contains("等你补充") -> "❓" to "等你补充"
             s.contains("wait") || s.contains("等待") -> "⏳" to "等待中"
             s.contains("text") || s.contains("回复") -> "💬" to "输出中"
             // v167: 运行中改用中性白圆 ⚪（此前 🔵 蓝色圆点突兀），与 Web 对话一致。
@@ -359,7 +464,11 @@ class AiLogOverlay(private val service: AccessibilityService) {
             "技能参数有误", "出错", "error", "exception", "failed", "归档失败",
             // v6.6.3: 点击日志浮层急停——闩锁写入"用户急停/用户已停止"，必须判 ❌，
             // 否则会被误显示成"✅ 任务已完成"，让用户以为急停失败。
-            "用户急停", "用户已停止", "用户主动停止")
+            "用户急停", "用户已停止", "用户主动停止",
+            // v8.41 P1-7: back-limit / 策略闸门 / 未能确认完成均属失败，
+            // 不得显示成「✅ 任务已完成」（反馈包 20:03 拼多多搜熊猫实证）。
+            "重试 2 次后仍与预期不符", "未能确认完成", "策略闸门主动止损",
+            "policy-stop", "back-limit", "已执行最多 16 步")
             .any { low.contains(it) }
     }
 

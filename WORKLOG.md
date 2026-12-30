@@ -1,5 +1,1220 @@
 # 工作日志
 
+## 2026-12-30 20:46 · v8.41-p0-p2（P0→P2 全量 + 语义同帧短消息：短屏全发 / 决策帧对齐 / TTFB 15s / batch 提交续跑 / 无变化不发全屏）
+
+**依据**（反馈包 `FILE_1798632458453.json`，v8.40 / 366，20:01–20:07 五轮，用户点名「拼多多 15 行只给 3 行」及「识屏有浪费嫌疑」）：① 20:03「拼多多搜熊猫」T7 `observe 已看屏 · 15 行`，决策轮 8 只收到 3 行（`可日 @810,138 / 打开「一键找同款」… / 去设置 @472,2088`），模型误判弹窗连按 3 次 BACK 到 `back-limit`，40,290 input / 命中 84.8%；② T5 模型按切片 OCR「搜索 @924,156」决策 `tap_text 搜索`，本地 `_relocate_tap` 却用完整帧节点 N7「搜索 @987,189」改写成 `tap 987 189`，落在拍照搜索图标，直接触发误入拍照搜索页；③ batch `[tap_node, text 熊猫, tap_node N7]` 中 text 走 `local_text_retry` 重输后队列里的提交键 N7 丢失，白多花 1~2 轮；④ 20:04/20:06 两次「淘宝搜索熊猫」卡主编排 `ttfb` 96.5s / 22.3s（`timeout=120`），停止后归档 `'NoneType' object has no attribute 'close'`；⑤ 20:01 拉萨 0 token 假完成（`FlowStep verify=ok` 无命中词日志，`task_completeness kind=nav complete=1 deterministic=1` 背书）；⑥ 20:06「B站听歌」`FlowHit abort console_self` 白烧 1 轮；⑦ 20:06「打开淘宝」阶段页串台仍显示拼多多；⑧ 逐轮核算 20:03 全价 token（每轮 403~715），确认缓存命中只覆盖历史前缀、每轮新 append 整屏观察段按全价计费，T8–T10 同屏重发可压 ~22%。
+
+**改动**（五符号 / 两 HTML / append-only 奇偶契约逐字节不变）：
+1. **P0-1 短屏全发**：`_action_data_slice` 对 `OCR <=30 行` 或 `page=unknown` 保留全部正文（<=36 行）与全部节点（<=60），标记「全量正文·N 行（短屏/未知页不裁中段）」；结果/详情/播放/搜索页与 swipe/wait/key/sense 仍保留中段 ≤36 行。
+2. **P0-2 决策帧/重定位帧对齐**：`_relocate_tap` 改用发给模型的切片帧 `_dec_frame`；`tap_text` 命中决策帧 OCR 行时直接点模型看到的 `@x,y`（`_tap_text_frame_xy` 改精确优先两遍扫描，泛词排除「最近搜索/历史/相关/语音/拍照/AI搜索」），不再用节点中心坐标改写；同身份坐标纠偏限制 ≤60px；「搜索」类目标排除拍照/语音/AI 搜索节点。
+3. **P0-3 batch 提交续跑**：`local_text_retry` 重输成功后先捕获 `_pending_batch`，在新帧解析提交键（N/ENTER/提交标签）直接执行并 `observe()`，清空队列，省 1~2 轮模型往返。
+4. **P0-4 TTFB 短超时 + None.close 防护**：`direct_chat` 新增 `ttfb_timeout=0`，主编排两处传 `15`；收到首块即恢复原 socket 超时，首字节超时报「模型服务首字节超时（15s）」；全部 `.close()` 加 None 守卫与异常保护，`_DC_GATE.release()` 收进 `finally` 由 `_gate_acquired` 保护。
+5. **P0-5 语义同帧短消息**：新增 `_semantic_same_frame`（前台包/页型不变 + 稳定节点身份集合不变 + 正文行集合相似度 ≥0.92，容忍 ≤2 行 OCR 单字差异且保留「【标题】」行）；同帧轮 append `【屏幕无变化·沿用上一帧完整数据】sig=xxxx` 短标记（约 20 token），上一帧 OCR/节点仍在 append-only 历史中，缓存前缀逐字节稳定；出现目标词/提交键/播放态/导航态/掷骰子结果/连续 2 次短消息/换包时强制发全量。
+6. **P1-5 导航态可核验与假完成防背书**：`check_flow_predicate` 记录 `verify_hits`，`FlowStep verify=ok` 与 `FlowDone` 打印 `hits=...`；`_task_completeness` 的 `kind=nav` 改 `complete=False`，不再仅凭 `deterministic=1` 给 0 token 假完成背书。
+7. **P1-6 console_self 本地重开**：`FlowHit abort console_self` 时若表单/目标已解析出 `pkg`，本地 `openapp` 重试一次并核验前台+新屏，失败仍回视觉闭环，不回模型烧轮。
+8. **P1-7 阶段页刷新与去 ✅**：`StageContinue` 归档前在跨包/`pure_open` 场景主动刷新当前屏摘要；`_stage_note_failure` 去开头 ✅；`AiLogOverlay` 的 `looksFailed` 补「重试 2 次后仍与预期不符/未能确认完成/策略闸门主动止损/policy-stop/back-limit/已执行最多 16 步」，`phaseIcon` 同步判失败。
+9. **P2-8/P2-9**：导出器空轮（无模型往返/无输入输出）标「本轮未发起模型请求」不沿用上一轮 token 汇总；`WebConsoleActivity`/`PendingStickyBar` 收键盘 400ms 节流，规避 Android 16 IME 动画回调竞态 NPE。
+
+**验证与产物**：`verify841.py` 全过（红线 + 静态落点 + P0-1 短屏全发 / P0-2 决策帧对齐 / P0-5 语义同帧 / P1-5 导航态核验动态）；`verify840.py`、`verify839.py`、`verify838.py`、`verify833.py` v8.20–v8.33 全回归与包内文件一致全过；`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 签名，SHA-256 `d1bb29c2` 与 v8.40 一致，可直接覆盖安装）；`/workspace/Lumetro-v8.41-p0-p2.apk`，182M，MD5 `af575ba7157a3321ad064d8a75b69968`，versionCode 367；旧 v8.40 已归档。**分享卡**：20:48 推送成功。
+
+## 2026-12-30 19:51 · v8.40-p0-p2（P0/P1/P2 全量：接通泛听歌 + 错屏硬拦截 + 被动空转硬止损 + 相关搜索候选过滤 + 导航态严判 + trace 顺序）
+
+**依据**（反馈包 `FILE_1798630895327.json`，v8.39 / 365，19:35–19:40 五轮）：①「导航到天安门」0 token 假完成，s6 verify 命中「剩余」即报完成，页面仍停在路线页；②「拼多多搜玩具」连续两轮 `FlowHit fg_pkg=com.vivo.systemuiplugin` 仍套 `open_search`，s1 openapp 后 4.5s 未等到目标包却凭 `ctx["pkg"]=arg` 假通过，随后模型在 Lumetro 自家输入框输入「拼多多」点 ➤ 递归提交任务，跑进商品详情页/下单流程（27,552 + 7,985 input）；③「用b站听歌，随便什么都行」被 `_match_flow_template` 4457 行「随便/都行」开放型拦截挡死（`FormParse tpl=visual`），掷骰子抽中「相关搜索」推荐词「歌曲合集经典老歌」，随后 20+ 轮 `wait 1500` 死循环烧 46,631 input（命中率 87.6%）。「淘宝搜手机壳」793 input 正常。
+
+**改动**（五符号 / 两 HTML / 缓存前缀逐字节不变，纯本地执行层 + 反馈包导出器）：
+1. **P0-1 接通 play_random**：泛听歌判定提到开放型拦截之前，仅放行「明确应用 + 听歌/放歌 + 不指定搜索词」，「随便看看/随便点一个」仍被开放型拦截。
+2. **P0-2 flow 内 openapp 前台硬校验**：`FlowHit` 检测到 `_is_console_self_screen` 或 `ru.queuejw.lumetro` 直接短路不进模板；`_run_flow` openapp 后 4.5s 未命中目标包且仍在自身面板时，判 `FlowFail openapp_wrong_fg` 并注入错屏拦截提示，禁止在自家输入框输入/点 ➤。
+3. **P0-3 被动 wait 硬闸门**：新增 `_passive_same_sig` 同帧累计（不随每 3 次清零），同帧连续被动等待/读取 ≥6 次即 `policy-stop passive_wait_stall` 本地止损退出；实质动作清零。
+4. **P0-4 掷骰子排除相关搜索区**：`_dice_candidates` 遇到「相关搜索/大家还在搜/相关推荐/搜索建议」后跳过其后的短词，直到出现真实标题特征（长标题/【】/共N集/时长）；`_dice_pick` 同步排除纯时长/播放量元数据行。
+5. **P1-5 导航态严判**：`nav_to` s6 与视觉闭环「我已上车」复核均去掉过宽的「剩余」，`not_text` 补「路线规划」，只允许「导航中/正在导航/退出导航/结束导航」为真实导航态。
+6. **P1-6 换路去重**：`_escape_route_sig` 保证同帧「路线」本地换路只点一次，避免重复点已过的 s5。
+7. **P2-7 trace 顺序**：`WebConsoleActivity` 反馈包导出器预扫 `decideTurns`，无锚点的中断轮次按 turn 放进 `pendingInterrupted`，在时间线遍历中就地按序补插，不再全部堆到末尾。
+8. **P2-8 unknown-input**：派发结果未知后主动 `observe()` 刷新屏幕再决策，禁止沿用旧帧。
+
+**验证与产物**：`verify840.py` 全过（红线 + 静态落点 + 泛听歌模板/相关搜索过滤/错屏识别/导航态动态）；`verify839.py`、`verify838.py`、`verify833.py` v8.20–v8.33 全回归与包内文件一致全过；`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 签名，SHA-256 `d1bb29c2` 与 v8.39 一致，可直接覆盖安装）；`/workspace/Lumetro-v8.40-p0-p2.apk`，182M，MD5 `c4e2aef3fec21ffe0a4c1c500079e0fe`，versionCode 366；旧 v8.39 已归档。**分享卡**：首次推送 `-32001 Request timed out`，重推 `-32603 user cancelled`，改以文件卡片兜底交付；待用户要求重推。
+
+## 2026-12-30 19:26 · v8.39-p0-p2（P0/P1/P2 全做：切片不裁结果正文 + 泛听歌本地化 + 前台校验 + 导航链路续跑 + 研磨）
+
+**依据**（反馈包 `FILE_1798628794526.json`，v8.38 / 364，19:00–19:06 四任务）：①「用b站听歌」模型抄搜索框预填热词「经典音乐合集」，且 `_action_data_slice` 把结果页 55 行 OCR 裁成 8 行导航标签，16 步 / 79,198 input 全挂；②「导航到天安门」nav_to s4 `not_text:["正在加载"]` 误判失败 → 视觉闭环重复点同一「天安门」、空等、滑动 10 轮，111s 被用户停止；③「用拼多多搜索暖宝宝」openapp 后前台仍为 `com.vivo.systemuiplugin`，模型在 Lumetro 自身面板输入「拼多多」绕 5 轮；④「导航到拉萨」本地 0 token 一次通过，说明 s4 误判具有偶发性。
+
+**改动**（五符号 / 两 HTML / 缓存前缀逐字节不变，纯本地执行层）：
+1. **P0-1 切片重做**：`_action_data_slice` 对 `page∈result/player/detail/search` 或上一动作∈`swipe/wait/key/sense` 保留中段正文 ≤36 行；坐标串不再参与关键词匹配；首页 openapp 仍严格切片。
+2. **P0-2 泛听歌本地化**：`_match_flow_template` 新增 `play_random` 模板（听歌/听音乐/放歌 → 关键词「音乐」），`_run_flow` 到达音乐结果页后复用 `_dice_pick` 真随机点一条，`sense media` 确认播放即完成。
+3. **P0-3 输入词一致性**：`_text_goal_rewrite` 在模型抄了「待输入词 = 当前 Input 已有文本」且与用户目标关键词无交集时，本地改写为推导关键词（经典音乐合集→音乐），附本地提示。
+4. **P0-4 openapp 前台校验**：视觉闭环 openapp 成功后零 token `sense foreground` 核对目标包；未命中则本地重试一次 openapp + 0.8s 等待，仍不对则注入「前台为 xxx 而非目标，禁止在错屏输入文字/点击搜索键」本地提示，杜绝在 Lumetro 自身面板输入关键词。
+5. **P1 导航链路**：s4 verify 去掉 `not_text:["正在加载"]`；`tap_submit` 在 `editable+focused` 时优先 `key ENTER`；`FlowResume` s1~s4 到达结果页后续跑 s5/s6；同帧同目标重复点击抑制（dup-tap-skip）；「我已上车」本地自动点击；连续 3 次被动等待后导航场景本地改点「路线」。
+6. **P2 研磨**：`AccessibilityNodeManager` 无文字图标按位置补语义（清除/语音/更多，勿盲点）；`no_progress` 同时要求帧编码与正文签名一致；被动止损文案去重（实质动作后清零）；被动消化分支 `continue` 回滚 user，消除「本地止损出现在 `N) 决定 wait` 之前」的 trace 顺序错乱。
+
+**红线/缓存**：五符号哈希全不变（`b015910e` / `b0b4608f` / `c1b117e9` / `00e19164` / `add62c4f`），两 HTML MD5 全不变（`5c02b901` / `bf8834de`）；零发模型字节，append-only 奇偶稳定。
+
+**验证与产物**：`verify839.py` 全过（红线/静态落点/P0-1 切片/P0-2+P0-3 意图与改写/P1-5 提交与 s4/P2-9 图标语义动态）；`verify833.py` v8.20–v8.33 全回归与包内文件一致全过；`verify838.py` 全过；`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 签名，SHA-256 `d1bb29c2` 与 v8.38 一致，可直接覆盖安装）；`/workspace/Lumetro-v8.39-p0-p2.apk`，182M，MD5 `a54ec20281c70f1de428e7aa770712ef`，versionCode 365；旧 v8.38 已归档。
+**分享卡**：2026-12-30 19:30 推送成功。
+
+## 2026-12-30 16:43 · v8.38-dice-quality（第三批：搜索发现页不掷骰子 + 流程 tap_text 决策帧坐标直点）
+
+**依据**（反馈包 `FILE_1798619902209.json`，v8.37 / 363）：①16:37「用b站听歌，随便什么都行」在 B站**搜索发现页**触发 `DiceRoll late step=3 chosen=完整榜单`（仅 2 候选，`完整榜单 @864,287` 是分类标签不是结果），`DiceRoll hit` 后锁死任务，6 步 / 22,983 input 后 `policy-stop no_progress`；②16:33「导航到天安门」`nav_to` s6 `tap_text 开始导航` 连续 `action_fail ×3`（原生 `tap_text_submit` 在 1200x2667 屏漏字）→ `FlowFail i=6` → 视觉闭环误入打车页/搜「金乡汽车站」，39,118 input 未完成。
+
+**改动**（五符号 / 两 HTML / 缓存前缀逐字节不变，纯本地执行层）：
+1. **随机候选质量**：`_DICE_UI_WORDS` 补「完整榜单/bilibili热搜/热搜/有声小说/有声书」；音乐过滤排除 `len(c)<=6` 且含「榜单/合集/歌单/分类/频道/推荐/热搜」的短分类标签；搜索发现页不再掷骰子，等真正结果页出现 ≥2 条真实音乐标题再延迟掷。
+2. **流程 tap_text 决策帧坐标直点**：`_run_flow` 的 `tap_text` 优先用 `_tap_text_frame_xy` 取决策帧 OCR `@x,y`，无命中再按 a11y 节点标签取中心，最后才回退 `tap_text_submit`；修复 `nav_to` s6「开始导航」连续 action_fail，同时省一次原生全屏 OCR。
+
+**红线/缓存**：五符号哈希全不变（`b015910e` / `b0b4608f` / `c1b117e9` / `00e19164` / `add62c4f`），两 HTML MD5 全不变（`5c02b901` / `bf8834de`）；零发模型字节，append-only 奇偶稳定。
+
+**验证与产物**：`verify838.py` 全过（红线 + 静态落点 + 搜索发现页不掷骰子/结果页随机质量动态），`verify833.py` v8.20–v8.33 全回归与包内文件一致全过；`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 签名，SHA-256 `d1bb29c2` 与 v8.37 一致，可直接覆盖安装）；`/workspace/Lumetro-v8.38-dice-quality.apk`，182M，MD5 `c3fd9cb96e660fdca6c403e4887a639e`，versionCode 364；旧 v8.37 已归档。
+**分享卡**：首次推送两次 `-32001 Request timed out`，改以文件卡片兜底交付；2026-12-30 18:58 按用户要求重推成功。
+
+## 2026-12-30 16:28 · v8.37-nav-fast（第二批：输入框聚焦即输入 + 导航最近距离优先 + 语音输入防误触 + 计划续推）
+
+**依据**（反馈包 `FILE_1798618467563.json`，v8.36 / 362）及本轮指示：①点击聚焦输入框后直接输入，不等界面加载；②导航搜索后优先选最近距离的目的地（结果列表第一个）；③导航搜索每次误触发语音输入；④继续推进 v8.36 列出的待修计划。逐帧实证：③`[DeviceCmd] tap_node N9 label=语音搜索 => input tap 764 316`——`_flow_is_submit_label("语音搜索")` 因含「搜索」被误判为提交键；②16:13 导航到天安门多同名候选挂起；①`_run_flow` 每步 tap 后都跑全屏 `flow_observe()`（2~8s OCR）。
+
+**改动**（五符号 / 两 HTML / 缓存前缀逐字节不变，纯本地执行层）：
+1. **聚焦即输入**：`_run_flow` 在 tap 类步骤后若下一步为 `text`，用零 token `sense nodes` 确认 `editable+focused` 即跳过全屏 OCR 直接输入（记 `输入框已聚焦·直接输入`）。
+2. **导航最近距离优先**：`_nav_candidates` 排除 y<220 搜索框回显；视觉闭环内无行政区划时直接本地点选结果列表首项（`nav-nearest`，高德按距离排序），`_nav_picked` 防重复点，不再挂起追问多个同名地点。
+3. **语音输入防误触**：`_flow_is_submit_label` 排除「语音/话筒/麦克风/按住/录音/拍照/扫一扫/AI搜索/智能搜索」；`_tap_text_frame_xy` 禁止目标「搜索」命中「语音搜索」OCR 行；`_is_submit_like` 同步排除语音节点。
+4. **计划续推**：`_task_slot_state` 对「用B站听歌 / 随机播放歌单」等已授权随机的听歌意图不再零 token 挂起；提交搜索类动作（N7→ENTER→N8）统一记为 `submit_search`，使同动作循环闸门能抓跨节点振荡；`_relocate_tap` 在决策帧已含底部导航且实时节点越过该屏高时返回 `FRAME_STALE` 本地刷帧，阻断 B站 1080x2400 ↔ 1200x2667 结果页↔输入页振荡。
+
+**红线/缓存**：五符号哈希全不变（`b015910e` / `b0b4608f` / `c1b117e9` / `00e19164` / `add62c4f`），两 HTML MD5 全不变（`5c02b901` / `bf8834de`）；零发模型字节，append-only 奇偶稳定。
+
+**验证与产物**：`verify837.py` 全过（红线 + 静态落点 + 语音防误触/导航最近候选/跨屏 FRAME_STALE/听歌随机授权动态）与 `verify833.py` v8.20–v8.33 全回归、包内文件一致全过；`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 签名，SHA-256 `d1bb29c2` 与 v8.36 一致，可直接覆盖安装）；`/workspace/Lumetro-v8.37-nav-fast.apk`，182M，MD5 `0f1e8777292aabc7ad919421983e9970`，versionCode 363；旧 v8.36 已归档；分享卡已推（mobile_share_files，16:28）。
+
+## 2026-12-30 16:00 · v8.36-dice-fast（第一批：掷骰子时机/候选质量 + tap_text 决策帧坐标直点 + 高德导航终点校验）
+
+**依据**（反馈包 `FILE_1798616973178.json`，v8.35 / 361）：用户「还是挺多问题，慢慢修」。本批先收敛 4 个可实证的高置信问题，其余列入下批：
+1. 12:06:41「用b站听歌」零 token 挂起追问（明确听歌意图被判缺槽位）；
+2. 12:06:58「随便」`在 5 个结果候选中掷出 4 点（5 面骰）→ tap_text "沈逸搬运工"`——`_pending_resume_line` 先 `_pending_clear()`，`_dice_pick` 补查挂起态落空，goal 只剩「随便」不含音乐词，音乐过滤失效抽中 UP主名；
+3. 15:45:34「去B站搜音乐并随机播放歌单」在 B站首页（未搜索）就掷出 `1 个候选 / 1 面骰 → "音乐合集经典"`（顶部热搜标签 @305,162），随后 `dice-reject` 驳回合法结果「百听不厌的120首纯音乐」、`tap_text "音乐合集经典"` 找不到文字失败，16 步 / 71,449 input 失败；同轮 T8 `key ENTER` 进入 1200x2667 结果页后又被陈旧 N8 坐标 `984,189` 点回搜索输入页，形成提交空转；
+4. 12:05:12「导航到天安门」模板 5 步期待全过即报完成，但页面停在「く天安门 · 深度搜索 · 搜索 · 天安门订票」——`nav_to` s6 的 verify 把「路线」也当导航态证据；
+5. 12:06:58 T7 `tap_text "2026年9月热歌榜TOP100..."` 决策帧已有 `@571,1386`，实时 OCR 却报「屏幕上没找到文字」，下一轮才用 `tap 571 1386` 成功。
+
+**改动**（首批，五符号 / 两 HTML / 缓存前缀逐字节不变，纯本地执行层）：
+- **掷骰子**：`_dice_pick(screen, goal, extra_goal)` 透传续跑行原目标；音乐候选过滤增加「榜单/热歌」并排除「搬运工/UP主」；候选 <2 或音乐候选 <2 直接跳过不掷；`_dice_candidates` 顶部噪声阈值 y<120→y<220，排除顶部热搜标签；入口页跳过时置 `dice_pending`，视觉闭环在结果页出现 ≥2 个音乐候选后本地延迟掷一次并 append-only 注入当前 user 段。
+- **tap_text 决策帧坐标直点**：新增 `_tap_text_frame_xy`，决策帧 OCR 正文行命中关键词即直接 `tap @x,y`（只取 OCR 行、不取 `- N` 节点行），省掉原生层 4s 缓存过期后的截屏+全屏 OCR（2~8s），根除「决策看得见、执行找不到文字」；无命中仍走原 `tap_text_submit`。
+- **高德导航终点校验**：`nav_to` s6 `verify` 去掉「路线」单锚点，要求「导航中/正在导航/退出导航/结束导航/剩余」且 `not_text` 排除「深度搜索/订票」，未达真导航态不报本地完成。
+
+**下批待修**：①明确「听歌/随机播放歌单」意图直接触发搜索+掷骰子，不再零 token 挂起追问；②B站搜索提交跨屏（1080x2400 ↔ 1200x2667）陈旧节点/坐标回点导致结果页↔输入页振荡；③同一提交动作重复空转的本地换路闸门；④`决策轮 14(本轮被中断)` 出现在轮 16 之后的 trace 顺序与重复止损文案。
+
+**红线/缓存**：五符号哈希全不变（`b015910e` / `b0b4608f` / `c1b117e9` / `00e19164` / `add62c4f`），两 HTML MD5 全不变（`5c02b901` / `bf8834de`）；零发模型字节，append-only 奇偶稳定。
+
+**验证与产物**：`verify836.py` 全过（红线 + 静态落点 + 掷骰子透传/门槛/过滤动态 + tap_text 坐标直点动态 + 高德终点校验），`verify833.py` v8.20–v8.33 全回归与包内文件一致全过；`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 签名，SHA-256 `d1bb29c2` 与 v8.35 一致，可直接覆盖安装）；`/workspace/Lumetro-v8.36-dice-fast.apk`，182M，MD5 `608621d2b77a050b711745d9f759c4ba`，versionCode 362；旧 v8.35 已归档；分享卡已推（mobile_share_files，16:00）。
+
+## 2026-12-30 08:55 · v8.35-smooth-a11y（无障碍已开启不自动恢复跳转 + 回退影响流畅度的 P2）
+
+**依据**（反馈包 `FILE_1798591663679.json`，v8.34 / 360）：用户指出「有无障碍权限时就不要自动恢复跳转了，无障碍明明已经开启在home页返回还是跳转。另外新的两轮测试感觉没有上一版本流畅啊，把影响流畅度的部分改回去」。逐帧实证：①`AccessibilityRecovery.isReallyEnabled` 要求「设置声明 + 服务实例已连接」，声明已开但实例暂未连上的瞬时窗口即触发 `restoreNow` 的 `am start A11yRebindActivity`，而 `MainActivity.onResume` 800ms 无条件 `scheduleIfNeeded("main-resume")`、`checkAllPermissions` 的 `check-stale-connected` 与 4s `startMonitor` 都会把它带起来；②B站「随便」轮 T4 系统媒体态已确认正在播放《150.有没有一首歌会让你想起我 - 周华健》· 完整音乐库，但 v8.34 `_local_goal_verified` 的播放态严判要求 goal 含播放关键词（本轮 goal=「随便」不命中），且负向分支禁止 detail 页本地完成；叠加 v8.34 的 600ms 本地派生等待（并重置 `_local_passive` 计数），形成 T3–T9 连续 `sense media` / `local-wait` 空转，直到 T10 模型改选《黄昏》后失败。另 v8.34 的导航页 BACK 归位、`tap_text` 决策帧补点、`_local_passive` 上限 3→2 也额外增加步骤与等待。
+
+**改动**（五符号 / 两 HTML / 缓存前缀逐字节不变，纯本地执行与原生逻辑）：
+1. **无障碍已开启不跳转**：`AccessibilityRecovery.scheduleIfNeeded` 与 `startMonitor` 改用 `isDeclaredEnabled`（设置层已声明启用即 `resetAttempts` 并返回，不写 settings、不拉 `A11yRebindActivity`）；`MainActivity.onResume` 仅在未声明启用时复查；`checkAllPermissions` 删除 `check-stale-connected` 分支。仅当设置层确实未开启无障碍时才允许静默恢复。
+2. **回退 v8.34 影响流畅度的 P2（恢复 v8.33 行为）**：撤销 `_local_goal_verified` 播放态严判、撤销 600ms 本地派生等待与 `_local_passive` 上限 2 次收紧（恢复 3 次）、撤销高德 `tap_search_box` 导航页 BACK 归位、撤销 `tap_text` 决策帧坐标补点。**v8.34 的 P0（va_trace 按 job 隔离、掷骰子文案/音乐过滤/一致性、阶段 `last_fail`、导出器 `local_passive` 账目）与 P1（结束文案/失败记录/中断 token）全部保留。**
+
+**红线/缓存**：五符号哈希全不变（`b015910e` / `b0b4608f` / `c1b117e9` / `00e19164` / `add62c4f`），两 HTML MD5 全不变（`5c02b901` / `bf8834de`）；零发模型字节，append-only 奇偶稳定。
+
+**验证与产物**：`verify835.py` 全过（红线 + P0/P1 保留 + P2 回退 + 无障碍已开启不跳转 + 版本），`verify833.py` v8.20–v8.33 全回归与包内文件一致全过；`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 签名，SHA-256 `d1bb29c2` 与 v8.34 一致，可直接覆盖安装）；`/workspace/Lumetro-v8.35-smooth-a11y.apk`，182M，MD5 `b6fdf50c42bc32eba3a150d8a7c7d941`，versionCode 361；旧 v8.34 已归档；分享卡推送两次超时（-32001），以文件卡片兜底交付；12:01 重新推送成功。
+
+## 2026-12-30 08:23 · v8.34-trace-token（P0 错位/串台 + P1 token 可见 + P2 降本提成功率）
+
+**依据**（反馈包 `FILE_1798588875095.json`，v8.33 / 359）：用户指出「B站那个任务似乎有指令和动作错位的嫌疑」「token 计数似乎有问题，有时候任务结束看不到」，要求全做 P0+P1+P2。逐帧实证：①`DiceRoll face=6 hit=3 chosen=绵羊有声书 candidates=10` 却写「在 6 个结果候选中掷出 3 点」，say「点开《道门往事》」与 arg「绵羊有声书」错位；②「重新搜音乐」16 步失败（exit=1）后 `StageArchive #5 B站 summary=已打开《道门往事》有声书详情页`，旧摘要覆盖失败；③「淘宝搜索手机壳」轮下挂 11 条"(本轮被中断)"搜音乐决策，根因是 `_va_trace` 只在 `_vision_agent_loop` 入口按 job.id 清空，纯模板任务不进视觉闭环、收尾 `codexd.py:9205` 把上一轮 trace 挂进本轮 ctx；④`usage` 汇总含全部视觉闭环轮（含 `local_passive` wait/sense），但导出器 `WebConsoleActivity.java:4054` 跳过 local_passive，导致「重新搜音乐」汇总 72,782 vs 逐条可见 54,107（差 18,675），失败记录/常驻条/阶段归档均无 token 展示。
+
+**改动**（P0/P1/P2 全做，五符号 / 两 HTML / `ORCH_FILL_PROMPT` / `AGENT_DECIDE_PROMPT` / system 前缀逐字节不变）：
+1. **P0 错位与账目**：`Runner._va_trace_sync(job)` 在 `_dispatch` 入口按 job.id 隔离 trace，收尾与 `_finish` 双重校验；`_dice_prompt` 区分候选数与骰子面数、补查挂起态原目标并排除有声书/小说，掷骰子轮 action 偏离 chosen 本地驳回（上限 2 次）；新增 `last_fail`（不进 `done/goals`，注入下一轮的 header_note 经 `_stage_sanitize_brief` 脱敏），失败归档摘要反映真实结局；导出器不再跳过 `local_passive` 轮，改标「模型往返(本地消化·保缓存)」并附 token 与 `[本地消化·保缓存轮 token]` 汇总行。
+2. **P1 结束 token 可见**：常驻条/工作台结束文案附 `【本轮 token】in/cached/out/命中率/全价`（不进 `_done_short`，零 token、缓存前缀不变）；失败任务把 token 附到归档消息并写 `task_token_summary` 日志；`Runner.stop()` 立即补 emit 已累计 `_va_usage` 再落盘，中断任务也有 usage。
+3. **P2 降本提成功率**：`tap_text` 实时 OCR 报「屏幕上没找到文字」时按决策帧 `【数据切片】` 坐标回退补 tap（上限 2 次、零 token）；`local_passive` 上限 3→2，并在连续 2 次 wait 后本地派生 600ms 等待+刷帧不调模型（预算 3 次）；高德 `tap_search_box` 在导航/路线页优先 `key BACK` 归位，替代盲点 `600 1413`；`_local_goal_verified` 播放类目标以系统媒体态为准，详情页/搜索页无播放证据不再本地报完成。
+
+**红线/缓存**：五符号哈希全不变（`b015910e` / `b0b4608f` / `c1b117e9` / `00e19164` / `add62c4f`），两 HTML MD5 全不变（`5c02b901` / `bf8834de`）；全部改动在执行层、本地判定、诊断导出与本地 UI 文案，零发模型字节、`last_fail` 不进 `done/goals`，append-only 奇偶稳定。
+
+**验证与产物**：`verify834.py` 全过（红线 + 静态落点 + 掷骰子文案/音乐过滤 + 阶段失败摘要隔离 + va_trace 按 job 隔离 + 播放类本地校验 + 高德 BACK 归位 + 版本），`verify833.py` v8.20–v8.33 全回归与包内文件一致全过；`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 签名，SHA-256 `d1bb29c2` 与 v8.33 一致，可直接覆盖安装）；`/workspace/Lumetro-v8.34-trace-token.apk`，182M，MD5 `7b9c13546d9f2b621cda6d14bb8e67ba`，versionCode 360；旧 v8.33 已归档；分享卡已推（mobile_share_files，08:24；08:40 重新推送）。
+
+**对照验收**：①B站「随便」文案候选数与面数分开、只抽音乐类且 say/arg 一致；②「重新搜音乐」失败时 `StageArchive` 显示真实失败、`【本轮 token】` 在结束文案与失败记录可见；③「淘宝搜索手机壳」轮不再出现搜音乐决策，导出器显示 `本地消化·保缓存` 且逐条 + 本地消化 + 主编排 = 汇总；④「音乐助眠」类 tap_text 决策帧回退命中；⑤连续 wait 减少模型往返、高德导航页模板 `tap_search_box` 走 BACK 归位。
+
+## 2026-12-29 23:48 · v8.33-net-recovery（网络恢复后等待重试）
+
+**依据**（反馈包 `FILE_1798558695120.json`，v8.32 / 358）：[12-29 23:25]「淘宝搜索手机壳」失败，原因「网络不可用：无法连接模型服务，请检查网络后重试」。反馈包实证 15:25:43 `direct_chat` 主编排调用 `probe=3.388s stage=probe err=unreachable`，即 `_api_reachable(base, timeout=3)` 裸 TCP 探测一次失败后直接抛错；视觉闭环 `10179` 对「网络不可用」明确不重试，主编排 `8729` 同样直接 `_finish(1)`。Wi-Fi 切蜂窝/隧道瞬断/DNS 抖动等 1–2s 可恢复的网络波动会被一次探针定性为永久故障。
+
+**改动**（纯本地等待与复探，零 token、不改 messages/system 前缀/五符号/两 HTML）：
+- 新增 `_NET_RECOVERY_CANCEL` / `_NET_RECOVERY_WAITS = (1.0, 2.0, 4.0)` / `_net_recovery_sleep`（0.2s 分片检查取消，cancel 即断）。
+- `direct_chat` 的 `net_check=True` probe 失败分支：按 1s→2s→4s 等待并复探 `_api_reachable(base, timeout=3)`，任一成功即继续原请求（最多 7s 等待 + 3 次 3s 探测 ≈ 19s 上限），记 `net_recovery try=...` / `net_recovery result=ok|exhausted`；全部失败时错误文案附「已等待 Xs 重试 N 次仍未恢复」，仍以「网络不可用」开头以兼容既有 4xx/取消快失败分类。
+- `_dc_abort_active()` 置位 `_NET_RECOVERY_CANCEL`，`Runner._run` 每任务开头 clear，保证用户停止立即中断等待且新任务独立。
+
+**红线/缓存**：五符号哈希全不变（`b015910e` / `b0b4608f` / `c1b117e9` / `00e19164` / `add62c4f`），两 HTML MD5 全不变（`5c02b901` / `bf8834de`）；仅 probe 失败分支重试，HTTP 4xx/401/429 与已发请求的超时绝不重试，零重复计费风险。
+
+**验证与产物**：`verify833.py` 全过（v8.20–v8.32 全部回归 + v8.33 静态与取消即断动态校验 + 包内文件与 `canPerformGestures`）；另外动态模拟「前 2 次探针失败、第 3 次成功 → 继续进入 HTTP 阶段」与「3 次全失败 → 文案带等待/重试次数」均通过；`assembleRelease --offline` BUILD SUCCESSFUL；`/workspace/Lumetro-v8.33-net-recovery.apk`，182M，MD5 `e1a65fbe05687fe38dd732128ef395ce`，versionCode 359，签名 `d1bb29c2` 可直接覆盖安装；旧 v8.32 已归档；分享卡已推（mobile_share_files，2026-12-30 07:51）。
+
+## 2026-12-29 23:05 · v8.32-action-slices（动作分类数据切片 + 帧编码本地可证伪 + 同帧双源后台补齐 + 强锚点在线学习）
+
+**依据**（反馈包 `FILE_1798555656818.json`，v8.31 / 357）：阶段 A 止血成立（`tap-reject` / `policy_stop` / `frame_stale` 均为 0），但成本仍高：22:45:41「先打开拼多多首页」24,026 input / 6 轮决策且 T4 `finish-reject` 理由为「最近两次屏幕没有变化」；22:46:18「搜索玩具并打开第一个」51,639 input / 11 轮决策 / `FlowFail tap_search_box`；22:41:52「搜索周杰伦」19,302 input。根因是所有动作共用整屏 OCR 正文与统一验证。`OcrCost` 实测 `full/content` 2.8–7.8s，`a11y` 639–1601ms。对照早期 `termux-ai-agent`：它有 `page_signature`（`home_fingerprint.py:627–643`，2–6 字非数字短文本 md5[:12] + `sig_cache.json`）与 A/B/C 三级强锚点（`:403–418`、`:147–158`、`:258–281`、`dispatch.py:826–850`），但那是静态页型查表，没有动作前后帧对照。
+
+**改动**（五符号 / 两 HTML / `ORCH_FILL_PROMPT` / `AGENT_DECIDE_PROMPT` 与 system 前缀逐字节不变，全部本地执行器层）：
+1. **帧编码 + finish 本地可证伪（步骤 1）**：新增 `_frame_anchor_tokens` / `_frame_sig`（A 级固定锚点 top<12% / bottom>85% + 页型 + 节点稳定身份集合 → md5[:12]，对中部广告轮播不敏感、对页型迁移与目标节点变化敏感）、`_frame_diff`、`_goal_keywords`、`_local_goal_verified`；视觉闭环每轮实时 `sense foreground` 刷新前台包、记 `frame_diff` 日志，动作后高置信度达标（前台包名命中 + 页型匹配，点名「首页」必须真是 home；纯搜索结果页关键词落地）即 `local-finish` 零 token 返回，**不 append 任何 user/assistant**，append-only 奇偶稳定。
+2. **全动作数据切片（步骤 2）**：新增 `_action_data_slice`，按 `openapp/appsearch`、`tap/tap_node/tap_text`、`text`、`key/swipe` 分发不同最小数据集（顶部/底部锚点 + 关键词相关行 + 按动作裁剪的节点清单，附 `【帧编码】` / `【数据切片】` 行）；首轮目标注入仍用完整首屏，<600 字的小屏原样返回防膨胀；同帧同动作切片确定性，3778 字模拟屏 `openapp` 切片 764 字（−80%）、`text` 1260 字（−67%）。
+3. **同帧双源后台补齐 + 强锚点在线学习（步骤 3）**：利用原生已输出的 `engine=a11y` 作为骨架信号；`observe()` 对 a11y 骨架启动 `_bg_ocr_fill`（后台 `region=full` 补齐，只写 `_FRAME_CACHE` 不注入 `agent_messages`），发送前限时 250ms 合入同帧完整正文，帧缓存保护 full 不被 a11y 覆盖；`page_anchors.json` 按包在线累计顶部/底部 2–6 字稳定短文本，成熟 ≥3 个后 `_page_type_card` 优先采用，不 force-stop、不强杀建卡。
+
+**红线/缓存**：五符号哈希全不变（`CTX_CONTRACT=b015910e`、`DEVICE_ACTIONS=b0b4608f`、`device_validate=c1b117e9`、`AGENT_ACTIONS=00e19164`、`AGENT_DECIDE_PROMPT=add62c4f`），两 HTML MD5 不变（`5c02b901` / `bf8834de`）；后台 OCR 永不作为第二条连续 user 注入。
+
+**验证与产物**：`verify832.py` 全过（v8.20–v8.31 全部回归 + v8.32 静态 + 帧编码/动作切片/本地目标可证伪/后台补齐与锚点学习 4 组动态用例 + 包内文件与 `canPerformGestures`）；`assembleRelease --offline` BUILD SUCCESSFUL；`/workspace/Lumetro-v8.32-action-slices.apk`，182M，MD5 `549a204f157eaa5a5467410863b41126`，versionCode 358，签名 `d1bb29c2` 可直接覆盖安装；旧 v8.31 已归档；分享卡已推（mobile_share_files）。
+
+**对照验收**：①「先打开拼多多首页」应出现 `local-finish` 且 input 接近 0；②「搜索周杰伦」/「用拼多多搜索暖宝宝」观察 `【数据切片】` 后单轮 input 与命中率（基线 90.1%）；③「返回首页」仍无 `tap-reject`；④「搜索音乐并打开第一个结果」仍走 `FlowPartial/__HANDOFF__`；⑤「退下吧」仍 0 token 关闭会话。反馈包新增关注 `local-finish`、`frame_diff sig=`、`【帧编码】`、`【数据切片】`。
+
+## 2026-12-29 21:58 · v8.31-frame-contract（从零架构重设计的阶段 A：帧契约 + 纯打开白名单 + 编译目标守恒）
+
+**依据**（反馈包 `FILE_1798552027461.json`，v8.30 / 356）：不再逐版加补丁，按「四层单向管道 + 单一事实来源」从零重设计，先落地投入产出最高、当场可对照的阶段 A。反馈包实证 v8.30 的防瞎点机制反而锁死正常操作：`tap_node N20`（21:44:12/13）、`N13`（21:46:09–11）、`tap_text「【真无损5.1声道】经典老歌150首，首首经典」`（21:45:31–38）连续驳回 → `policy_stop reason=tap_relocate_reject`；「打开第一个」被 `_PURE_OPEN_APP_RE` 捕获成应用名报「✅ 已打开 第一个」；「搜索音乐并打开第一个结果」`FormParse slots=keyword,pick` 却 `FormCompile open_search steps=4` 静默丢掉 `pick`。
+
+**改动**（五符号 / 两 HTML / `ORCH_FILL_PROMPT` / `AGENT_DECIDE_PROMPT` 与 system 前缀逐字节不变，全部本地执行器层）：
+1. **帧契约（C3 单帧一致性）**：`_flow_nodes` 增 `cls` 与稳定身份 `key=类名|标签|8px量化坐标`；新增 `_node_stable_key` / `_match_stable_node` / `_frame_nodes_equal`。`_relocate_tap` 改为**决策帧 `screen` 为主、实时 `sense nodes` 仅作同身份坐标纠偏**：`tap_node` 先在决策帧按 id 找目标再用稳定身份取实时最新坐标；决策帧无该编号且两帧不同返回 `FRAME_STALE:`，同帧越界才真驳回；`tap_text` 决策帧 OCR 有该文字即放行，不再被异步实时清单误拒。视觉闭环对 `FRAME_STALE:` 走 `frame-refresh` 本地识屏刷新并回滚本轮 user 观察，不计入 `tap-reject` 三次止损；连续 2 次刷帧仍无果才升级为一次真实驳回。修复 `_flow_lines` 把「【真无损5.1声道】…」这类带坐标的真实 OCR 标题当章节头滤掉的既有缺陷。
+2. **纯打开白名单收窄（C2 完成可证伪）**：`_task_completeness` 的 `_PURE_OPEN_APP_RE` 分支必须 `_alias_to_pkg` 命中已登记表或合法包名才判 `pure_open`；「打开第一个/那个」等指代型短语落回 `concrete`，交填入式编排按「选择第一条结果」处理。
+3. **编译目标守恒**：新增 `_FLOW_CONSUMED_SLOTS` / `_FLOW_GOAL_SLOTS`，`compile_form_to_flow` 比对表单已填槽位与模板消费槽位；存在未消费槽位时标记 `handoff=True` 与 `handoff_note`（如 `open_search + pick=first`），`_run_flow` 返回 `__HANDOFF__` 交视觉闭环带着「已消费/未消费槽位、禁止重复已执行步骤」继续，杜绝 `FlowDone` 报全流程完成却静默丢后半目标。
+
+**红线/缓存**：五符号哈希全不变（`CTX_CONTRACT=b015910e`、`DEVICE_ACTIONS=b0b4608f`、`device_validate=c1b117e9`、`AGENT_ACTIONS=00e19164`、`AGENT_DECIDE_PROMPT=add62c4f`），两 HTML MD5 不变（`5c02b901` / `bf8834de`）。
+
+**验证与产物**：`verify831.py` 全过（v8.20–v8.30 全部回归 + 阶段 A 静态 + 帧契约/白名单/目标守恒 3 组动态用例 + 包内文件与 `canPerformGestures`）；`assembleRelease --offline` BUILD SUCCESSFUL；`/workspace/Lumetro-v8.31-frame-contract.apk`，182M，MD5 `e8a460071c4188e1cc4dc8d9ae2a8cd6`，versionCode 357，签名 `d1bb29c2` 可直接覆盖安装；旧 v8.30 已归档；分享卡已推（mobile_share_files）。
+
+**对照验收**（与 v8.30 同五句）：①「返回首页」不再出现 `tap-reject N20` 与 `policy_stop`；②「打开第一个」不再报「已打开 第一个」，改为点开搜索结果第一条；③「搜索音乐并打开第一个结果」出现 `FlowPartial ... remaining=pick` 且视觉闭环继续点开第一条，不再静默丢目标；④「用拼多多搜索暖宝宝」不再 `tap-reject N13` 空转；⑤「退下吧」仍 0 token 立刻关闭会话。反馈包新增关注 `frame_stale` / `frame-refresh` / `FlowPartial` 与缓存命中率。
+
+## 2026-12-29 21:40 · v8.30-a11y-first（回灌早期 termux-ai-agent 三项机制：点击前二次重定位 / a11y 足够时跳过 OCR / 结构化页面类型卡 + BACK 归位）
+
+**依据**：对比早期 `termux-ai-agent`（单次提交 `aad5454`，3391 行）与当前 v8.29，结论为**不整体迁移**（早期 `ask_deepseek` 每次独立 2 条消息无 append-only 缓存、无持续会话/顶部常驻条/反馈包/取消即断，冷启动 `am force-stop`+`monkey` 与「开头免重开」相悖），但按用户确认「全做」吸收其 3 个有代码支撑的机制：
+
+1. `dispatch.py:1131–1230` 三层防瞎点 + 点击前重定位（AI 输出序号强校验、越界即中止、点击前重定位坐标、找不到就「中止不盲点」）。
+2. 纯 UI 树优先带来的低感知延迟（反馈包 OCR 单次 1.3–8.3s：11:54:49 6342ms、21:13:27 8318ms、19:50:20 3238ms）。
+3. `home_fingerprint.py:647–753` A 级锚点页面类型卡 + 非基础页 BACK 归位（≤5 次）。
+
+**改动**（五符号 / 两 HTML / `ORCH_FILL_PROMPT` / `AGENT_DECIDE_PROMPT` 逐字节不变，全部本地执行器层）：
+- **机制1 点击前二次重定位 + 无目标不报完成**：`SystemSense.kt` 新增 `sense nodes` 读取实时 `lastNodeRegistry`（零 OCR、毫秒级，陈旧>20s/切包判无效），格式与 `appendOcrHints` 逐行同构；`codexd.py` 新增 `_fresh_nodes` / `_nodes_from_sense` / `_relocate_tap`，视觉闭环在派发 `tap`/`tap_text`/`tap_node` 前二次核验：`tap_node` 序号越界即中止、坐标改取真实节点中心；`tap_text` 优先重定位到最新节点中心，清单与 OCR 正文均无目标则驳回不盲点（WebView/自绘丢节点时尊重 OCR 正文不误伤）；驳回发生在 append-only assistant 写入前并回滚本轮 user 观察，缓存前缀奇偶稳定；连续 3 次未命中主动止损并标 `_va_goal_unconfirmed`，且存在未命中目标时禁止 `finish` 宣称完成。
+- **机制2 a11y 足够时跳过 PaddleOCR**：`PhoneControl.executeOcr` 在缓存命中后、截图前新增 a11y 优先分支（仅非首屏、`withCoord && withHints`），严格门槛 14 行 / 160 字 / 8 个可点节点 + 同包真实 OCR 基线覆盖 ≥60% 行、≥55% 字（吸取 v8.13 的 8 行/50 字过松、高德 23 行/71 字信息稀疏教训）；输出与 PaddleOCR 逐字节同构（`屏幕尺寸` + `文字 @x,y` + 节点清单 + 软键盘提示），写 `engine=a11y` 与 `A11yFirst` / `OcrCost mode=a11y` 日志；不达标自动回落 OCR，首屏仍强制全屏 OCR 建结构图。基线只在真实 OCR 分支更新，避免混淆。
+- **机制3 结构化页面类型卡 + BACK 归位**：新增 `_page_type_card(screen, pkg)`（A 级锚点判定 `home/search/result/player/detail/unknown`，强终态优先）与 `page` 流程谓词；`_run_flow` 的 `ctx` 增 `page` / `flow_backs`，`FlowHit` 日志带 `page=`；`tap_search_box` 兜底在 `result/detail/player` 页按 `BACK` 归位（≤5 次）；视觉闭环点击驳回 ≥2 次且处于非基础页时本地 `BACK` 归位（≤5 次、零 token），不烧模型轮次。
+
+**红线/缓存**：五符号哈希全不变（`CTX_CONTRACT=b015910e`、`DEVICE_ACTIONS=b0b4608f`、`device_validate=c1b117e9`、`AGENT_ACTIONS=00e19164`、`AGENT_DECIDE_PROMPT=add62c4f`），两 HTML MD5 不变（`5c02b901` / `bf8834de`），system 前缀零改动。
+
+**验证与产物**：`verify830.py` 全过（v8.20–v8.29 全部回归 + 五符号/两 HTML + 二次重定位 6 组动态用例 + 页面类型卡/谓词/BACK 归位动态用例 + 包内文件与 `canPerformGestures`）；`assembleRelease --offline` BUILD SUCCESSFUL；`/workspace/Lumetro-v8.30-a11y-first.apk`，182M，MD5 `fc9709f27bef2513ff37a0634f666092`，versionCode 356，签名 `d1bb29c2` 可直接覆盖安装；旧 v8.29 已归档；分享卡已推（mobile_share_files）。
+**待实机验收**：①反馈包中 `OcrCost mode=a11y` 是否出现且耗时显著低于 PaddleOCR、未出现识别质量退化；②淘宝首页「搜索无人机」是否经 `local-relocate` 点到真实 `N12 搜索栏` 坐标并完整提交，不再点空报完成；③`tap-reject` / `local-back` 是否杜绝盲点与假完成且不误伤 WebView/自绘页；④`FlowHit ... page=` 与 `FlowBackLimit` 是否符合预期。
+
+## 2026-12-29 21:22 · v8.29-flow-restore（回退强制语义单步 + 根除假完成：B站别名 / compiled flow 跳过 / 输入框误判 / openapp 前台抖动）
+
+**依据**（反馈包 `FILE_1798550060506.json`，v8.28 / 354，8 个任务）：用户判断「看来强制语义单步并不明智」。日志实证强制单步不是「太保守」，而是**截断了原本可用的本地确定性流程并制造假完成**：
+1. **「搜索无人机」只做 1 步就报完成**：13:13:35 模型给 `steps=[tap 281 268, text 无人机, key ENTER]`、`vision batch size=3 first=tap`，但 `MAX_STEPS=1` 使 `_batch_queue` 无下一轮消费（v8.28 日志自称「允许短序列完成一个语义步」与实现不符），本地只执行 `do_tap · 281 268 ✓` 就 `✅ finish 单步完成：在搜索框输入"无人机"并提交搜索`，text / ENTER 从未执行；用户只好补一句「搜索」，又撞上网络探针 unreachable。
+2. **「打开B站」两次假打开**：11:49:29 / 11:49:57 `FormParse intent=open app=tv.danmaku.bili tpl=pure_open` + `FormCompile pure_open steps=1`，却**无 FlowHit / FlowStep / FlowDone**，只 OCR 工作台自身屏（`@210,151 快捷 @446,151 全局`）便 `StageContinue done=已打开 B站`；用户 11:50:10 明确「你根本没有打开B站，重新启动B站」才真正执行 `FlowStep verify=ok a=openapp`。根因是 `_alias_to_pkg("B站")` 精确大小写匹配落空（表里只有 `"b站"`）→ `_local_deterministic=False` → 主编排 `compiled=True` 让 `_form_to_picks` 只给 OCR picks → 而 `_skip_vision` 因 `kind=="pure_open"` 无条件为真，直接跳过 `_run_flow(_compiled_flow)`。对照 13:13:16「打开淘宝」精确命中 `"淘宝"` 走本地 3 步直达成功。
+3. **「导航到天安门」多步链路被砍断**：12:07:08 `FlowHit nav_to steps=6` → `FlowStep i=1 verify_miss a=openapp`（前台轮询读到 `com.vivo.systemuiplugin` 覆盖 `ctx["pkg"]`）→ `FlowFail on_fail=replan` → 模型 49s 超时 + 14s 重试 → 2 步决策 `tap_text 查找地点、` 失败 → `vision batch stop reason=failed action=tap_text left=1` → 仍是 `✅ finish 单步完成：在高德地图搜索天安门`，导航整条断掉。对照 04:41:19 同句「导航到天安门」`FlowHit nav_to steps=6` 全 verify=ok → `FlowDone tok=0`，零 token 完成完整导航。
+4. **输入框本地提示把「搜索栏」当提交键**：淘宝首页 `N12 搜索栏 @470,268 (View,actions=tap)` 被 `_SEARCH_SUBMIT_RE` 误判为提交键，推断出 `输入框约在 @281,268`（扫一扫与搜索栏之间的空白），直接把模型带到错误坐标。
+
+**改动**（五符号 / 两 HTML / `ORCH_FILL_PROMPT` / `AGENT_DECIDE_PROMPT` 逐字节不变，全部本地执行器层）：
+- **关闭强制语义单步**：`_SINGLE_STEP_MODE = False`，恢复 `MAX_STEPS=16`、短序列按序执行、槽位挂起、finish-reject、阶段归档/当前页面记忆与多步守卫；保留 v8.28 的结束口令最前置无条件拦截（`退下吧 / 结束任务了` 零 token 生效）、顶部常驻条与拖动、掷骰子自身界面过滤、暂停页 BACK 自救。
+- **`_alias_to_pkg` 大小写不敏感**：先精确匹配、再 lower 遍历别名表，「打开B站」直接走本地 `pure_open`（openapp→wait→ocr，零 token、真打开）。
+- **`_skip_vision` 与 `_compiled_flow` 互斥**：仅 `_compiled_flow is None` 且本地确定性前缀自带 openapp 时才跳过视觉闭环；主编排编译出流程必定进 `_run_flow` 执行并本地期待校验，杜绝「只 OCR 就报已打开」。
+- **`_input_box_hint` 区分输入框与提交键**：新增 `_SEARCH_INPUT_LABEL_RE`（搜索栏/搜索框/输入框/搜索输入），`_SEARCH_SUBMIT_RE` 不再把「搜索栏」当提交键；优先用 `(Input)` 控件或明确「搜索栏」节点坐标，提交键仅认纯「搜索/放大镜/检索」按钮（淘宝给 `@470,268`、提示「不要点「N14 搜索」提交键」；B站搜索页仍走提交键左侧推断）。
+- **openapp 前台抖动容错**：`_run_flow` 前台轮询只在真正命中目标包时更新 `ctx["pkg"]`，不再被 `com.vivo.systemuiplugin` 等过渡包覆盖，修复 `nav_to s1 verify={"pkg":arg}` 误判。
+- **文案标点**：`_await_q` 在 `_done_short` 以「？」结尾时不再追加「。」（消除 `还需要做什么？。下一步？`）。
+
+**红线/缓存**：五符号哈希全不变（`CTX_CONTRACT=b015910e`、`DEVICE_ACTIONS=b0b4608f`、`device_validate=c1b117e9`、`AGENT_ACTIONS=00e19164`、`AGENT_DECIDE_PROMPT=add62c4f`），两 HTML MD5 不变（`5c02b901` / `bf8834de`），system 前缀零改动、缓存命中率不受影响。
+
+**验证与产物**：`verify829.py` 全过（含 v8.20–v8.27 全部回归、五符号与两 HTML 基线、B站别名确定性直达、淘宝输入框提示、结束口令无条件命中、多步会话记忆恢复、包内文件与 `canPerformGestures`）；`assembleRelease --offline` BUILD SUCCESSFUL；`/workspace/Lumetro-v8.29-flow-restore.apk`，182M，MD5 `e3da61547133a8f92994b78c64ec8ac0`，versionCode 355，签名 `d1bb29c2` 可直接覆盖安装；旧 v8.28 已归档。
+**待实机验收**：①「打开B站」零 token 真打开，不再出现「你根本没有打开B站」；②「导航到天安门」回到 `FlowHit nav_to steps=6` 零 token 全链路或至少不假完成；③「搜索无人机」点框→输词→回车完整提交并出结果页；④「退下吧 / 结束任务了」仍 0 token 立刻关会话；⑤顶部常驻条阶段信息恢复、拖动正常。
+
+## 2026-12-29 19:46 · v8.28-single-step（语义单步模式：一句指令只做一步，做完即停）
+
+**依据**（反馈包 `FILE_1798544217345.json`，v8.27 / 353，7 条逐句指令）：用户明确「对多步骤完成度失望，化繁为简做单步，先把单步优化好再决定组合多步」，确认粒度为**语义单步**、顶部常驻窗**保留并简化文案**。实测 7 条指令虽已逐句下达，仍被多步层串味：① 19:33:44「返回B站首页」视觉闭环连按 3 次 `BACK` 触 `back-limit` 失败，12,087 input；② 19:34:28「在搜索栏搜索音乐」0 token 挂起「告诉我具体哪一首 / 回复随便掷骰子」，19:34:42 重复同句又挂起「已按…搜索」却仍在搜索首页；③ 19:34:53「退下吧」被当成续跑旧目标，跑 9 轮视觉闭环 / **23,477 input** 去搜「音乐」并报完成，直到 19:35:33「结束任务了」才真正结束。根因是槽位挂起 + 16 轮视觉闭环 + 阶段归档备注 + 结束口令条件过严（`slot` 挂起不拦截，且 `_END_SESSION_RE` 漏「退下吧」「结束任务了」）叠加。
+
+**改动**（五符号 / 两 HTML / `ORCH_FILL_PROMPT` / `AGENT_DECIDE_PROMPT` 逐字节不变，所有约束只进 user 段）：
+- **语义单步开关**：`_SINGLE_STEP_MODE = True` + `_SINGLE_STEP_LINE`（只在 user 段注入）；视觉闭环 `MAX_STEPS = 1`，允许一轮 `steps` 短序列完成一个明确语义步（如「在搜索栏搜索音乐」= 点框→输词→回车），执行完就地收尾返回「已完成本步」，不进入第二轮、不置 `_va_goal_unconfirmed` 假失败；单步模式禁用本地 wait/sense 消化与加载态 `continue` 短路，保证 1 轮必落地。
+- **关掉槽位挂起与多步驳回**：`_slot_need=False`，非纯打开/导航的 `_comp` 强制 `complete=True, deterministic=False`；禁用 `_guess_kw`/`_ask_user`/三处 `finish-reject`（搜索页驳回、停滞驳回、通用达成校验驳回），避免「搜索音乐」被追问具体歌名或逼点进详情。
+- **结束口令最前置无条件拦截**：`_is_end = bool(_END_SESSION_RE.match(...))` 不再要求 `followup` 挂起态；`_END_SESSION_RE` 补「退下吧/退下了」「结束任务了/结束会话了/结束对话了」，任何挂起态下零 token 结束会话。
+- **独立指令上下文**：单步模式 `_pending_resume_line` 的 followup 分支改为极简「【单步·独立指令·零token】」，不带阶段号、归档摘要、当前页面或旧关键词；常驻询问改「✅ <done>。下一步？回复「不需要/结束/退下」关闭会话。」，顶部条抬头同步改「✅ 已完成 · 下一步？」（仍保留顶部位置与拖动）。
+
+**验证与产物**：`test_flow817/818/819/820.py` 回归全过，`verify828.py` 全过（含结束口令无条件命中、极简续跑行、单步静态门控、五符号基线、包内文件），`assembleRelease --offline` BUILD SUCCESSFUL；`/workspace/Lumetro-v8.28-single-step.apk`，182M，MD5 `5cd19b365164212de3573d829b2b6d75`，versionCode 354，签名 `d1bb29c2` 可直接覆盖安装；旧 v8.27 已归档。
+
+## 2026-12-29 18:30 · v8.27-top-bar（阶段常驻窗改顶部 + 拖动 + 掷骰子自身界面过滤 + 暂停页 BACK 自救）
+
+**依据**（反馈包 `FILE_1798539546329.json`，v8.26 / 352，3 任务）：用户反馈「阶段性窗口没必要放在下面，可以放在键盘上面或者顶部；现在键盘回避还是没成功，换个位置也行」。实测：① v8.26 APK 内含 `ime avoid y=` / `keyboard show ok=` 字符串，但反馈包 `[PendingBar]` 仅 `addView OK` 与 `removeView OK`，**零条 ime avoid / keyboard show 日志**——该 vivo/Android 16 上 `TYPE_APPLICATION_OVERLAY` 的 IME 可见区/insets 测算通道始终未跑到日志点，贴底方案不可靠；② 18:13「去B站搜一首歌听听，随便什么歌都行」`DiceRoll face=6 hit=3 chosen=去B站搜一首歌听听，随便什么歌都行 candidates=10`，掷骰子从工作台自身界面抽中用户任务原文，T1 点自己界面后只拍到控制槽，T2 `openapp` 落到 B站暂停的跨年晚会视频页，T3–T16 反复点播放/点画面/tap_node + 6 次 `sense media`（始终「已暂停/未播放」），16 步耗尽失败、**107,707 input**；③ 18:15「能启动B站，然后搜音乐，随便选一个歌单播放」`DiceRoll chosen=编排收发详情` 再次抽中工作台自身文本，白跑 T1，后续 T12 点开歌单成功但总耗 **62,778 input**（T8/T9/T10 的 `wait 800` 为本地消化、零 token）；④ 13:17「用b站随机播放音乐」663 input 顺利；高德「深度搜索」本次未再出现，v8.26 排除生效。
+
+**改动**（五符号 / 两 HTML / `ORCH_FILL_PROMPT` / `AGENT_DECIDE_PROMPT` 逐字节不变）：
+- **阶段常驻窗改顶部**：`PendingStickyBar.buildParams` 从 `Gravity.BOTTOM` 改为 `Gravity.TOP or Gravity.START`，`y = statusBars inset`（兜底 28dp），移除整套 `attachImeWatcher` / `applyIme` / 250ms 轮询，软键盘从底部弹出与顶部条天然不重叠；日志改 `addView OK pos=TOP x= y=`，保留询问默认对焦弹键盘。
+- **顶部条可拖动**：阶段抬头行按住拖动，实时 `wm.updateViewLayout` 更新 `lp.x/lp.y`，松手打 `drag pos x= y=`，避开应用顶栏/搜索框。
+- **掷骰子自身界面过滤**：`_dice_candidates` 开头判 `_is_console_self_screen(s)` 或 `pkg=ru.queuejw.lumetro` 直接返回 `[]`；`_DICE_UI_WORDS` / `_DICE_SELF_RE` 补「编排收发/点选这条任务/任务日志/工作台/当前页面」等自身 UI 词，杜绝抽中任务原文或工作台条目。
+- **暂停视频页 BACK 自救**：新增 `_media_pause_streak`（本地消化与模型往返两条 `sense media` 路径共用），搜歌/搜音乐类任务连续 2 次确认「已暂停/未播放」时本地 `key BACK` 退出暂停详情页并 observe，注入「从搜索页重新搜索音乐并点开歌单，禁止再点播放或 sense」提示（零 token）。
+
+**验证与产物**：`test_flow817/818/819/820.py` 回归全过，`verify827.py` 全过（含顶部/拖动/自身界面不掷骰子/五符号基线/包内文件），`assembleRelease --offline` BUILD SUCCESSFUL；`/workspace/Lumetro-v8.27-top-bar.apk`，182M，MD5 `6e8ffde742db42da2bca61014cdf7a09`，versionCode 353，签名 `d1bb29c2` 可直接覆盖安装；旧 v8.26 已归档。
+
+## 2026-12-29 12:49 · v8.26-ime-map-fix（常驻条键盘回避真正生效 + 高德深度搜索排除 + 控制类滑动提前止损）
+
+**依据**（反馈包 `FILE_1798519348976.json`，6 任务）：用户反馈「底部阶段窗要回避键盘，要随键盘抬高。地图搜索时每次都点到深度搜索。十万级 token 消耗那次是什么导致的？」实测：① v8.25 反馈包 `[PendingBar] addView OK` 有、却**零条 `ime avoid` 日志**，`attachImeWatcher` 初值 `appliedImeY=-1` 使首帧 `abs(0 - (-1))=1 < 12dp` 被防抖直接吞掉，键盘回避从未执行；② 12:41 导航 `[DeviceCmd] tap_node N7 label=深度搜索 => input tap 201 316`，`nav_to` s4 `tap_submit` 把「深度搜索」误判提交键，导致 s5 `tap_text 路线` verify_miss、首次导航失败需重试；③ 12:37「筛选山东地区」149,138 input（cached 134,400 / 90.1%），15 轮视觉闭环 append-only 前缀累积，T2–T5 连续 4 次不同坐标 swipe 在筛选面板空转（每次坐标不同使 `_same_act_streak` 始终 1，直到 `_no_pick_swipe>=4` 才 nudge），T11–T13 连续 3 次 `wait 800` 仍各发一次 ~13K input 模型往返。
+
+**改动**（五符号 / 两 HTML / `ORCH_FILL_PROMPT` / `AGENT_DECIDE_PROMPT` 逐字节不变）：
+- **常驻条键盘回避修复**：`appliedImeY` 初值改 `-100000` 保证首帧必执行；新增 250ms `imePoll` 主动轮询（vivo/Android 16 上 `TYPE_APPLICATION_OVERLAY` 的 `OnGlobalLayout` 不保证随 IME 触发）；双通道 `WindowInsets.Type.ime()` + `getWindowVisibleDisplayFrame` 取较大值；`focusAndShowKeyboard` 等 `edit.windowToken != null` 再弹键盘并加 320/700ms 兜底与焦点监听，`hide()` 摘轮询。
+- **高德深度搜索排除**：`_flow_is_submit_label` 排除「深度搜索/搜周边/搜索建议/搜索历史/历史记录/附近搜索/搜一搜/拍照搜索」等非提交入口，`tap_submit` 无提交键时回退 `key ENTER`。
+- **控制类滑动提前止损**：`_no_pick_swipe >= 2` 且命中 `_CONTROL_TERMINAL_RE` 时即触发换入口 nudge（提示 BACK 后把地区词并入搜索词），普通滚动类不受影响。
+
+**产物**：`/workspace/Lumetro-v8.26-ime-map-fix.apk`，182M，MD5 `8842bdb8d108131623561036441890c2`，versionCode 352，签名 `d1bb29c2`；`test_flow817/818/819/820.py` 回归全过，`verify826.py` 全过，BUILD SUCCESSFUL。
+
+## 2026-12-29 12:13 · v8.25-fast-settle（0.5s 加载等待 + 本地消化 wait/sense 省 token + 媒体态本地确认 + 阶段记忆修正）
+
+**依据**（反馈包 `FILE_1798517180986.json`，6 任务零失败）：用户反馈「等待加载结果是不是浪费了很多时间？其实搜索后大概 0.5 秒就加载完成了。还有大量 token 异常」。实测证据：① 11:00「搜个歌听」65,949 input / 12 轮，T5/T6 两次 `wait 1500`、T9/T10/T11 三次 `sense media` 全是模型往返（每轮 ~7–8K input）后才被本地消化；② 11:54「用拼多多搜索暖宝宝」61,159 input / 13 轮，`FlowFail i=2 tap_search_box unresolved ×3` 复现（`flow_observe` 命中空屏）后退回视觉闭环，T1/T10/T11/T12 连续 `wait 1500`；③ 两处盲等 1500ms + 加载态步进 1.5s 远超实际 0.5s 加载时间；④ 阶段记忆残留 B站「简介 · 评论」到后续所有阶段，「用拼多多搜索暖宝宝」完成后反被归档成 `StageBegin #27 pkg=微信`（瞬时前台抖动）。
+
+**改动**（五符号 / 两 HTML / `ORCH_FILL_PROMPT` / `AGENT_DECIDE_PROMPT` 逐字节不变）：
+- **0.5s 加载等待**：视觉闭环提交类动作（`text` / `key ENTER` / 搜索提交点击）后 settle 0.5s 再 observe，让首帧 OCR 直接落在结果页；`_is_loading_screen` 步进上限 1.5s→0.8s、步进 0.3→0.25s；新增 `_submit_wait` 提交后旧屏本地 0.5s 重识屏（最多 2 次，零 token、不 append 模型消息）；所有 `wait` 默认 1500→500ms、上限 3000→800ms，`_run_flow` 的 `on_fail=wait` 与 `a=="wait"` 同步缩至 500/800ms，前缀 `wait` 缩至 500/900ms。
+- **本地消化 wait/sense 省 token**：`_local_passive` 上限 2→3、实质动作清零；配合 0.5s 前置等待，消除「模型 wait 1500 → 本地等 1500 → 再 OCR → 又 wait」的每轮 7K input 往返。
+- **媒体态本地确认 finish**：播放类任务点开结果条目后，下一轮开头本地 `sense media` 一次（零 token，校验同包播放且无 `_dice_need`），确认即直接 finish，不再连续 3 轮 `sense media` 模型往返。
+- **流程空屏止损**：`flow_observe` 空屏/控制台自屏本地短等 500ms 重试一次；`tap_search_box` BACK 自救补 `商品▼` 结果与 `_strong>=2` 条件；`flow_observe` 同步 `_va_last_screen`。
+- **阶段记忆修正**：`_stage_on_task_done` 无新屏摘要时清空 `page`（不再沿用旧阶段残留）；任务完成归档以目标应用优先于瞬时前台，避免拼多多任务被归档成微信。
+
+**产物**：`/workspace/Lumetro-v8.25-fast-settle.apk`，182M，MD5 `238f2268cd04fefaae503a95bc264220`，versionCode 351，签名 `d1bb29c2`；`test_flow817/818/819/820.py` 回归全过，`verify825.py` 全过，BUILD SUCCESSFUL。
+
+## 2026-12-29 08:24 · v8.24-adaptive（开头免重开 + 结果页 BACK 自救 + 控制类因地制宜 + 抑制重复 sense）
+
+**依据**（反馈包 `FILE_1798503238800.json`，6 任务）：用户反馈「开头要等很久，后面流畅；对结果没信心总想再看结果确认一次，谨慎是好的但有时被结果误导，要因地制宜」。实测证据：① 同应用连续指令每次开头都 `openapp + wait 1500ms + OCR`，`_run_flow` 又 `openapp` 一次（23:03 `play_on`、08:11 `open_search` 均如此）；② 在结果页换词时 `tap_search_box` 连续 3 次 unresolved → `FlowFail → replan` 退回视觉闭环烧 49,643~114,462 input，视觉闭环还需 BACK 找搜索框；③ 23:03「周杰伦的歌」T12 已点开合集且系统媒体态确认播放《001. 夜曲-周杰伦》，T13/T14 又连续 2 次 `sense media` + observe 才 finish；④ 08:12「筛选山东地区」T12 已点「查看741件商品」生效、T13 正确 finish，却被 `looks_search("综合")` 护栏驳回，逼出 T14–T16「再打开筛选确认山东已生效」，16 步触顶失败（147,937 input）。后面流畅的原因是连接复用（0.6–1.3s/轮）+ 前缀缓存命中 78–89%，开头慢是冷连接 probe/DNS/TLS（1.2–1.6s）叠加重复打开与模板失败回退。
+
+**改动**（五符号 / 两 HTML / `ORCH_FILL_PROMPT` / `AGENT_DECIDE_PROMPT` 逐字节不变）：
+- **免重复打开**：`_form_to_picks` 前台已在目标应用时跳过 `openapp + wait 1500ms`，只一次 OCR；`_run_flow` openapp 跳过条件放宽为「前台已在目标包即跳」，保留当前页面现场，首屏谓词失败时下一 attempt 仍真实 openapp 兜底。
+- **结果页 BACK 自救**：`_resolve_flow_action` 的 `tap_search_box` 无搜索锚点且屏幕有结果页强特征（销量/店铺/天猫/发货地/筛选）+ 弱特征（综合/全部/搜索结果）时，attempt 0 本地返回 `("key","BACK")` 回搜索页，避免 3 次 unresolved → FlowFail → 视觉闭环重规划。
+- **因地制宜完成判定**：新增 `_CONTROL_TERMINAL_RE`（筛选/排序/按…排/勾选/选择/只看/发货地/地区/价格区间/设置/开关/切换），`_is_search_goal` 与 `goal_achieved` 的 `transient` 驳回对该类意图豁免，结果页即终点，不再误用播放类的「点进一条详情」护栏。
+- **抑制重复确认**：`_local_passive` 中 `sense media` 且 `media_playing[0]` 已 True 时复用缓存结果、零设备调用，并写入「系统媒体态已确认正在播放，禁止再 sense 或重复确认，直接 finish」。
+
+**验证**：`test_flow817` 断言同步更新为 v8.24 跳过重复 openapp 后的 5 步（回归 817/818/819/820 全过），`verify824.py` 全过（含控制类终点、结果页 BACK、免重复 openapp、五符号与两 HTML、包内 MD5 / `canPerformGestures`），`assembleRelease --offline` BUILD SUCCESSFUL。
+**产物**：`/workspace/Lumetro-v8.24-adaptive.apk`，182M，MD5 `298fb0745d2dce811984cf23f0b07df5`，versionCode 350，签名 `d1bb29c2` 可直接覆盖安装；旧 v8.23 已归档。
+
+## 2026-12-28 22:49 · v8.23-ime-avoid（常驻条键盘回避 + 询问默认弹键盘 + 跨应用关键词隔离 + 掷骰子门控）
+
+**依据**（反馈包 `FILE_1798468885541.json`，5 任务零失败）：v8.22 的 `open_search` / `nav_to` 均 `FlowDone tok=0`「用淘宝搜皮卡丘」663 input、「导航到天安门」input=0；但暴露 4 处真问题：① 22:37:54「返回重新搜索」烧 92,657 input——`_stage_resume_note` 把上一阶段淘宝的「已在淘宝搜索「皮卡丘」」注入 B站视觉闭环，模型代猜「皮卡丘」，迫使用户下一轮纠正「我要听歌，不是看比卡丘」；② 22:37:26「用b站听歌，随便什么歌都行」掷骰子选「娱乐，封神，李诞，脱口秀，奇葩说！」后，entry 的 `media_sense` 因旧视频仍在播直接 `finish`，掷骰子约束从未执行；③ 播放完成后阶段 `page` 仍取入口首屏「皮卡丘 · 搜索 · 综合 · 番剧」；④ `PendingStickyBar.show` 先 `splitStage` 剥掉「阶段 N」抬头，`attach` 再 `splitStage` 一次把 `barHead` 清空，阶段抬头永不显示；且贴底常驻条与软键盘互相遮挡。
+
+**改动**（五符号 / 两 HTML / `ORCH_FILL_PROMPT` / `AGENT_DECIDE_PROMPT` 逐字节不变）：
+- **跨应用关键词隔离**：新增 `_stage_sanitize_brief()` 剥离引号/书名号里的具体词，`_stage_resume_note` 的 `done` 与 `上一阶段归档` 均脱敏，并追加「历史归档仅作连贯性说明，其中的搜索词属于其它应用或已完成旧任务，禁止在本轮复用；用户未给出明确关键词时禁止代猜旧词」。
+- **掷骰子门控**：`_vision_agent_loop` 解析 `prior_lines` 的「本任务唯一合法选择：tap_text "…"」，未点中前禁用 entry 媒体态 finish / 屏幕播放态 finish 及循环内 `_playback_confirmed`，避免旧媒体在播时假完成。
+- **最终页面记忆**：`observe()` 每次同步 `self._va_last_screen`， `_stage_on_task_done` 取最后一屏而非首屏生成 `page`。
+- **常驻条回避键盘**：`PendingStickyBar` 去掉 `FLAG_LAYOUT_NO_LIMITS`、设 `SOFT_INPUT_ADJUST_NOTHING`，新增 `attachImeWatcher()` 监听 `getWindowVisibleDisplayFrame`（以无键盘可见底边为基准、12dp 防抖），键盘弹出时把 `Gravity.BOTTOM` 的 `lp.y` 抬到键盘上沿，收起后落回 0；`hide()` 收键盘并摘监听。
+- **询问默认对焦弹键盘**：`focusAndShowKeyboard()` 在挂载/新询问时对焦 EditText 并 `showSoftInput`（320ms 兜底 `SHOW_FORCED`），1s 看门狗同问题重检不抢焦点；顺带修 `show()` 二次 `splitStage` 导致的阶段抬头丢失。
+
+**验证**：`test_flow817/818/819/820.py` 回归全过，`verify823.py` 全过（五符号、两 HTML、跨应用「皮卡丘」隔离、掷骰子门控、PendingStickyBar 静态校验、包内 MD5 / `canPerformGestures`），`assembleRelease --offline` BUILD SUCCESSFUL。
+**产物**：`/workspace/Lumetro-v8.23-ime-avoid.apk`，182M，MD5 `e786b91cb34348ed7a0ae3b12706fa25`，versionCode 349，签名 `d1bb29c2` 可直接覆盖安装；旧 v8.22 已归档。
+
+## 2026-12-28 22:13 · v8.22-fg-wait（openapp 后等前台到位 + pdd 别名 + 页面去噪 + 音乐掷骰子）
+
+**依据**（反馈包 `FILE_1798466843514.json`）：6 任务零失败记录，但暴露 4 处真问题：① `openapp` 刚下发就 `flow_observe()`，OCR 命中旧页缓存（设置「控制中心」/工作台），B站、淘宝、拼多多三次 `FlowFail i=2 tap_search_box unresolved ×3 → replan`，随后视觉闭环烧 50–76K input（命中率 83–88%）；② 用户说「用pdd搜暖壶」时 `_APP_ALIAS_PKG` / `_STAGE_GOAL_ALIASES` / `_TASK_APP_RE` 均无 `pdd`，且 v8.21 的强制继承备注覆盖新应用，模型填 `app=com.taobao.taobao` 先在淘宝绕一圈；③ v8.21 页面摘要抓到「控制中心控制中心 · 取消…」「快捷 · 全局 · 文件 · 新闻」，反向误导；④ 「用b站听歌，随便什么都行」掷骰子抽中残留玩具搜索结果「玩具汪汪队」，用户不得不纠正「音乐，不是玩具」。
+
+**改动**（Python 编排层，五符号 / 两 HTML / `ORCH_FILL_PROMPT` / `AGENT_DECIDE_PROMPT` 逐字节不变）：
+- **前台到位等待**：`_run_flow` 的 `openapp` 成功后零 token 轮询 `sense foreground`（最多 4.5s，命中目标包再等 0.6s）并同步真实 `ctx["pkg"]`，避免 `tap_search_box` 在旧页空转；`verify` 仍要求真实前台到位才通过。
+- **pdd 别名**：`_APP_ALIAS_PKG` / `_STAGE_GOAL_ALIASES` / `_TASK_APP_RE` 补 `拼多多|pdd`，`_stage_goal_pkg` 与 `_stage_inherit_allowed` 立即识别新应用，v8.21 继承约束不再覆盖明确点名的其它应用。
+- **页面去噪**：新增 `_STAGE_PAGE_NOISE` 过滤控制中心/快捷栏/工作台/输入法等系统 UI 词，过滤后为空则不写 `page`，杜绝错误页面摘要进 user 段。
+- **音乐掷骰子**：`_dice_pick` 对「听歌/音乐/歌曲/放歌」意图优先从音乐类标题（歌/音乐/无损/合集/歌单/耳机等）掷骰子，无音乐候选时回退全量，仍为 `secrets.randbelow` 真随机。
+
+**验证**：`test_flow817/818/819/820.py` 回归全过；`verify822.py` 全过（五符号与两 HTML 基线、pdd 别名、继承不覆盖新应用、页面去噪、音乐候选过滤、包内 `codexd.py` MD5 一致）；`BUILD SUCCESSFUL`；versionCode 348，签名 `d1bb29c2` 可直接覆盖安装。
+
+**产物**：`/workspace/Lumetro-v8.22-fg-wait.apk`（182M，MD5 `ff5c4727deb83d01712055ad496dfeb7`），旧 v8.21 已归档清理。
+
+**下轮重点**：`FlowFail i=2 tap_search_box` 是否消失、单任务 input 是否从 50–76K 降至 ~1–3K；「用pdd搜暖壶」是否直接 `app=com.xunmeng.pinduoduo` 且 0 视觉轮；常驻询问「当前页面」是否不再出现控制中心/快捷栏；听歌掷骰子是否不再抽中玩具。
+
+## 2026-12-28 21:48 · v8.21-page-memory（持续对话当前页面记忆 + 编排器阶段继承）
+
+**依据**（反馈包 `FILE_1798464843695.json`）：21:32:41「错了，打开拼多多」本地 `pure_open` 4 步 `FlowDone tok=0`、`StageContinue #10 pkg=com.xunmeng.pinduoduo`，常驻条问「接下来做什么」；21:33:16 用户回「搜玩具」时，编排器只收到孤立词（`_resume_line` 此前只注入视觉闭环、未进 `_run_device.user_prompt`），填 `app=- tpl=visual route=visual`，`_form_to_picks → _slot_local_prefix_picks → _slot_experience_pkg()` 按历史经验库挑到 B站，出现 `[本地 T-1] 打开应用 arg=tv.danmaku.bili`，而阶段备注仍写「当前阶段 #10（拼多多）…同一应用内操作并入本阶段」，持续对话记忆断链且自相矛盾。另日志出现 `fg=com.vivo.upslide`，`com.vivo.upslide` 未进系统包排除表。
+
+**改动**（Python 编排层，五符号 / 两 HTML / `ORCH_FILL_PROMPT` / `AGENT_DECIDE_PROMPT` 逐字节不变）：
+- **当前页面记忆**：`stage_state.json` 新增 `page` 字段，由 `_stage_page_summary` 从本地 OCR 去坐标/节点清单提取 ≤64 字页面摘要（零 token）；`_stage_on_task_done` 落盘，`_stage_resume_note` 输出「当前页面：拼多多 · …」并带硬约束「本轮未点名其它应用，视为在当前应用/页面内继续：编排表 app 必须填 com.xunmeng.pinduoduo，禁止重新打开其它应用或改用历史经验应用」；常驻询问文案同步展示「当前页面：…（未点名其它应用即在此页面继续）」。
+- **记忆进主编排**：`_run_device` 把 `_resume_line` 追加到 `user_prompt` 尾部（append-only，零前缀改动），此前只有视觉闭环能看见阶段连贯性备注。
+- **继承而非重开**：`_form_to_picks` / `_slot_local_prefix_picks` / `_task_completeness` 新增 `stage_pkg`；有效阶段内且指令未点名其它应用时继承阶段应用，绝不调用 `_slot_experience_pkg()`，也不重复 openapp；`_run_flow` 在 `keep_page=_followup` 时同包跳过重复 openapp 保留当前页面（首屏校验失败仍由 attempt>0 真实 openapp 兜底）。
+- **系统包排除**：`_STAGE_SYSTEM_PKGS` 补 `com.vivo.upslide` / `com.vivo.launcher`。
+
+**验证**：`test_flow817/818/819/820.py` 回归全过；`verify821.py` 全过（五符号与两 HTML 基线、阶段继承与页面摘要、不误开 B站、包内 `codexd.py` MD5 一致）；`BUILD SUCCESSFUL`；versionCode 347，签名 `d1bb29c2` 可直接覆盖安装。
+
+**产物**：`/workspace/Lumetro-v8.21-page-memory.apk`（182M，MD5 `729f1e92e83224ecdb4d9bfc57e7f02f`），旧 v8.20 已归档清理。
+
+**下轮重点**：「打开拼多多 → 搜玩具」是否 0 token 走 `open_search` 模板且不再打开 B站；常驻询问与续跑备注是否一致显示当前页面；缓存命中率是否维持 ≥80%。
+
+## 2026-12-28 20:40 · v8.20-stage-bound（阶段边界前移 + handoff 完成即止 + 输入替换兜底）
+
+**依据**（反馈包 `FILE_1798460991918.json`）：7 任务合计 192,727 input / 161,280 cached / 1,369 output，命中率 83.7%。掷骰子真随机生效（`DiceRoll face=3 hit=2 chosen=小棱镜视野` → 播放成功）、阶段抬头常驻条生效、淘宝 `open_search` 4 步 `FlowDone tok=0`。但阶段判定滞后一整个任务（淘宝结束时前台落系统 UI → 沿用 B站阶段；拼多多结束才归档 B站；「搜玩具」时前台已回 B站却仍标阶段 #2 拼多多 → 误开拼多多）；淘宝流程已完成却 handoff 视觉闭环 8 轮 / 42,534 input 去点商品关弹窗；「都可以」未进随机词表；常驻条双句号与反馈包中断轮回显。
+
+**改动**（Python 编排层 + 反馈包去重，五符号与两 HTML 逐字节不变）：
+- **阶段边界前移**：新增 `_stage_goal_pkg` / `_stage_switch_to` / `_stage_sync_start`；任务开始/续跑注入备注前零 token `sense foreground` 同步阶段，指令带明确应用名时以目标应用为准，否则以前台为准；`_stage_on_task_done` 前台落系统 UI 时回退「目标应用 → 流程期 fg_pkg」，不再盲目沿用；`FlowHit` 同时记录 `owner._va_fg_pkg`。
+- **handoff 完成即止**：`compile_form_to_flow` 的 `open_search` 去掉 `handoff`，`FlowDone` 直接产出「已搜索…结果页已显示」并进常驻询问，零视觉决策轮；模板分支 handoff 加硬约束 prior「禁止点商品/关弹窗/继续浏览/重复 openapp」；`FlowFail` 回退 prior 带已成功步骤并明示「禁止重复执行已成功步骤（尤其不要再 openapp …）」。
+- **P1 细节**：`_FREE_CHOICE_RE` 补「都可以/都成/你挑/你选」并统一追问文案；新增 `_local_text_retry_anchor` 与视觉闭环内一次零 token 本地输入修复（拼多多「暖宝宝→玩具」实证：text 报成功但顶部搜索栏仍留旧词 → 先 `tap_node N6` 聚焦搜索栏容器再重输）；常驻条 `_done_short` 去尾句号修双句号；本地消化的 wait/sense 决策在 `_va_trace` 标 `local_passive`，反馈包兜底跳过，不再误报「模型往返(本轮被中断)」。
+
+**验证**：`test_flow820.py` 全过（红线、目标应用反推、开始前同步归档拼多多开 B站、纯搜索不 handoff、FlowFail 交接禁重复 openapp、handoff 硬约束、拼多多搜索栏锚点 N6、随机词表与去重标记）；`test_flow817.py`/`test_flow818.py`/`test_flow819.py` 回归全过；`verify820.py` 全过、`BUILD SUCCESSFUL`、包内 `codexd.py` MD5 与源码一致；versionCode 346，签名 `d1bb29c2` 可直接覆盖安装。
+
+**产物**：`/workspace/Lumetro-v8.20-stage-bound.apk`（182M，MD5 `395ff3088329a1af79cbeb73ae649b20`），旧 v8.19 已归档清理。
+
+**下轮重点**：`StageSyncStart` / `StageArchive` 是否与前台切换同步、纯搜索任务是否 0 视觉轮收尾、单任务 input 是否从 42K/47K 降至 ~1K、拼多多输入框替换是否一次生效、常驻条双句号与中断轮回显是否消失。
+
+## 2026-12-28 19:38 · v8.19-stage-dice（阶段性常驻会话 + 选择前掷骰子随机选）
+
+**依据**（反馈包 `FILE_1798456590732.json`）：v8.18 两任务全成功、零失败记录。导航到天安门 6 步 `FlowDone tok=0`，填表 661/512/86（命中 77.5%），较 v8.17 同期 34,510 input / 16 步早停降 98%；B站随便听歌 14,263/10,880/160（命中 76.3%），较 54,820 input / 8 轮降 74%。但「随便」仍被模型自造搜索词多绕 4 轮，且常驻条只有「✅ 已完成 · 还需要做什么？」单句、无阶段概念、5 分钟 TTL 会失效。
+
+**改动**（Python 编排层 + PendingStickyBar 抬头 + 日志白名单，五符号与两 HTML 逐字节不变）：
+- **阶段化常驻状态机**：新增 `stage_state.json` 与 `_stage_on_task_done` / `_stage_resume_note` / `_stage_end_session` / `_local_foreground_pkg`；以任务结束后前台应用为阶段键（系统 UI / 启动器 / 本启动器归为无归属并沿用当前阶段），同 App 内连续指令合并进本阶段，切 App 时归档旧阶段并开新阶段；显式结束指令归档当前阶段并清挂起态。
+- **阶段备注与连贯性**：归档简介纯本地模板拼接，只在下一阶段首轮 user 段注入 `【阶段连贯/切换·本地归档·零token】`，只带简介不带旧槽位，避免跨应用串味；`_PENDING_TTL` 300s→1800s。
+- **常驻条升级**：`PendingStickyBar.kt` 解析 `阶段 N · 应用 · 已归档 M 阶段｜正文`，抬头显示阶段号/应用/归档数，询问行改为「阶段内继续下指令，切到别的 App 会自动归档本阶段」，保留输入框/发送/结束按钮与 1s 看门狗；`_pending_set` 同步落 `stage` 字段。
+- **选择前掷骰子**：新增 `_dice_candidates` / `_dice_pick` / `_dice_prompt`；「随便/随机/都行」在进入视觉闭环前从当前屏 OCR 行筛可点选标题（独立解析以保留【】开头标题、按 y 折叠折行、排除 UI 词与节点清单），用 `secrets.randbelow(min(6, 候选数))` 真随机掷骰子，把「🎲 掷出 X 点 → 唯一合法选择：tap_text ...，禁止自造搜索词/text/openapp」一次性写进首轮 user 段（append-only）。所有「由我直接选」追问文案统一改为「由我掷骰子随机选」。
+- **诊断**：`StageBegin`/`StageArchive`/`StageContinue`/`StageEnd`/`DiceRoll` 与 `Flow*`/`Form*` 同落 `flow_diag.log`，`WebConsoleActivity.java` 白名单补收。
+
+**验证**：`test_flow819.py` 全过（五符号/两 HTML 基线、TTL=1800、同阶段续跑/切 App 归档/系统包不误切/结束归档、B站结果页候选提取与 240 次真随机分布 84/76/80、掷骰子硬约束提示）；`test_flow817.py`/`test_flow818.py` 回归全过；`verify819.py` 全过、`BUILD SUCCESSFUL`、包内 `codexd.py` MD5 与源码一致；versionCode 345，签名 `d1bb29c2` 可直接覆盖安装。
+
+**产物**：`/workspace/Lumetro-v8.19-stage-dice.apk`（182M，MD5 `81d02a21f2e18ab81e03f93af71734e9`），旧 v8.18 已归档清理。
+
+**下轮重点**：`StageBegin`/`StageArchive` 是否与前台应用切换一致、常驻条阶段抬头是否稳定显示、连续同 App 指令是否不误归档、`DiceRoll face/hit/chosen` 是否覆盖全部「随便/随机」任务且点击成功，以及缓存命中率是否维持 77%+。
+
+
+## 2026-12-28 18:46 · v8.18-form-orch（填入式主编排 + 本地流程编译 + 视觉闭环 wait/sense 本地化）
+
+**依据**（反馈包 `FILE_1798454106753.json`）：v8.17 的 `nav_to` 6 步、`open_search` 4 步均 `FlowDone tok=0`，高德中部轻点 `tap 540 1272` 一次展开搜索栏，缓存命中 82.7%–88.5%。但 5 个进模型任务 input 合计 **180,571**（cached 152,192 / 全价 28,379）：视觉闭环 append-only 每轮全量重发，单任务 input 从 2,489 递增到 10,482（8 轮=54,820）/ 10,765（12 轮=87,041），呈 O(n²)；12 轮里 4 轮纯 `wait`、1 轮 `sense wifi`、2 轮重复提交全在打转；三层编排各发各的，B 档 `FlowPlan` 独立前缀再耗 1,282–3,163 input/次。
+
+**改动**（Python 编排层 + 一行日志白名单，五符号与两 HTML 逐字节不变）：
+- **填入式主编排**：新增独立前缀 `ORCH_FILL_PROMPT`（6 槽位枚举表 + 6 个填表示例），替换 `_run_device` 的 `DEVICE_PLAN_PROMPT + catalog` 调用，`json_mode=True, max_tokens=400`；`parse_orch_form()` 严格校验枚举/槽位并用 `assist_hint` 本地核实包名，幻觉包名直接清空，任何非法降级 `route=visual` 不再退出码 1。
+- **本地编译零额外请求**：`compile_form_to_flow()` 把填好的表编译成 v8.16 `expect/action/verify` 流程（`nav_to`/`open_search`/`play_on`/`pure_open`）；`_form_to_picks(compiled=True)` 只跑一次 `ocr` 拿首屏、不重复 openapp/wait；B 档 `generate_flow` 独立前缀退役（省 1,282–3,163 input/次）。
+- **视觉闭环交接**：未命中或开放任务填 `route=visual`，本地组装 `openapp→wait→ocr` 前缀，并把表单已确认槽位与「随便授权点第一条」作为零 token 本地提示写入 `prior`。
+- **wait/sense 本地化止损**：视觉闭环纯 `wait`/`sense` 决策本地消化（sleep / `sense_submit`），回滚本轮 user 保持 `agent_messages` 严格交替，连续最多 2 次；第 3 次注入本地止损提示逼模型换实质动作。
+- **诊断**：`FormParse`/`FormCompile`/`FormAppFix`/`vision passive local` 与 `Flow*` 同落 `flow_diag.log`，`WebConsoleActivity.java` 白名单补收。
+
+**验证**：`test_flow818.py` 全过（五符号/两 HTML 基线、填表解析、幻觉包名核实、4 模板编译、picks 分支）；`test_flow817.py` 回归全过；端到端桩模拟「填表→编译→_run_flow」`nav_to` 6 步零 token 完成；`verify818.py` 全过、`BUILD SUCCESSFUL`、包内 `codexd.py` MD5 与源码一致；versionCode 344，签名 `d1bb29c2` 可直接覆盖安装。
+
+**产物**：`/workspace/Lumetro-v8.18-form-orch.apk`（182M，MD5 `fddc6723c684b09a4aab8f2e3d286d88`），旧 v8.17 已归档清理。
+
+**下轮重点**：`FormParse ok` / `FormCompile template` 命中分布、`vision passive local` 次数、单任务 input 是否从 56K/88K 降到 ~2K–6K、缓存命中率是否升至 95%+；若 `route=visual` 占比偏高，优先补模板而非放宽槽位。
+
+
+## 2026-12-28 18:16 · v8.17-icon-flow（a11y 图标语义锚点 + 高德中部轻点唤出搜索栏 + 流程交接与诊断）
+
+**依据**（v8.16.1 反馈包 `FILE_1798451750877.json`）：缓存命中率 80.2%–87.1%、token 较 v8.15 降约 60%，淘宝 `FlowDone steps=4 tok=0`、B站 9 轮完成；但 4 个导航任务全失败。实证：①17:48 导航 `nav_to` s2 点 `tap 540 150` 唤不出高德隐藏搜索栏，视觉闭环 7 轮后模型 `tap 540 1284` 才展开搜索页（`N5 ... (Input,editable)` 出现）；②17:49 主编排 `openurl https://uri.amap.com/search?keyword=天安门`，紧接 s1 `openapp` 把深链结果页冲回首页；③拼多多 `FlowPlan ok steps=1` 只生成 `openapp`，`verify_miss`×3；④「随便」仍空计划失败，4 个任务 0 token 退出码 1 无打点；⑤OCR 1,761 行中 875 行（49.7%）是 1–3 字符乱码短行（`↑`×20、`?`×15、`√`×15），图标不能靠 OCR 匹配，但 650 行节点清单中 25 行含明确搜索/发送语义（`搜索栏，按钮`/`➤`/`（疑似发送键·输入行最右）`）。
+
+**改动**（Python 编排层 + 反馈包收集，五符号与两 HTML 逐字节不变）：
+- **P0 图标语义锚点**：新增 `_FLOW_SUBMIT_WORDS`/`_FLOW_BOX_WORDS`/`_flow_is_submit_label`/`_flow_has_search_anchor`；`tap_search_box` 优先 editable→a11y 图标/搜索栏标签→OCR 搜索带文字；`tap_submit` 接入 `➤`/`（疑似发送键·输入行最右）`/`搜索` 图标按钮，仍排除 editable 与「搜索框」防触发旧搜索。
+- **P0 高德隐藏搜索栏**：删掉错误兜底 `tap 540 150`，改 `tap int(w*0.5) int(h*0.53)`（≈540,1272，贴合实测 1284），attempt 0/1 均可用；attempt 1 优先「历史记录/天安门/搜周边」文字锚点。
+- **P0 跳过重复 openapp**：`_run_flow` 入口零 token `sense foreground` 读 `ctx["pkg"]`；s1 openapp 时若已在前台且屏上已有搜索锚点或「深度搜索」，跳过 openapp 保留深链页，省一次全屏 OCR。
+- **P0 B 档门禁**：`generate_flow` 拒绝 `len(steps)<2` 或无实质动作的流程（避免拼多多 1 步空壳白耗 token + 3×OCR）。
+- **P1 交接**：`_run_flow` 成功步骤与失败锚点写入 `prior_lines` 交视觉闭环；`FlowFail` 打点带 `attempts` 与 `screen_head`，避免视觉闭环重复已做动作。
+- **P2 随便+诊断**：挂起续跑收到「随便/随机/任意/都行」在 user 段补零 token 本地提示放行点选；4 处主编排早退补 `plan_abort stage=...`；`Flow*` 独立落 `flow_diag.log`（128KB 限量），`WebConsoleActivity.java` 反馈包末尾补收「流程期待匹配诊断（最近 80 行）」，避免被 conn_ledger 冲出 200 行台账。
+
+**验证**：`test_flow817.py` 全过（图标锚点、高德中部轻点、B 档 1 步拒绝、nav_to 6 步零 token + prior 6 条交接、深链跳过 openapp、FlowFail 新打点）；`verify817.py` 全过；`BUILD SUCCESSFUL`；包内 `codexd.py` MD5 与源码一致；versionCode 343，签名 `d1bb29c2` 可直接覆盖安装。
+
+**产物**：`/workspace/Lumetro-v8.17-icon-flow.apk`（182M，MD5 `8d3d20af6c65d209f09da9f1427163d9`），旧 v8.16.1 已归档清理。
+
+**下轮重点**：`FlowHit/FlowStep/FlowFail` 从独立 `flow_diag.log` 完整回读；高德 s2 是否 `tap 540 1272` 一次展开搜索栏；`plan_abort` 是否抓到 0-token 退出码 1 的真实短路点；缓存命中率维持 80%+。
+
+## 2026-12-28 17:32 · v8.16.1-flow-fix（修 v8.16 全任务 NameError + 开放任务防误完成）
+
+**依据**（v8.16 反馈包 `FILE_1798449971368.json`）：17:23–17:25 连续 5 个任务（「导航到天安门」「打开淘宝搜索玩具车」「打开b站并搜索音乐，然后在结果里随便选一个」「用b站随便放个音乐」「随便」）全部失败，其中前 4 个原因均为 `NameError: name 'goal' is not defined`，token 全 0、Flow* 打点 0 条——v8.16 流程分支压根没进到 `_run_flow`。
+
+**根因（代码实证）**：v8.16 在 `_run_device` 的视觉闭环入口插入 `_match_flow_template(goal, screen)` / `generate_flow(goal, screen, _u)`，但 `goal` 只在 `_vision_agent_loop` 内部第 7718 行才赋值，该作用域中未定义；`pyflakes` 静态扫描直接报 `codexd.py:7633/7635 undefined name 'goal'`。
+
+**改动**（纯 Python 编排层，零 Kotlin 改动、五符号与两 HTML 逐字节不变）：
+1. `_run_device` 流程分支补 `_flow_goal = str(job.get("prompt") or "")[:4000]`，两处调用统一改用 `_flow_goal`；`pyflakes` 不再有 `goal` 未定义。
+2. `_flow_nodes` 的 `clickable` 判定补 `or "actions=tap" in flags`——原生节点清单（AccessibilityNodeManager.kt:394）不输出 `clickable` 字样，可点击性实际在 `actions=tap/...`，原判定恒为 False。
+3. B 档 `generate_flow` 增加 `_comp["complete"]` 门禁：开放型/缺槽位任务（如「B站听歌」「在结果里随便选一个」）不生成流程，交视觉闭环追问/选结果，避免生成流程把未决节点误报「已完成」。
+4. 模拟单测 `test_flow8161.py` 覆盖模板命中、谓词/节点解析、语义锚点算子与 `nav_to` 6 步 expect→action→observe→verify 全链路：6 步 `expect=ok verify=ok`、`FlowDone tok=0`，零 token 通过。
+
+**红线/缓存**：五符号 `b015910e`/`b0b4608f`/`c1b117e9`/`00e19164`/`add62c4f` 与两 HTML 逐字节不变，`AGENT_DECIDE_PROMPT` 4599 字节未动，缓存前缀零影响。
+
+**产物**：`/workspace/Lumetro-v8.16.1-flow-fix.apk`（182M，MD5 `0eac2f2335b9a1fac74aef8da32f511e`，versionCode 342，签名 `d1bb29c2` 可直接覆盖安装）；`verify816.py` 全过，旧 v8.16 已归档清理。
+
+## 2026-12-28 17:20 · v8.16-flow-match（A 参数化模板库 + B 一次生成规范流程 + 本地期待匹配）
+
+**依据**（v8.15 反馈包 `FILE_1798448238514.json`）：「导航到天安门」13 轮模型往返、97,729 input / 85,760 cached / 849 output、约 180s 后被 `same_action_loop` 止损；4 轮重复 `tap 540 150`、3 轮误点地图 POI「金乡奎星中学」。局部 OCR 17 次 `mode=full` 均 6.0s、`mode=content` 均 3.2s，硬编码边界 `top=108/bottom=2256` 生效但结构图搜索带仍为无效值 `search=912..288`。结论：减少 observe 次数比缩小 OCR 面积杠杆更大。
+
+**改动**（纯 Python 编排层，零 Kotlin 改动、五符号与两 HTML 逐字节不变）：
+- `codexd.py` 新增 `FLOW_PRED_KEYS` / `FLOW_OPS` / `_flow_nodes` / `_flow_lines` / `check_flow_predicate` / `_resolve_flow_action` / `_flow_step` / `_match_flow_template` / `FLOW_PLAN_PROMPT` / `generate_flow` / `_run_flow`。
+- A 档本地模板库：`nav_to`（6 步高德导航）、`open_search`（4 步确定性前缀 + `__HANDOFF__` 交视觉闭环选结果）、`play_on`、`pure_open`；开放型/纠正/追问不套模板，设备控制类沿用主编排确定性模块。
+- B 档独立前缀 `FLOW_PLAN_PROMPT` 一次 `direct_chat(json_mode=True, max_tokens=1200)` 产出规范化流程 JSON，`raw_decode` 容错、禁止坐标字面量、最多 8 步；usage 经 `normalise_usage` 累加，主缓存前缀不动。
+- 语义锚点算子 `tap_search_box` / `tap_submit` / `tap_result` 全部翻译成现有白名单动作：`tap_search_box` 优先 a11y `editable` 节点、顶部搜索带文字，高德几何兜底仅 attempt=0 用一次；`tap_submit` 排除 editable 输入框防点错。
+- `_run_flow` 本地 expect → action → observe → verify 循环，复用 `(rev,pkg)` OCR 缓存与 `[OcrSkip]`；`on_fail` 重试耗尽返回 None，仅由外层回退 `_vision_agent_loop` 局部重规划。
+- `WebConsoleActivity.java` 反馈包白名单补收 `FlowHit` / `FlowStep` / `FlowFail` / `FlowDone` / `FlowPlan`。
+
+**产物**：`/workspace/Lumetro-v8.16-flow-match.apk`（182M，MD5 `bd7f6d83d66c9209bde23931574ca7cc`，versionCode 341，签名 `d1bb29c2` 可直接覆盖安装）。`verify816.py` 全过，旧 v8.15 已归档清理。
+
+## 2026-12-28 16:42 · v8.15-hard-boundary（截屏硬编码边界 + 禁深链空壳修复 + OCR 诊断独立落盘）
+
+**根因**（基于 v8.14 反馈包 `FILE_1798445811788.json` + 实机截屏 `1000444584.jpg` 1080×2400）：
+- 分区域 OCR 信息量倒退：`mode=search` 裁 `0.80h..0.93h` 把软键盘当底部操作条，B站轮 3/6 的 38/34 行里 16 行是键帽乱码；`mode=content` 淘宝结果页只出 1 行「玩具」，同屏节点有 3 条完整商品标题。
+- 按截屏像素实测：状态栏内容在 y=40..75（0..3.1%），y=80..110 全白；工作台 dock 黑条从 y=2262（0.9425）起。硬编码 `TOP_STATUS_BAR_RATIO=0.045f`、`BOTTOM_OVERLAY_RATIO=0.94f`。
+- B站 4 次失败：前 4 次中 3 次是 `_slot_local_prefix_picks` 在深链全禁后仍组装 `appsearch→wait→ocr`，深链被拦但 wait+ocr 照跑，在启动器上假完成「✅ 已打开 B站听歌」；最后一次流程跑通但结果页卡在「正在加载数据..」骨架屏，连续 3 轮 wait 触发空转早停。
+- `[OcrStructure]`/`[OcrCost]` 在反馈包 0 条：`lumetro_debug.log` 2MB 满后清空重写，把 16:10–16:16 打点冲掉。
+
+**改动**：
+- `PhoneControl.kt`：状态栏/工作台硬编码边界统一作用于 `filterBottomOverlay`、`cropOcrRegions`、`buildScreenStructure`；`mode=search` 软键盘可见时不裁底部键盘区；局部结果 <6 行或 <30 字自动回退全屏；OCR 打点改走 `ExternalLogger.logDiag`。
+- `ExternalLogger.kt` + `WebConsoleActivity.java`：新增 `ocr_diag.log`（256KB 独立限量文件），反馈包末尾补收最近 80 行，避免主日志清空导致诊断盲区。
+- `codexd.py`：`_slot_local_prefix_picks` 深链白名单为空时不组装 appsearch、wait 1200→1800ms；用户已补充关键词且深链全禁时 `_local_deterministic=False`，交主编排+视觉闭环按基础路径完成；视觉闭环新增连续 2 轮 wait 正文无变化即注入零 token 换策略提示（`policy_nudge wait_stall`）。
+- 缓存红线：五符号（`b015910e`/`b0b4608f`/`c1b117e9`/`00e19164`/`add62c4f`）与两 HTML 逐字节不变，`canPerformGestures` 保留。
+
+**产物**：`Lumetro-v8.15-hard-boundary.apk`（182M，MD5 `97c3b1ce666977288cbf796edd03317a`，versionCode 340，签名 `d1bb29c2` 可直接覆盖安装），`verify815.py` 全过，旧 v8.14 已归档清理。
+
+## 2026-12-28 15:57 · v8.14-local-ocr（去 appsearch 推荐 + 修导航误判 + 局部 OCR）
+
+**根因**（基于 v8.13 反馈包 `FILE_1798443547558.json`）：
+- 「去淘宝搜索玩具」「去淘宝搜索PTT」被理解成导航**不是提示词写的**：`_NAV_BARE_GO_RE` 把裸「去X」的 `X=淘宝搜索玩具` 整句当目的地，触发本地导航路由先打开高德、生成 `【本地导航上下文】目的地：淘宝搜索玩具；只使用高德地图`，随后 `local-openapp` 把模型 `openapp com.taobao.taobao` 回退高德。忠实证据：`[本地 T-1] 打开应用 arg=com.autonavi.minimap`、`search_gate vision allow=1 reason=model_intent_appsearch arg=淘宝 玩具`。
+- v8.13 `[A11yFirst]` 5 次全在高德，cost **1.5–4.5s**（不快）、仅 23 行 71 字短标签；淘宝 2 次 `A11yFallback` + 2 次 `OcrCost`（1.97/3.69s）。降智主因是导航串味 + appsearch 深链重启，不是 a11y 优先；但 a11y 优先在重节点页确实慢且稀疏。
+
+**改动**：
+- `AGENT_DECIDE_PROMPT`：删除 `- appsearch：...` 整行与规则 1 的 `appsearch/openapp` 推荐，改为「搜索一律走最基础路径：点输入框 → text 输入关键词 → 点提交/ENTER；应用未打开先 openapp；不使用深链捷径」。五符号中仅此项按用户要求更新为 `add62c4f`，其余四符号与两 HTML 逐字节不变。
+- `_APPSEARCH_SHORTCUT_ALLOWLIST = set()`：默认禁用所有 appsearch 深链，后续按应用逐个补充；`_search_shortcut_gate` 深链关闭时若当前屏有搜索栏则走页面内点框输入，否则交视觉闭环基础路径。
+- `_nav_parse_detail`：裸「去X」/纠正句含应用动作词（搜索/播放/买/打开…）或提到已知应用且无路线后缀/行政区划时一律非导航；显式「导航到X」不受影响。单测 13 组全过。
+- 局部 OCR 替代 a11y 优先：`ocr_submit(with_coord, region)` 把 region 提示随 `arg` 透传；首屏传 `region=full`；`PhoneControl.executeOcr` 首屏全屏 OCR 建结构图（状态栏/浮层边界、搜索框带），后续按阶段裁顶部+底部（找输入框）或主体区（看内容）识别，坐标偏移还原全屏，结果过稀自动回退全屏；打点 `[OcrStructure]` 与 `[OcrCost] mode=... fallback=...`。
+
+**红线/缓存**：`CTX_CONTRACT=b015910e`、`DEVICE_ACTIONS=b0b4608f`、`device_validate=c1b117e9`、`AGENT_ACTIONS=00e19164`、两 HTML 全不变；`AGENT_DECIDE_PROMPT` 按用户明确要求改为 `add62c4f`（仅此一次前缀刷新，后续重新累积缓存）。
+
+**验证**：`verify814.py` 全过；`assembleRelease --offline` BUILD SUCCESSFUL；versionCode=339 / versionName=8.14-local-ocr；签名 `d1bb29c2`；包内 `codexd.py` 与两 HTML MD5 与源码一致。
+
+**产物**：`Lumetro-v8.14-local-ocr.apk`，182M，MD5 `e470bd3c8b4a26df4dd2398f94666b47`，旧 v8.13 已归档清理。
+
+**下轮反馈包关注**：`[OcrStructure]` 应每应用首屏出现 1 次；`[OcrCost] mode=search/content` 的 cost 应低于全屏 `mode=full`，`fallback=true` 占比应低；「去淘宝搜索玩具/PTT」不再出现 `com.autonavi.minimap` 与 `导航本地门`。
+
+## 2026-12-28 15:26 · v8.13-a11y-first（用户选 A 档：a11y 优先 + OCR 按需）
+
+**目标**：v8.11 实测 OCR 引擎常驻后单次仍 1.4~6.0s（PaddleOCR V5 CPU 1080×2400 全屏纯推理），模型决策仅 0.53~1.02s。按用户选定的 A 档，让无障碍原生文本先承担整屏观察，信息量不足再回退 OCR。
+
+**改动**（五符号与两 HTML 逐字节不动，Python 侧零改动）：
+- `AccessibilityNodeManager.kt`：新增 `A11yScreenSnapshot` 与 `collectA11yScreenText()`——只取节点原生 `text`，过滤 IME 窗口、自身控制槽包、状态栏/底部浮层比例，层次去重（外层容器重复播报子 TextView 时丢弃外层），坐标越界兜底，按阅读顺序输出，返回 `ScreenContentNode` 列表与 displayMetrics 尺寸。
+- `PhoneControl.kt` `executeOcr`：OCR 正文缓存未命中时先跑 a11y 采集；信息量足够（首屏 `lines>=8 && chars>=50`；有同包近期 OCR 基线则按 `chars>=0.65×基线 && lines>=0.55×基线`）即按 `formatOcrText(withCoord=true)` 同格式产出「屏幕尺寸 WxH（左上角为原点）+ 文本 @left,top」，追加 `appendOcrHints`，并同步 `lastOcrNodes/lastOcrH/lastOcrText` 供 `tap_text` 与同屏缓存零成本复用；落盘 `[A11yFirst]` / `[A11yFallback]`（含 lines/chars/base/cost）便于验证。真实 OCR 成功后更新同包基线，防止自绘/图片页退化。
+- `WebConsoleActivity.java`：反馈包白名单补收 `[A11yFirst]` / `[A11yFallback]`。
+
+**红线/缓存**：`CTX_CONTRACT=b015910e`、`DEVICE_ACTIONS=b0b4608f`、`device_validate=c1b117e9`、`AGENT_ACTIONS=00e19164`、`AGENT_DECIDE_PROMPT=61681eeb` 与两 HTML（`5c02b901...`/`bf8834de...`）全不变；`canPerformGestures="true"` 保留；观察输出格式与原有 `ocr_xy` 一致，零额外 token。
+
+**验证**：`verify813.py` 全过；`assembleRelease --offline` BUILD SUCCESSFUL；versionCode=338 / versionName=8.13-a11y-first；签名 `d1bb29c2` 一致；包内 `codexd.py` 与两 HTML MD5 与源码一致。
+
+**产物**：`Lumetro-v8.13-a11y-first.apk`，182M，MD5 `237fc977e43d3c6b8cfdbbd4e6ae1e42`，旧 v8.12 已归档清理。
+
+**下轮反馈包关注**：`[A11yFirst] cost` 应 <100ms、`[A11yFallback]` 应主要出现在自绘/图片页；`[OcrCost]` 次数显著下降；核对 `tap_text` 命中率与 Canvas 文字是否漏识别。
+
+## 2026-12-28 14:17 · v8.12-plan-resilient（修编排解析退出码 1 + 反馈包补收原始编排）
+
+**根因**（基于 v8.11 反馈包 `FILE_1798438366694.json`）：5 个任务中 2 个导航任务（「用高德地图导航到御金香」「导航到御金香」）在主编排 `direct_chat` 成功后直接 `status=出错` / `退出码 1`，`input=0 cached=0 output=0`、无执行时间线——`parse_device_plan` 用 `s.find("{")` 到 `s.rfind("}")` 整段 `json.loads`，编排器 JSON 后附带自检文字或引用不存在模块即抛 `Bad`，脚本直接 `_finish(job, 1)` 退出。
+
+**v8.11 真实提速数据**（须如实记录）：
+- 9→7 次完整 OCR，总 56.5s→22.4s、平均 **6.27s→3.20s（-49%）**；`[OcrEngineInit]` 任务期间 0 次，常驻引擎生效；`[A11yWake]` 20→9，`[OcrSkip]` 7→8。
+- B站「打开B站，搜索音乐，然后随便播放一个」14 轮/约 100s（v8.10）→ 6 轮/**32s**（v8.11）；缓存命中 79.6%；模型决策仍 0.53–1.02s。
+- 淘宝「搜索无人机」47s，多出的 22s 来自外链安全提示页「下个页面不受我们控制哦」导致 2 轮取消 + 重启应用，非 OCR 瓶颈。
+- 剩余 OCR 1.4–6.0s 是 PaddleOCR V5 CPU 全屏（1080×2400、40–110 行文字）的纯推理耗时，引擎常驻只能消掉模型加载，消不掉推理本身。
+
+**改动**（五符号与两 HTML 逐字节不动）：
+- `codexd.py` `parse_device_plan`：改 `json.JSONDecoder().raw_decode` 取首个完整 JSON，容忍尾部文字；未知模块先按小写/去下划线规范化匹配，仍不存在则只丢弃该步并留痕 `plan_parse_drop_unknown_module`，全部非法才报错；解析失败分支落盘 `plan_parse_fail reason=... raw=...` 并自动重试一次（system 前缀不变，仅失败时多一轮）。
+- `WebConsoleActivity.java`：反馈包白名单补收 `plan_parse_fail` / `plan_parse_retry` / `plan_parse_drop_unknown_module`，后续若仍退出码 1 可直接看到编排器原始返回。
+
+**红线/缓存**：五符号与两 HTML 全不变，正常任务零额外 token、零缓存影响。
+
+**验证**：`verify812.py` 全过；`parse_device_plan` 4 组单测（尾部文字 / 模块别名+幻觉步 / 代码围栏 / 全非法）通过；`assembleRelease --offline` BUILD SUCCESSFUL；aapt versionCode=337 / versionName=8.12-plan-resilient；签名 `d1bb29c2` 一致；包内 `codexd.py` 与两 HTML MD5 与源码一致。
+
+**产物**：`Lumetro-v8.12-plan-resilient.apk`，182M，MD5 `9834526fc3fca49ae49211034c164ba3`，旧 v8.11 已归档清理。
+
+**下一步待用户拍板的提速档**：OCR 纯推理 1.4–6.0s 已成硬底，继续提速需在「a11y 优先 + OCR 按需」（最快，但 Canvas/图片文字可能漏识别）与「OCR 降分辨率 ~0.7×」（约 2×，小字识别率略降）之间取舍；当前版本不擅自动准确率。
+
+## 2026-12-28 14:02 · v8.11-ocr-resident（OCR 引擎常驻：直击 2~14s 识屏瓶颈）
+
+**根因**（基于 v8.10 反馈包 `FILE_1798437165070.json`）：5 个任务、9 次完整 OCR 耗时 `6878/4928/11464/9178/13837/3935/2026/2796/3416 ms`，合计 56.5s、平均 6.27s；B站任务约 100s 中 5 次 OCR 独占 46.3s。而 `direct_chat diag total` 仅 0.47~1.70s（中位 0.75s），缓存命中 73%~86%。真凶是 `MlKitOcr.detect()` 用 `withBuiltInEngine(retainPreloaded = false)`，每轮识屏都把 PaddleOCR V5 引擎 `close()` 后重新 `OcrEngine.create()` 加载 34MB 模型（det 2.4MB + rec320/rec640 各 16MB），`preload()` 也只在灵感浮窗调用、主线从未预热。另：`[A11yWake]` 20 次 rev 递增中大量来自 vivo systemuiplugin / 输入法 / 启动器自身窗口，使 `rev == lastOcrRev` 的 OCR 缓存仅淘宝命中 7 次、B站 0 次。
+
+**改动**：
+- `MlKitOcr.kt`：`detect()/recognizeTextBox()` 改 `retainPreloaded = true`；`withBuiltInEngine` 在无预载引擎时创建后写入 `preloadedEngine` 并保留（旧实现 `createEngine()?.use` 用完即毁）；常驻释放超时 60s→600s；`createEngine()` 落盘 `[OcrEngineInit] cost=...ms ok=...` 便于验证引擎只创建一次。
+- `Lumetro.kt`：应用启动后后台协程 `OcrModelAssets.prewarm()` + `MlKitOcr.preload()`，任务首步即命中常驻引擎。
+- `SidebarAccessibilityService.kt`：`noteUiChange` 过滤自身包、systemui/inputmethod/wetype/upslide、非 APPLICATION 窗口的 `WINDOW_STATE_CHANGED`，并把控件事件限定在前台包；保留 `canPerformGestures` 声明不变。
+- `PhoneControl.kt`：`OCR_REV_TTL_MS` 3000→5000ms；`WebConsoleActivity.java` 反馈包补收 `[OcrEngineInit]`。
+- `codexd.py`（五符号与两 HTML 逐字节不动）：①`_new_task_turn()` 修复挂起续跑时旧导航上下文串味——此前「去B站听歌」模型给出 `openapp tv.danmaku.bili`，被 `local-openapp` 强制回退 `com.autonavi.minimap` 致任务被用户停止；主编排/视觉闭环两处均切换目标并重置 `_resume_n`。②`_NAV_DEFAULT_REGION` 给天安门/故宫/西湖等知名地标默认行政区划，消除「导航到天安门」被 `nav-disambig` 无限追问（高德官方包名 `com.autonavi.minimap` 本轮已正确，v8.10 包名门修复生效，反馈包无 `openapp_launch_fail`）。
+
+**红线/缓存**：五符号（CTX_CONTRACT=b015910e / DEVICE_ACTIONS=b0b4608f / device_validate=c1b117e9 / AGENT_ACTIONS=00e19164 / AGENT_DECIDE_PROMPT=61681eeb）与两 HTML 哈希全不变，system 前缀零改动，缓存命中率不受影响。
+
+**验证**：`verify811.py` 全过；`py_compile` OK；`assembleRelease --offline` BUILD SUCCESSFUL；aapt versionCode=336 / versionName=8.11-ocr-resident；签名 `d1bb29c2` 与 v8.10 一致（可直接覆盖安装）；包内 `codexd.py` 与两 HTML MD5 与源码一致。
+
+**产物**：`Lumetro-v8.11-ocr-resident.apk`，182M，MD5 `627eb98761854c3ed8ced6af3778eec9`，versionCode 336，签名 `d1bb29c2`；旧 v8.10 已归档清理。
+
+**待实机验收**：反馈包中 `[OcrEngineInit]` 应只出现 1 次（冷启动），`[OcrCost]` 应从 2~14s 降到 ~0.5~1.5s，`[OcrSkip]` 命中明显增多；「导航到天安门」直接按北京候选点选不再追问；挂起后说「去B站听歌」不再被回退高德。
+
+## 2026-12-28 13:41 · v8.10-bold-speed（大胆改：包名门核实、同屏批量跳过中间 OCR、提示词基线更新）
+
+**决策**：用户授权「大胆改，不能固步自封」，允许更新 `AGENT_DECIDE_PROMPT` 缓存基线（`b3ba47f6`→`61681eeb`），其余四符号与两 HTML 不动。
+
+**根因**（基于 v8.09 反馈包 `FILE_1798434960738`）：45s 淘宝任务中 8 次 `direct_chat` 累计仅 6.23s，约 39s（87%）耗在本地；每步固定 `observe()` 全屏 OCR（1.3~3.8s）+ 每轮 `hdr` 0.41s 是主因。高德地图 `com.autonavi.minimap` 是官方包名，误判来自 `openapp` 任意 `exit!=0` 即永久拉黑 `_PKG_UNINSTALLED`，不核实安装状态。
+
+**改动**：
+- `PhoneControl.kt`：openapp 失败经 Shizuku 同进程 `pm path <pkg>` 核实，追加 `pkg_installed=true/false`；`appsearch` 别名表补齐高德/百度地图/微信/QQ/QQ音乐/美团/拼多多/小红书/快手；OCR 单次耗时落盘 `[OcrCost]`；`OCR_REV_TTL_MS` 1800→3000ms。
+- `codexd.py`：`_mark_uninstalled_pkg` 仅在 `pkg_installed=false` 或明确 not found 时拉黑，安装存在仅启动失败记 `openapp_launch_fail` 不拉黑；`_CONSOLE_SELF_MARKERS` 补控制槽对话历史特征；`AGENT_DECIDE_PROMPT` 改为「尽量 2~5 步批量」并扩展 appsearch 别名；同屏确定组合（点输入框→输入、输入→点发送/提交/回车）跳过中间 OCR，批次结束或跳转/失败才观察；连续 taps 合并分支批次结束时补一次观察。
+- `WebConsoleActivity.java`：反馈包补收 `[OcrSkip]`/`[OcrCost]`/`[A11yWake]`/`[DeviceCmd]`/`openapp_launch_fail`/`ocr_skip batch_pair`，去重上限 120→200。
+
+**token 论证**（同份反馈包真实数据）：每轮输入增量 220~700 tokens，三次任务累计 `input=68,321 / cached=55,808 / output=742`，缓存命中率 81.0%–82.9%，全价 12,513 tokens。直接传图按 a13n-go 截图规格（长边 1280 → 576×1280），各主流多模态模型单张约 516（Gemini）~1,445（GPT-4o/4.1）tokens，且每轮字节不同无法命中前缀缓存；8 轮任务按 append-only 传历史图累计约 32k tokens，是 OCR 方案的约 6~8 倍。且当前 `deepseek-flash` 通道 `codexd.py:5113` 明确 no vision，OCR 是通道约束下的必要方案而非可选优化。
+
+**产物**：`Lumetro-v8.10-bold-speed.apk`，versionCode 335，MD5 `adf5131551282a704bab4b66d12a9b9d`，签名 `d1bb29c2`；`verify810.py` 与包内红线全过。
+
+## 2026-12-28 10:41 · v8.09-mainline-a13n-merge（A 档：a13n-go 优势回灌主线视觉闭环）
+
+**决策**：用户不采用完整 Live Mobile 闭环移植（v8.00–v8.08），选择 A 档取长补短，把 a13n-go 的效率与语义优势移植回 v7.86 主线 `agent_decide` 循环。五符号与两 HTML 逐字节不动，零缓存前缀重建，零 token 成本增加。
+
+**改动**：
+- A1+A2 事件驱动 OCR 复用：`SidebarAccessibilityService` 新增 `uiChangeRev/uiChangeAt/noteUiChange`（只认 `WINDOW_STATE_CHANGED/VIEW_TEXT_CHANGED/VIEW_FOCUSED/VIEW_SELECTED` 四类事件，与 a13n-go `observeAfterInput` 一致），落盘 `[A11yWake]`；`PhoneControl.executeOcr` 按 `(rev,pkg)` 复用 OCR 正文 1800ms，hints 与软键盘提示每次实时刷新，落盘 `[OcrSkip]`；主线 `wait_result` 轮询 0.25s→0.06s。
+- A3 节点 `actions` 语义：`AccessibilityNodeManager` 的 `NodeEntry` 与提示行追加 `actions=tap/type/forward/backward`，仅进每轮 user 观察段。
+- A4 连续 taps 合并：`PhoneControl.executeTaps` 用无障碍 `dispatchGesture` 一次连续下发 2–8 个点击（10ms 间隔，权限未生效时如实报错回退逐点提交）；`codexd.py` 新增 `taps_submit`/`/api/device/taps`，短序列中连续 ≥2 个坐标 `tap` 合并一次下发，失败清空队列交回模型重规划、绝不重放。
+- A5 默认路径：`live_mobile_enabled()` 默认 False（完整闭环保留文件与手动开关 `live_mobile_mode=1`），主线恢复默认。
+
+**产物**：`Lumetro-v8.09-mainline-a13n-merge.apk`，190,492,706 B，MD5 `2d9d6e9af2e84ee486e9bac42e9ee548`，versionCode 334，签名 `d1bb29c2`。`verify809.py` 全过，包内 `codexd.py=6b62d79d` 与源码一致，`canPerformGestures` 编译资源保留。
+
+## 2026-12-28 08:06 · v8.08-live-mobile-gesture-permission（补齐 a13n-go 漏移植的 canPerformGestures 权限声明）
+
+**反馈包**：`FILE_1798416099993.json`（v8.07，08:01:37）。v8.07 修复生效：`gesture` 不再 30s 卡死、不再污染后续授权（`pending=false` 恢复正常），但每个 `tap x,y` 仍在 `callback timeout after 1860ms` 后 `Gesture result timeout`，UI 签名无变化 → 手势实际未执行，连续 3 批空转早停。
+
+**根因（对照原项目源码实证）**：
+- clone 了 `saurlax/a13n-go` 逐项对照：原项目 `app/src/main/res/xml/mobile_accessibility.xml` 第 5 行明确声明 `android:canPerformGestures="true"`；Lumetro 的 `res/xml/accessibility_service_config.xml` 与 `SidebarAccessibilityService` **从未声明该权限**。
+- 没有 `canPerformGestures=true` 时，系统不会真正下发无障碍手势，`dispatchGesture` 返回 true 但 `GestureResultCallback` 永不回调、屏幕无变化——与 v8.00–v8.07 全部 8 个版本的现象完全一致。此前各版修的都是外围（接线/鉴权/归属/主线程 OCR/坐标系/超时清理），核心手势从未真正启用。
+- 其余已知移植差异（非本版修复）：`observe=both` 原项目返回 `mobile_screenshot` 图像给多模态模型，我们因 DeepSeek 纯文本通道改为节点清单 + 本地 OCR；`run_code`/CodeActPolicyToolset 未移植；`MobileService.observeRoot` 预取优化未移植（对应 `snapshot mainCost≈1.4s`）；`systemAction` 缺 API 36 的 `menu`/`media_play_pause`；Touch Exploration 标志与手势分发可能存在 OEM 冲突，待实机验证。
+
+**改动**：
+- `res/xml/accessibility_service_config.xml`：补 `android:canPerformGestures="true"`。
+- `SidebarAccessibilityService.kt`：`onServiceConnected` 落盘 `a11y connected canPerformGestures=<bool>` 便于反馈包确认。
+- `MobileActions.kt`：新增 `gesturesEnabled(info)` 反射自检（隐藏字段，仅诊断/自检）；手势下发前若权限未生效直接 `settle("Accessibility gestures not enabled: re-enable Lumetro accessibility service once", "no gesture permission")`，不再盲等 1.8s。
+- `codexd.py` 与两 HTML 逐字节未动，五符号红线不变，零缓存前缀重建。
+
+**重要安装提示**：manifest 新增 `canPerformGestures` 对已启用的无障碍服务不会热更新，装完 v8.08 后需在系统设置里**关闭再重新开启 Lumetro 无障碍服务**一次。
+
+**验证与产物**：
+- `verify808.py` 全过；包内编译资源 `res/-N.xml` 确认含 `canPerformGestures`，dex 含 `a11y connected canPerformGestures=`/`no gesture permission`；五符号 `b015910e/b0b4608f/c1b117e9/00e19164/b3ba47f6`、两 HTML MD5 不变、`codexd.py=d42f7b8c`。
+- `assembleRelease --offline` BUILD SUCCESSFUL；**`Lumetro-v8.08-live-mobile-gesture-permission.apk`**：190,489,698 B，MD5 `81b9c0d0141aae073d3d7b0c975680f4`，versionCode 333，签名 `d1bb29c2`。旧 v8.07 已清理，分享卡已推送。
+
+## 2026-12-28 07:57 · v8.07-live-mobile-gesture（修 dispatchGesture 回调丢失导致 pending 泄漏、后续误报授权失效）
+
+**反馈包**：`FILE_1798415428631.json`（v8.06，07:50:26，vivo V2352A / Android 16）。两个任务（`听歌`、`用b站听歌`）均 `open` 成功，随后第一个坐标 `gesture` 均 30s 超时，之后所有调用立刻报 `No available Live Mobile grant for run=...`，模型据此向用户提问「授权已失效」并终止任务。
+
+**根因（代码实证）**：
+- 原生日志 `handle method=... mainCost=...ms` 显示 `start/snapshot/ocr/open` 全为毫秒级（主线程健康，v8.05 异步 OCR 修复有效），但两次 `gesture` 均无 `handle` 日志、仅 30s 后 `LMLiveBridge call ... cost=30001ms err=Live Mobile timeout: TimeoutException`。
+- `callAsync` 的日志条件 `cost >= 50L || method in setOf(...)` 不含 `gesture`，说明 `handle("gesture")` 很快返回；若 `dispatchGesture` 返回 false 会走 `rejected()` 立即 complete，不可能 30s 超时。因此是 **`dispatchGesture` 返回 true 但 `GestureResultCallback` 永不回调**（vivo Android 16 定制 ROM）。
+- `MobileGesture.dispatch` 无超时兜底 → `pending = result` 永不释放；`LiveMobileController.call()` 超时只做 `result.cancel(false)` 不清 `pending` → 后续所有 `handle()` 在第 219 行 `if (owner != run || pending != null || !checkGrant())` 被误判为「无授权」，引发假授权失效提示。
+
+**改动**：
+- `MobileActions.kt`：`GestureDescription.Builder` 显式 `setDisplayId(Display.DEFAULT_DISPLAY)`（API 30+）；`dispatchGesture` 显式传主线程 Handler；新增 `done` 幂等与 `maxDuration + 1800ms` 硬超时兜底，`completed/cancelled/dispatch returned false/callback timeout` 全部落盘 `[LiveMobile] gesture ...`。
+- `LiveMobileController.kt`：`call()` 超时后 `main.post` 清理 `pending/wake`；`callAsync` 强制记录 `gesture/taps` 与 `pending` 状态；新增轻量 `gestureSignature`（窗口/revision/前 200 节点文本/状态/边界），回调超时但 UI 已变化则视为手势已生效并接受、绝不重放，UI 无变化则如实报错供模型换用节点动作。
+- `codexd.py` 与两 HTML 逐字节未动，五符号红线哈希保持不变，零缓存前缀重建。
+
+**验证与产物**：
+- `verify807.py` 与包内校验全过：五符号 `b015910e/b0b4608f/c1b117e9/00e19164/b3ba47f6`、两 HTML MD5 不变、`codexd.py=d42f7b8c`、dex 含新增日志标记。
+- `assembleRelease --offline` BUILD SUCCESSFUL；**`Lumetro-v8.07-live-mobile-gesture.apk`**：190,489,638 B，MD5 `80e0893c8258f9b43844ffe87cb5b816`，versionCode 332，签名 `d1bb29c2`（一致）。旧 v8.06 已清理，分享卡已推送。
+
+## 2026-12-27 23:29 · v8.06-live-mobile-coords（修 Live Mobile 坐标系分裂、坐标手势必拒与 N 编号冲突）
+
+**反馈包**：`FILE_1798385032511.json`（v8.05，23:23:50）。**v8.05 修复已验证**：3 个任务（`打开b站`×2、`打开地图`）全部跑通 Live Mobile 闭环，AI 窗正常收起、全屏不再卡死、启动器不再崩溃，`lumetro_crash.log` 无 23:20 后的新异常（最后仍是 12-27 15:43）。剩余问题集中在动作准确率：`gesture ✗` / `tap ✗` 频发、`打开地图` 空转早停并走到「已达批次上限」。
+
+**根因（代码实证）**：
+1. **坐标系分裂**：`GestureFrame.imageSize` 把长边缩到 1280（本机 1200x2667 → 576x1280），`pixelX/pixelY/displayPoint` 都按这个缩略网格换算；而 `PhoneControl.executeOcr(true)` 输出的 `@x,y` 是**全屏原始像素**（1200x2667）。模型抄 OCR 坐标下 `tap x,y` 被 `MobileGesture.displayPoint` 再乘一次缩放，落点偏移近一倍；`snapshot` 的 x,y 也在缩略网格，与 OCR 文本自相矛盾。
+2. **坐标手势必拒**：`handle("gesture")` 要求 `previous == gestureFrame(svc)`，而 `previous` 只由 `screenshot` 设置；`run_live_mobile` / `_lm_execute_batch` 的观察只调 `snapshot`+`ocr`，从不调 `screenshot`，故所有 `tap x,y` / `swipe` 恒被拒 `Take a fresh mobile_screenshot before a gesture.`。
+3. **节点 ID 命名空间冲突**：`executeOcr(true)` 附带主线 `collectClickableHints` 的 `N1..N60`，与 Live Mobile 节点清单 `N1..N80`（`_lm_observation_text` 输出）同名不同表，`tap N6` 会归一化成错误的数字 ID。
+4. **空转与诊断盲区**：批次上限 40 且连续失败无早停；失败 label 不带原生 err；反馈包导出过滤未收 `[LiveMobile]`/`[LMLiveBridge]` 落盘行；台账段定格在 14:54:30（proot 内 `codexweb.log` 与宿主 `home/codexweb.log` 疑似不同源，待后续排查）。
+
+**改动（零 prompt 改动、零主线缓存前缀重建）**：
+- `MobileActions.kt`：`GestureFrame.imageSize` 改为原始屏幕尺寸（与 OCR 坐标同源），新增 `captureSize` 保留长边 1280 供 `ScreenCapture.capture` 使用（维持 <=1MB JPEG 上限）。
+- `LiveMobileController.kt`：`gesture`/`taps` 以 `previous ?: observedFrame` 为基准帧（严格校验帧身份与 `screenRevision`，变化即停），不再强制先截图；`screenshot` 改用 `before.captureSize`；`ocr` 调 `PhoneControl.executeOcr(true, withHints = false)` 隔离 N 编号。
+- `PhoneControl.kt`：`executeOcr(withCoord, withHints = true)` 新增可选参数，仅 Live Mobile 关闭主线 hints，主线零变化。
+- `codexd.py`：`_lm_execute_batch` 失败 label 附原生 err 前 120 字；`run_live_mobile` 批次上限 40→20、连续 3 批 `accepted_count==0` 提前停止并给出明确文案。
+- `WebConsoleActivity.java`：反馈包挂起诊断补收 `[LiveMobile]`/`[LMLiveBridge]` 行（含 `mainCost`、`ocr done cost`、`call ... cost`）。
+
+**验证**：`verify806.py` 全过（五符号 `b015910e/b0b4608f/c1b117e9/00e19164/b3ba47f6`、两 HTML MD5 不变、无 `runBlocking` 调用、坐标/手势/OCR/后端/导出全锚点）；`assembleRelease --offline` BUILD SUCCESSFUL；包内 `codexd.py=d42f7b8c` 与源码一致、五符号与两 HTML 红线全过、dex 含新增日志与手势拒绝文案；versionCode=331/versionName=8.06-live-mobile-coords；签名 `d1bb29c2`；整包 190,488,426 B，MD5 `836bdc625675c0ff4a803d7b90ba6fa4`；v8.05 已清理。零缓存前缀重建。
+
+**产物**：`Lumetro-v8.06-live-mobile-coords.apk`。
+**待实机验收**：①`打开b站`/`打开地图`等任务的坐标 tap 落点准确、不再因「Take a fresh mobile_screenshot」被拒；②`tap N<id>` 不再与 OCR 的 N 编号打架；③反馈包中出现 `[LiveMobile]`/`[LMLiveBridge]` 耗时行与 `❌ Live Mobile · ... · <原生错误>`；④连续失败早停替代 40 批空转。
+
+## 2026-12-27 23:13 · v8.05-live-mobile-async-ocr（修 Live Mobile 主线程 OCR 阻塞导致 AI 窗不消失/全屏卡死/启动器崩溃）
+
+**用户现象**：发送任务后 AI 窗不消失、整个屏幕卡死、随后启动器崩溃。反馈包 `FILE_1798383298727.json`（v8.04）显示 `打开微信` 于 22:54:17 提交、22:54:30 用户紧急停止，期间 13s 无后续动作；`lumetro_crash.log` 无 22:54 的 Java 未捕获异常，符合系统 ANR 强杀特征。
+
+**根因（代码实证）**：`LiveMobileController.callAsync()` 把所有 `handle()` 通过 `main.post` 放到主线程；`handle("ocr")` 第 335 行执行 `runBlocking { PhoneControl.executeOcr(true) }`，把主线程锁死直到内置 PaddleOCR 引擎加载+识别+`collectClickableHints` 全部完成（首次可达数秒～十余秒）。启动器进程主线程被 `AccessibilityService`、`WebConsoleActivity`、`floatYieldHandler`（`maybeYieldFloatForNewWindows` 负责收 AI 浮层）共用，因此：主线程阻塞 → AI 浮层 removeView 无法执行（AI 窗不消失）→ 窗口动画/输入/A11y 事件全部冻结（全屏卡死）→ 超过系统 ANR 阈值被强杀（启动器崩溃）。且 `run_live_mobile` 首轮与 `_lm_execute_batch` 每轮都会调用 `ocr`，属必现链路。
+
+**改动**：
+- `LiveMobileController.kt`：移除 `runBlocking`；新增 `ioScope = CoroutineScope(Dispatchers.IO + SupervisorJob())`，`ocr` 改为 `ioScope.launch { withTimeout(8000L) { PhoneControl.executeOcr(true) } }` 异步执行并直接 `result.complete/fail`，主线程零阻塞；`start()` 成功后主动 `WebConsoleActivity.collapseFloatIfShown()`，不依赖后续主线程窗口差集扫描；`callAsync` 与 `ocr` 增加 `ExternalLogger.log(..., force = true)` 主线程耗时/识别耗时落盘。
+- `LiveMobileBridge.kt`：单次 `controller.call` 超时 55s→30s，新增 `call id/method/cost/err` 落盘日志，保留 `X-CX-Key` 与 run 兜底。
+- `codexd.py`：`run_live_mobile` 首轮与 `_lm_execute_batch` 的 `snapshot`/`ocr` 超时 20s→10s，失败快速降级；五符号与两 HTML 逐字节未动。
+
+**验证**：`verify805.py` 全过（五符号 `b015910e/b0b4608f/c1b117e9/00e19164/b3ba47f6`、两 HTML MD5 不变、源码无 `runBlocking` 调用、OCR 异步 8s 超时、主动收浮层、版本号）；`verify780–784.py` 全过；`assembleRelease --offline` BUILD SUCCESSFUL；包内 `codexd.py=a26976cb` 与源码逐字节一致、五符号 ALL PASS、两 HTML MD5 一致、dex 含 `ocr done cost=`/`mainCost=`/`call id=`/`start run=`；versionCode=330/versionName=8.05-live-mobile-async-ocr；签名 `d1bb29c2`（与 v8.04 一致）；整包 190,488,202 B，MD5 `25bbdde92c099eece1581f3ed070166a`；v8.04 已清理。零缓存前缀重建。
+
+**产物**：`Lumetro-v8.05-live-mobile-async-ocr.apk`。
+**待实机验收**：①发送任务后 AI 窗立即收起，屏幕不再冻结、不再崩溃；②`lumetro_debug.log` 出现 `LiveMobile start run=...`、`handle method=... mainCost=...ms`、`ocr done cost=...ms` 与 `LMLiveBridge call ... cost=...ms`，主线程耗时应维持在毫秒级；③`打开微信` 等任务能继续走出模型决策与后续动作。
+
+## 2026-12-27 22:47 · v8.04-live-mobile-run（修 Live Mobile owner run 归属漂移）
+
+**背景**：v8.03 反馈包 `FILE_1798382645619.json` 显示 `KeyError` 已消失、无失败记录，但 2 个任务（`打开微信`/`你好`）仍 `token=0`：`start` 成功（T-1 ✓），紧接 `open` 被原生拒绝 `No available Live Mobile grant for run=live`；第二轮 `snapshot` 报「Live Mobile 授权不可用」。根因：`LiveMobileController.start(run)` 把真实 job id 记为 `owner`，后续 `handle()` 从 `args.run`（缺省 `"live"`）校验归属；但 `mobile_call()` 此前只把 `run` 写入队列元数据，未注入 `args`，`LiveMobileBridge.loop` 也只转发 `task.args`，导致所有后续调用在原生侧都按 `run="live"` 校验，与 owner 不匹配。
+
+**改动**：
+- `codexd.py` 的 `mobile_call()` 统一 `payload = dict(args or {}); if run: payload["run"] = str(run)`，保证 `start`/`snapshot`/`ocr`/`batch` 归属同一授权。
+- `LiveMobileBridge.kt` 的 `loop()` 用队列 `task.run` 作兜底注入（仅 `args` 无 `run` 时），防止归属漂移。
+
+**验证**：`verify804.py` 全过（真实 `mobile_call` 端到端断言四类调用 `args.run == 'r-42'`、空 run 兼容缺省 `"live"`、原生桥兜底、五符号与两 HTML）；`verify780–786.py`、`verify800.py`、`verify802.py`、`verify803.py` 全过；包内 `codexd.py=e6465457` 与源码一致，五符号红线、两 HTML 逐字节未动，零缓存前缀重建。
+
+**产物**：`Lumetro-v8.04-live-mobile-run.apk`，190,487,174 B，MD5 `73d593b96d478b2d2adc35a678f7a834`，versionCode 329，签名 `d1bb29c2`；已清理 v8.03，分享卡已推送。
+
+## 2026-12-27 22:38 · v8.03-live-mobile-result（修 mobile_call 结果解包 KeyError）
+
+**背景**：v8.02 反馈包 `FILE_1798382049266.json` 显示 401 已解（20s 超时消失），4 个任务（`打开微信`/`打开b站`/`导航到鼎立亨通`×2）全部 `input=0 cached=0 output=0`，失败原因统一为 `KeyError: 'result'`，`🚀 启动 Live Mobile 控制闭环 ✓` 后立即退出。根因：v8.00 为对齐 `/api/device/mobile/result` 把 `mobile_result(tid)` 改成直接返回原生结果字典（13706 行），但 `mobile_call()` 13719 行仍写 `return r["result"]`；`verify800.py` 把 `mobile_call` 整个 mock 掉，漏检该调用点。
+
+**改动**：`codexd.py` 的 `mobile_call()` 改为 `return r`（与 `/api/device/mobile/result` 的 `{"done": r is not None, "result": r if r else {}}` 契约一致）。`verify803.py` 新增不 mock `mobile_call` 的真实端到端回归（`mobile_submit → mobile_poll → mobile_finish → mobile_call` 覆盖 start/snapshot/ocr/error 四类返回）。
+
+**验证**：`verify803.py` 全过；`verify780–786.py`、`verify800.py`、`verify802.py` 全过；包内 `codexd.py=08cd3386` 与源码一致，五符号红线 `b015910e/b0b4608f/c1b117e9/00e19164/b3ba47f6`、两 HTML MD5 逐字节未动，零缓存前缀重建。
+
+**产物**：`Lumetro-v8.03-live-mobile-result.apk`，190,487,046 B，MD5 `494f704644a24428022bd1d654cee9af`，versionCode 328，签名 `d1bb29c2`；已清理 v8.02，分享卡已推送。
+
+## 2026-12-27 22:20 · v8.02-live-mobile-auth（修 Live Mobile 轮询桥 401 鉴权）
+
+**背景**：v8.01 反馈包 `FILE_1798380445666.json` 显示 `🚀 启动 Live Mobile 控制闭环` 已出现（接线生效），但 4 个任务全在 `mobile_call("start", timeout=20)` 精确卡 20s 超时（21:37:31.6→21:37:51.5、21:38:00.4→21:38:20.3、22:06:37.2→22:06:57.1），全部 `input=0 cached=0 output=0`、零模型决策。根因：`codexd.py` 的 `route()` 对所有 `/api/` 先执行 `require_auth()`（12496 行），只认 cookie/`X-CX-Key`/`X-CX-Token`；既有设备轮询 `BackendService.DevicePump.post()` 带 `X-CX-Key: launchKey`，而新写的 `LiveMobileBridge.post()` 只设 `Content-Type`，`/api/device/mobile/poll` 每次 401，异常被吞后 `MOBILE_Q` 的 `start` 任务永不被取走。
+
+**改动（纯原生两处，Python 零改动）**：
+- `BackendService.java`：暴露 `public static String deviceLaunchKey()`，`DevicePump` 增 `private String key()`，复用同一 per-boot `launchKey`（与 `CX_LAUNCH_KEY` 同源）。
+- `LiveMobileBridge.kt`：`post()` 动态调用 `BackendService.deviceLaunchKey()` 并设 `X-CX-Key`（兼容后端重启换凭证），401 单独 `Log.w(TAG, "401 unauthorized on ...")` 且 1s 节流，不再静默吞掉。
+
+**验证**：`verify802.py` 全过（五符号 + 两 HTML + `codexd.py=cd348cb3` 与 v8.01 逐字节一致、Java 凭证暴露、Kotlin 鉴权头与 401 日志、版本号）；`verify780–786.py` + `verify800.py` 全过；包内五符号 ALL PASS，dex 含 `X-CX-Key`、`401 unauthorized on`、`/api/device/mobile/poll|finish`、`LMLiveBridge`。零缓存前缀重建。
+
+**产物**：`Lumetro-v8.02-live-mobile-auth.apk`，190,487,002 B，MD5 `dddc94825a5bdf6b8fcfb61c80e441aa`，versionCode 327，签名 `d1bb29c2`；已清理 v8.01，分享卡已推送。
+
+## 2026-12-27 21:23 · v8.01-live-mobile-wired（修 Live Mobile 接线漏传）
+
+**背景**：v8.00 反馈包 `FILE_1798377172237.json` 显示 5 个任务全部走 v7.86 主线（system 前缀 `AGENT_DECIDE_PROMPT`、`vision batch size=1`、`task_completeness`、`等待你的下一步指令`），零条 `Live Mobile`/`mobile_batch`。根因：`/api/chat` 已算出 `live_mobile: True`（13248 行），但 `Runner.start` 组装 `job["ctx"]`（5931–5950 行）漏传该字段，而 `_dispatch` 只读 `job.get("ctx", {}).get("live_mobile")`（8820 行），分支恒不命中。
+
+**速度实测拆解**（反馈包「搜索玩具」）：总 80.8s，9 次模型决策合计 8.8s（平均 0.89s、中位 0.72s；hdr 0.34s + body 0.31s），其余 72.0s（89%）为本地开销；17 次 `vision batch` 中 16 次 size=1，即每执行 1 动作就完整走一遍 0.4/1.2s settle + 0.25s 轮询 + 全屏截图 + ML Kit OCR + 60 节点采集 + 11–35KB 前缀往返。原项目演示「几乎无延迟」的核心差异是 `mobile_batch(1..32)` 一次决策连续多步、批内不回模型不重复 OCR，主感知是毫秒级原生控件树而非全屏 OCR。
+
+**改动**：`Runner.start` 的 `job["ctx"]` 增 `"live_mobile": opts.get("live_mobile", False)` 一行；`verify800.py` 新增第 8 节（AST 校验 ctx 字典写入 + 动态校验 `_dispatch` 路由 + `/api/chat` opts 表达式）。五符号红线 `b015910e/b0b4608f/c1b117e9/00e19164/b3ba47f6` 与两 HTML MD5 逐字节不动，零缓存前缀重建。
+
+**产物**：`Lumetro-v8.01-live-mobile-wired.apk`，190,486,890 B，MD5 `888b95184c4ddf7719559fa19846087f`，versionCode 326，签名 `d1bb29c2`；`verify800.py` 与 `verify780–786.py` 全过；包内 `codexd.py=cd348cb3` 与源码一致。已清理 v8.00，分享卡已推送。
+
+## 2026-12-27 21:03 · v8.00-live-mobile（a13n-go Live Mobile 闭环移植实验版）
+
+**背景**：用户提出「做一版尝试完全移植 a13n-go 的，我试试效果如何」，并选定「移植 Live Mobile 闭环」范围。核对 `a13n-go` 源码：其本身只是 Android 壳 + Live Mobile 插件（Python 844 行 + Kotlin 2471 行），agent loop 在外部 `a13n-harness-ui`（`hui-requirements.txt` 锁 180 个包），且 Live 语音链路要求 realtime 模型；DeepSeek 直连不满足 realtime。因此移植范围为 Live Mobile 控制闭环，保留 Lumetro 壳、proot/Alpine 与 DeepSeek 直连。
+
+**原生层新增 `ru.queuejw.lumetro.live_mobile`**（9 个文件，适配 compileSdk 34 / Kotlin 1.9）：
+- `MobileNodes.kt`（80 节点/24 层、保留原生 `AccessibilityNodeInfo` 句柄、身份/标签/动作/bounds 校验）、`MobileActions.kt`（`GestureFrame` 1280 长边像素网格、`MobileGesture` / `systemAction`）、`DrawingPath.kt`、`MobileApps.kt`、`ScreenCapture.kt`（`MediaProjection` + `ImageReader` 按需单帧，750ms 超时，≤1MiB JPEG，平时不挂 capture surface）。
+- `LiveMobileController.kt`：移植 `MobileModule` 核心状态机（batch 内 `beginBatch()` 锁节点表、`continuation`/`screen_revision`/窗口/包名/rotation 校验、`accepted_count`/`stopped_at`/中断不重放、pause/resume 撤销待发输入）；剥离 voice/Harness 依赖，复用 `SidebarAccessibilityService` 与 `PhoneControl.executeOcr(true)` 补上无视觉模型时的感知环。
+- `LiveMobileBridge.kt` + `LiveMobileNotice.kt` + `LiveMobilePermissionActivity.kt`：独立 abstract loopback 轮询桥（与冻结 `/api/device/poll` 完全隔离）、`ongoing` 控制通知（暂停/继续/结束，不创建 overlay window）、按需屏幕共享授权。
+
+**后端 `codexd.py`**（五符号与两 HTML 逐字节不动，零主线缓存前缀重建）：
+- 新增 `LIVE_MOBILE_PROMPT` 与 `run_live_mobile`：append-only 多轮消息，`_lm_execute_batch` 按 a13n-go 契约执行 1..32 步 `mobile_batch`，失败/候选/屏幕变化即停，绝不重放；本地只做确定性校验，撤掉搜索捷径/导航消歧/播放确认/完整性判定等全部业务闸门。
+- 新增独立队列 `/api/device/mobile/{submit,poll,finish,result}` 与 `/api/live_mobile/mode` 开关；仅 `mode == "device"`（手机控制）走 Live Mobile，普通聊天零变化；body 显式 `live_mobile=false` 或模式文件写 0 可随时切回 v7.86 主线。
+- 观察把 `snapshot` 控件清单 + 本地带坐标 OCR 合成纯文本供 DeepSeek 消费；`screenshot` 保留为视觉模型接口。
+
+**验证**：`verify800.py` 全过（12 类 step 映射、观察合成、独立队列、batch 中断不重放、mock 完整闭环、五符号与两 HTML）；`verify780–786.py` 回归全过；包内 `codexd.py=3e2f3f96` 与源码一致，dex 含全部 Live Mobile 类。
+
+**产物**：`/workspace/Lumetro-v8.00-live-mobile.apk`，190,486,774 B，MD5 `24f139d05ff38d8bf67da5275962258c`，versionCode 325，签名 `d1bb29c2` 可直接覆盖安装。
+
+## 2026-12-27 20:13 · v7.86-nav-disambig-unlock（按 a13n-go 收回本地业务裁决：解开导航消歧死锁）
+
+**背景**：用户反馈包 `FILE_1798372566572.json`（版本 323）实证 v7.85 的 `NameError` 已根治（失败记录为空），但 6 轮「导航到御金香」全部被本地 `nav-disambig` 单一闸门中断，合计 70,624 input / 561 output、命中率 75.2%、零完成；19 次模型决策里 6 次（31.6%）被本地挂起。用户追问「相较于原项目我们不是只缺一环视觉模型吗」，对照 `a13n-go/spec/live-mobile.md` 确认：原项目主感知是 `mobile_snapshot`（有界可见节点+动作），截图按需可选；本地只验节点身份/标签/动作/revision/窗口/包名，多匹配是回传候选给模型而非本地硬拦。我们的 `collectClickableHints` 已与 `mobile_snapshot` 同构，真正差距是本地多了一层业务裁决。
+
+**改动（纯本地零 token、五符号与提示词逐字节不动）**：
+1. `_nav_disambig_done` 纳入 `tap_node`（v7.84 起主力节点动作）与带行政区划的选定/已找到语义，模型点选「济宁市金乡县的御金香住宅区」不再被当作未消歧。
+2. `_resume_n >= 1` 补充轮若已有 `_nav_ctx`，用 `_NAV_REGION_RE` 从本轮输入提取行政区划写入 `_nav_ctx["region"]`；「金乡县」不再被 `_nav_parse_detail` 返回空后丢弃。
+3. `_USER_PLACE_CONFIRM_RE` 与 `_user_confirmed_place` 补「当前页就是」「这页就是」「你现在在结果页，不要被地图上的结果误导」等确认/纠偏句。
+4. `_nav_candidates` 按 label 去重（详情页同一地点多次出现不再算多个同名候选）；新增 `_nav_on_detail_page`（已 `tap_node` 点开 + 屏幕含楼栋/门牌/路线等详情信号）作为消歧拦截短路条件。
+
+**红线**：v7.84 五符号基线逐字节不动 `CTX_CONTRACT=b015910e`、`DEVICE_ACTIONS=b0b4608f`、`device_validate=c1b117e9`、`AGENT_ACTIONS=00e19164`、`AGENT_DECIDE_PROMPT=b3ba47f6`；`ui/index.html=5c02b901…`、`ui/chat.html=bf8834de…` 未动；**零缓存前缀重建**。
+
+**验证**：`verify786.py` 全过（4 点修复逐项 + 反馈包 6 轮真实输入回放全部解锁 + 真实多候选列表仍保留 3 项）；`verify780–785.py` 回归全过。BUILD SUCCESSFUL；aapt versionCode=324 / `7.86-nav-disambig-unlock`；签名 `d1bb29c2` 一致；包内 `codexd.py=9a73f19b` 与源码一致，包内五符号 ALL PASS，两 HTML MD5 未变；旧 v7.85 APK 已清理。
+
+**产物**：`Lumetro-v7.86-nav-disambig-unlock.apk`，190,462,002 字节，MD5 `8dc14fbc9a8e6b8f404018afe3b68a50`，签名 `d1bb29c2` 可直接覆盖安装。**分享卡已推送成功**（`shared to user-selected app`）。
+
+## 2026-12-27 19:37 · v7.85-model-search-intent（修 _flooded 崩溃 + 「打开应用+搜索」意图判定交模型）
+
+**背景**：用户反馈包 `FILE_1798370274193.json`（版本 322）实证 4 个任务全部失败于 `NameError: name '_s' is not defined`，且 `input=0 cached=0 output=0`——并非模型降智或前缀改坏，而是 v7.84 加 `steps` 支持时把 `_flooded` 的 7797–7803 行缩进退回外层，`_s` 成为未定义局部变量；`py_compile` 不检查未定义变量，导致验证全过、真机必崩。另一实证：19:17「随便放首歌」模型已给出 `appsearch bili 音乐`，被本地 `_open_and_search_in_goal` 正则判 False 后以 `search_only_no_shortcut` 拦截，history 反向误导模型去点工作台控件。用户要求按 A+B 出 v7.85。
+
+**A 止损（零 token、不碰模型字节）**：
+1. 修复 `_flooded` 缩进：7797–7803 全部还原进函数体；`steps` 短序列允许多个 action，仅以多个 `"status"` / 异常花括号数识别连发幻觉，并恢复被 `return True` 遮蔽的 `_s.count("{") > 3` 分支。
+
+**B 意图判定交模型（纯本地闸门收窄）**：
+2. `_search_shortcut_gate` 去掉 `_open_and_search_in_goal` 正则否决，模型给出 `appsearch` 即视为完成「打开应用+搜索」意图判定（`model_intent_appsearch`）；本地只守四条零 token 安全底线：**未知应用别名、已确认未安装/幻觉包名（新增 `uninstalled_pkg`）、导航型任务、当前屏已有搜索栏（in_page 页内输入）**。
+3. 移除 `_sg_reject` 死锁降级计数与 `deadlock_fallback`，主编排/视觉闭环文案同步改为安全闸门 reason；`_open_and_search_in_goal` 仅留作诊断，不参与放行。
+
+**红线**：v7.84 五符号基线逐字节不动 `CTX_CONTRACT=b015910e`、`DEVICE_ACTIONS=b0b4608f`、`device_validate=c1b117e9`、`AGENT_ACTIONS=00e19164`、`AGENT_DECIDE_PROMPT=b3ba47f6`；`ui/index.html=5c02b901…`、`ui/chat.html=bf8834de…` 未动；**零缓存前缀重建**。
+
+**验证**：`verify785.py` 全过（`_flooded` AST 作用域 + 5 类连发检测、口语化意图放行、四条安全底线、旧闸门引用清零、版本号与原生锚点）；`verify780/781/782/783/784.py` 同步后回归全过。BUILD SUCCESSFUL；aapt versionCode=323 / `7.85-model-search-intent`；签名 `d1bb29c2` 一致；包内 `codexd.py=1dad683a` 与源码一致，包内五符号 ALL PASS，两 HTML MD5 未变；旧 v7.84 APK 已清理。
+
+**产物**：`Lumetro-v7.85-model-search-intent.apk`，190,461,174 字节，MD5 `59c51794c63398eb570776c3cb400f06`，签名 `d1bb29c2` 可直接覆盖安装。**分享卡已推送成功**（`shared to user-selected app`）。
+
+## 2026-12-27 19:02 · v7.84-node-batch-session（架构对齐 a13n-go：结构化节点 ID + 短动作序列 + 本地闸门降级）
+
+**背景**：用户反馈包 `FILE_1798367503905.json`（版本 321）10 轮任务按意图真正完成仅 2 轮，用户指出「准确率低、AI 不够聪明」，要求参考 a13n-go 并选 **C（A+B 全做）**。逐轮实证根因：
+- 18:21:03「导航到御金香」模型已按行政区划点选「济宁市住宅区金乡县…」并决策点「导航」，被本地 `nav-disambig` 拦死；18:21:53「当前这个就是」、18:22:12「这个就是」被 `_task_completeness` 重放 `openapp 高德 → wait 1200 → ocr` 冲掉用户当前现场，随后又被同一闸门拦死，命中率掉到 48.6%。
+- 18:23:27 / 18:30:07 两轮 `input=0/output=0`，快速连发被 `sendTask` 去重守卫直接吞掉。
+- 18:27:17「导航到郁金香」把「长按说话」当搜索入口，BACK×3 后止损；18:28:20 用户手把手教仍导航到「海尔专卖店」，`req_chars` 从 11668 涨到 43581，历史 OCR 全量累积把模型带偏。
+- 18:30:30「打开地图，然后导航到郁金香」被判 `kind=concrete`（nav 正则只认句首）；18:30:45 未输入目的地就点残留「开始导航」报完成。
+- 对照 a13n-go `spec/live-mobile.md`：其给模型的是完整无障碍 UI 树（节点 ID/可点击/可编辑/焦点）+ 可选截图 + `mobile_batch`（1–32 步一次往返）+ revision 校验，本地只验身份不做业务判断；我们给的是 OCR 碎片 + 24 条控件提示 + 每步一次模型往返 + 十来层覆盖模型的本地硬闸门。
+
+**A 止损（纯本地、零 token）**：
+1. **续跑不重放前缀**：`_task_completeness` 对 nav / pure_open 仅 `resume_n==0` 组装 `openapp→wait→ocr`，补充轮只 `ocr` 保留现场；`_NAV_OPEN_PREFIX_RE` 剥离「打开地图，然后…」等复合前缀后再解析目的地。
+2. **本地闸门降级**：新增 `_USER_PLACE_CONFIRM_RE`（「当前这个就是/这个就是/就这个」）与 `_nav_disambig_done`（历史已点选带行政区划的具体候选），命中即跳过 `nav-disambig` 歧义拦截；`_nav_line` 改为中性提示；`search_gate` 死锁兜底从连续 2 次降为 1 次且仅适用 `search_only_no_shortcut`，有搜索栏/未知别名/导航型仍硬挡。
+3. **输入排队不吞**：`AiConsoleClient` 新增单槽 `queuedTask` + `drainQueuedTask()`，运行中被拒的内联条回答排队，任务结束自动续发；`WebConsoleActivity` 补收 `sendTask queued`。
+
+**B 架构对齐（节点 ID + 短动作序列）**：
+4. **结构化控件清单**：`AccessibilityNodeManager.collectClickableHints` 默认上限 24→60，输出 `N1..N60` + 控件类型 + `editable/focused/checked` + `bounds`，同步写入 `NodeEntry` 注册表（`resolveNodeEntry` 校验 20s 时效与前台包一致）；`PhoneControl.executeTapNode` 按 ID 二次身份校验后经 Shizuku 点击，陈旧节点直接拒且不重放。
+5. **决策协议升级**：`AGENT_DECIDE_PROMPT` 重写为 `steps` 数组（1–5 步）+ `tap_node N<id>`，保留全部动作契约与操作安全规则；`AGENT_ACTIONS` / `DEVICE_ACTIONS` / `DEVICE_ARG_RE` 加入 `tap_node`，`DECIDE_MAX_TOKENS` 400→800。视觉闭环新增 `_batch_queue` / `_batch_sig` / `_screen_signature`：模型一次输出短序列，本地按序执行、屏幕签名变化或任一步失败即停、不重放，batch 步不 append user/assistant、不消费 `hist_cursor`，所有步骤反馈累积到下一次模型决策一次性回传，前缀奇偶与缓存稳定。
+
+**红线**：v7.84 五符号新基线 `CTX_CONTRACT=b015910e`（不变）、`DEVICE_ACTIONS=b0b4608f`（1bc5cb5d→）、`device_validate=c1b117e9`（不变）、`AGENT_ACTIONS=00e19164`（e0ef5eda→）、`AGENT_DECIDE_PROMPT=b3ba47f6`（25029d36→，本轮授权一次性架构升级，此后冻结）；`ui/index.html=5c02b901…`、`ui/chat.html=bf8834de…` 未动。首轮缓存前缀重建一次，之后稳定命中。
+
+**验证**：`verify784.py` 全过（复合导航句、续跑不重放、确认句/模型消歧、节点白名单与参数校验、屏幕签名、原生锚点、batch 前缀奇偶）；`verify780/781/782/783.py` 基线同步后回归全过。BUILD SUCCESSFUL；aapt versionCode=322 / `7.84-node-batch-session`；签名 `d1bb29c2` 一致；包内 `codexd.py=372d13f9…` 与源码一致，包内五符号 ALL PASS，dex 含 `tap_node` / `可交互控件·节点清单` / `sendTask queued` / `vision batch`；旧 v7.83 APK 已清理。
+
+**产物**：`Lumetro-v7.84-node-batch-session.apk`，190,461,022 字节，MD5 `0eadadd1210c622dd7c5f0bfba55a718`，签名 `d1bb29c2` 可直接覆盖安装。**分享卡已推送成功**（`shared to user-selected app`）。
+
+## 2026-12-27 18:17 · v7.83-system-media-sense（系统媒体态判定播放 + 五项反馈包问题全修）
+
+**背景**：用户反馈包 `FILE_1798365808685.json`（版本 320）暴露 5 项问题，并补充「播放状态完全可以从系统状态获取」。逐条实证：
+- P0-1 「直接播放当前视频就行」「返回一次」均 `✅ finish out=进入时屏幕已在播放状态` 零 token 假成功，用户立刻回「没有播放啊」；根因 `PLAY_SUCCESS_SIGNALS` 含「正在播放/播放中/开始播放」等 OCR 弱词，B 站首页卡片即命中。
+- P0-2 「没有播放啊，要不你返回一下重新选歌单」「返回一次」被 `_task_slot_state` 判缺关键词，followup 续跑行未隔离，整句操作指令被塞进 `appsearch` 当关键词。
+- P0-3 「导航到御金香」多同名候选盲点第一条 → 420 公里；「目的地搞错了，金乡县的御金香」编成 `openapp com.baidu.BaiduMap`（未安装）退出码 1。
+- P1-4 `{"action":"tap","arg":"搜索"}` 被 `device_validate` 拒绝，白烧一轮决策。
+- P1-5 「到B站随便搜一个歌单播放」漏捷径正则，桌面空转 9 轮约 70s；`diagHits=120` 被 `AiLogOverlay` 单帧重复行占满。
+
+**改动（纯本地零 token、不动 v7.82 已冻结提示词基线与五符号）**：
+1. **系统媒体态优先**：`PLAY_SUCCESS_SIGNALS` 收紧为仅带进度时间戳强信号（「已为您定位/已定位至」），移除会误命中的 OCR 弱词；新增 `_play_goal_intent` / `_sys_media_state` / `_playback_confirmed`——通过既有 `sense media → SystemSense.snapshot → MediaController.playbackState`（零 token）读真实播放态，仅播放类目标且系统态确认在播时才入口短路/就地确认/达成校验；系统明确未播时不认 OCR「正在播放」，非播放指令完全跳过播放判定。闭环入口/每步节流/AI 报 finish 三处核对，日志 `media_sense`。
+2. **续跑指令隔离**：`_pending_resume_line` 的 followup 续跑行在 `_run_device` 两处入口显式识别（`_followup`），不恢复旧目标槽位、不判缺关键词；`_task_slot_state` 增加 `followup` 参数与 `_EXPLICIT_OP_RE` / `_EXPLICIT_OP_INLINE_RE`，「返回一次/没有播放/重新选」等明确操作不再进 `appsearch`。
+3. **导航消歧 + 纠正句 + 包名门**：`_nav_parse_detail` 支持「目的地搞错了/改成/重新导航到 + 行政区划+地点」，返回 `(dest, correction, region)`；`_nav_candidates` / `_nav_region_pick` 在同名多候选中按行政区划本地精准点选，未给行政区划禁止盲点第一条「导航/开始导航」，改挂起问用户所在城市/县；`_nav_line` 注入当前轮本地上下文（不进 system 前缀）；`_openapp_local_gate` 在导航上下文只许高德（幻觉 `com.baidu.BaiduMap` 自动回退 `com.autonavi.minimap`），`_mark_uninstalled_pkg` 记录失败包名并禁止重试，日志 `nav_disambig` / `openapp_block`。
+4. **tap 本地规范化**：`_normalize_tap_arg` 在主编排与视觉闭环执行前把 `tap 搜索` 按当前屏 OCR 坐标转 `tap 947 268` / `tap_text`，避免白烧决策轮，日志 `local-normalize`。
+5. **捷径正则 + 导出去重**：`_OPEN_APP_INTENT_RE` / `_OPEN_APP_PLUS_SEARCH_RE` 补「到」句式（导航型仍由 `_NAV_WORD_RE` 先行拦截）；`WebConsoleActivity.java` 补收 `media_sense` / `nav_disambig` / `openapp_block` / `local-normalize`，诊断行按去时间戳同帧去重（`diagDedup`），保住 `PendingBar` / `nav_route` / `search_gate`。
+
+**红线**：v7.82 五符号新基线 ALL PASS（`AGENT_DECIDE_PROMPT=25029d36` 等），`ui/index.html=5c02b901…`、`ui/chat.html=bf8834de…` 未动；零 token 改请求，缓存前缀稳定。
+
+**验证**：`verify783.py` 全过——系统态三态模拟、非播放指令零假成功、followup 隔离、纠正句/行政区划消歧、幻觉包名回退、tap 规范化、「到」句式、导出锚点全通过；`verify780.py` / `verify781.py` / `verify782.py` 回归全过。BUILD SUCCESSFUL；aapt versionCode=321 / `7.83-system-media-sense`；签名 `d1bb29c2` 一致；包内 `codexd.py=c81dd722…` 与源码一致，包内五符号 ALL PASS，dex 含 `diagDedup` / `media_sense` / `nav_disambig` / `openapp_block` / `local-normalize`；旧 v7.82 APK 已清理。
+
+**产物**：`Lumetro-v7.83-system-media-sense.apk`，190,455,702 字节，MD5 `0183ead8381e9601755681b6e2184e7c`，签名 `d1bb29c2` 可直接覆盖安装。**分享卡已推送成功**（`shared to user-selected app`）。
+
+## 2026-12-27 17:49 · v7.82-prompt-clean-local-gates（一次性精简提示词 + 本地承接导航路由与搜索防护）
+
+**背景**：用户反馈包 `FILE_1798364045790.json`（版本 319）实证「导航到御金香」并非 AI 听不懂，而是提示词与模块清单强约束干扰：
+- 16:44 / 16:45 主编排编成 `appsearch 百度 御金香 地址 导航` → 跳 `com.baidu.searchbox`（百度 App，不是地图），失败；模型自己回复「清单中无地图导航模块」；
+- 17:31 v7.81 闸门虽拦下深链，但没纠正路径，模型继续 `appsearch 百度 御金香 导航` / `openapp com.baidu.searchbox`，在控制槽自身界面输入，连续 2 次陈旧观察 `stale_observations` 止损；
+- 17:32:38 先「打开地图」（本地 `com.autonavi.minimap`）再说「导航到御金香」，视觉闭环全程做对（`tap_text 导航` → `tap_text 开始导航` → 播报「约6分钟、1.8公里，预计17:39到达」）。
+- 根因：`AGENT_DECIDE_PROMPT` 规则1「搜索任务用 appsearch 即可」、`- appsearch` 定义「你无需也不应再自己 tap 输入框/text/提交」、`DEVICE_PLAN_PROMPT` 规则9「搜索类用应用内搜索模块即可」+ 内置模块描述「搜索类优先用它」+ 铁律2/3 只能用清单模块（清单无导航模块）；「百度」别名示例还诱发「百度地图」幻觉。
+
+**改动**：
+1. **一次性精简提示词（用户明确授权，接受一次缓存前缀重建）**：
+   - `AGENT_DECIDE_PROMPT`：删「搜索任务用它」「已知别名优先 appsearch」「你无需也不应再自己 tap 输入框/text/提交」「结果页已经是搜好的，别再对结果页做这套输入」，规则1 改为按当前屏幕选最直接的下一步实质动作；`- appsearch` 别名示例去掉「百度」，改为中性说明「走深链还是页面内输入由本地按当前屏决定」。
+   - `DEVICE_PLAN_PROMPT`：规则9 改为按目标选模块、深链/页面内输入由本地决定；铁律2 去掉引导性措辞，保留模块白名单安全边界。
+   - `builtin_modules()`「应用内搜索」描述去掉「一步直达」「搜索类优先用它」「百度」别名，改为中性说明。
+   - 保留坐标/tap_text/JSON 格式/点输入框不点提交键等操作契约与安全白名单；**从此冻结 v7.82 新基线，不再改提示词**。
+2. **本地承接约束（零 token、不进任何发给模型的字节）**：
+   - `_nav_parse` + `_task_completeness` 新增 `nav` 本地确定性路由：识别「导航到X / 导航去X / 前往X / 带我去X / 开车去X / 去X怎么走 / 去X」，排除「去淘宝」等纯打开应用与日常动作；本地组装 `openapp com.autonavi.minimap → wait 1200 → ocr`，目的地输入与「导航/开始导航」交视觉闭环按屏完成，日志 `nav_route`。
+   - `_search_shortcut_gate` 补强：未知应用别名 → `unknown_app_alias`（防幻觉包名）；含导航/路线词 → `nav_no_shortcut`（禁深链）；视觉闭环死锁兜底不再绕过这两类 reason。
+3. `WebConsoleActivity.java`：导出诊断过滤补收 `nav_route`。
+
+**红线基线更新**：`AGENT_DECIDE_PROMPT` AST 切片哈希 `a37c9d07 → 25029d36`（唯一变动的冻结符号，用户授权一次性优化）；`CTX_CONTRACT=b015910e`、`DEVICE_ACTIONS=1bc5cb5d`、`device_validate=c1b117e9`、`AGENT_ACTIONS=e0ef5eda` 逐字节不变；`ui/index.html=5c02b901…`、`ui/chat.html=bf8834de…` 未动；`verify780.py` / `verify781.py` 同步更新为新基线。
+
+**验证**：`verify782.py` 全过——7 条干扰约束已清除、提示词动作契约保留、`_nav_parse` 13 例全过、「导航到御金香」本地前缀 `openapp com.autonavi.minimap → wait → ocr` 零 token、四类闸门全过；`verify780.py` 持续会话与 `verify781.py` 搜索闸门回归全过。BUILD SUCCESSFUL；aapt versionCode=320 / `7.82-prompt-clean-local-gates`；签名 `d1bb29c2` 一致；包内 `codexd.py=4f38a861…` 与源码一致、包内五符号新基线 ALL PASS，dex 含 `nav_route` / `search_gate`；旧 v7.81 APK 已清理。
+
+**产物**：`Lumetro-v7.82-prompt-clean-local-gates.apk`，190,450,314 字节，MD5 `44ca5f359566bc8c495e1d86d21beb39`，签名 `d1bb29c2` 可直接覆盖安装。**分享卡已推送成功**（`shared to user-selected app`；17:57 应要求重推 1 次，同一裸 APK）。
+**版本号**：319→320，versionName `7.82-prompt-clean-local-gates`。
+
+## 2026-12-27 17:19 · v7.81-search-gate-in-page（搜索捷径闸门：有搜索栏一律点击输入，仅「打开应用+搜索」同时存在才走深链）
+
+**背景**：v7.80 反馈包 `FILE_1798361181728.json`（版本 318）实证用户指出的问题：
+- 16:43:16「搜索玩具」时淘宝已在前台且首页有搜索栏（`搜索栏 @470,268 (View)`、`搜索 @947,268`），主编排却按 `AGENT_DECIDE_PROMPT` 规则1「搜索任务用 appsearch 即可」直接跳 `appsearch 淘宝 玩具`，本地搜索模块重启应用后 3.5s 未识别输入框交回模型，空转 6 轮决策（约 38s）才靠 `tap 281 268 → text 玩具 → tap` 完成；
+- 16:44:55 / 16:45:34 两次「导航到御金香」在高德地图已打开的情况下仍编成 `appsearch 百度 御金香 地址 导航`，百度未安装直接失败中断；
+- 根因是提示词鼓励 `appsearch` 一步直达（规则9 / 规则1），但 `DEVICE_PLAN_PROMPT` 与五冻结符号属于缓存红线，逐字节不动。
+
+**改动（纯本地、零 token、不动 system 前缀 / 五符号 / HTML / 缓存前缀）**：
+1. `codexd.py` 新增 `_screen_has_search_bar`（复用 `_screen_input_info` / `_input_box_hint` 识别 `(Input)` 控件与「搜索栏」+同行提交键）、`_open_and_search_in_goal`、`_search_shortcut_gate`、`_live_screen_sync`：
+   - **界面已有搜索栏** → 一律禁止 `appsearch` 深链，走页面内点击输入框输入提交；
+   - **仅当同一任务里「打开应用」和「搜索」同时存在且当前无搜索栏** → 才允许 `appsearch` 捷径；
+   - 其余禁深链交视觉闭环按当前屏处理，连续拒绝 2 次才放行兜底防死锁。
+2. `_local_search_helper` 新增 `in_page` 模式：不重启应用，直接从当前屏定位输入框，复用 `_local_input_chain`（点框 → 清残留 → text → 点发送键/ENTER → 等结果），场景记 `in_page_ok`。
+3. 双执行层闸门：主编排执行循环 + 视觉闭环 `action == "appsearch"` 分支各拦截一次；主编排拦截时把 `resolved[i-1]` 的 action 改为 `local_search`，防止闭环入口 hook `_appsearch_keyword_from_prior` 误判主编排已做深链而重启重搜；闭环本地处理时置 `_local_handled` 跳过重复 `wait_result` 与二次 helper 调用。
+4. `WebConsoleActivity.java`：导出诊断过滤补收 `search_gate`，反馈包可直接验收闸门命中。
+
+**验证**：`verify781.py` 全过——五符号 AST 哈希 ALL PASS、两 HTML MD5 未变；用反馈包真实淘宝首页屏回放 `input=281 268 / send=947 268`，「搜索玩具」「打开淘宝搜索玩具」「导航到御金香」「听歌→周杰伦」均禁深链走页面内输入；「打开B站搜周杰伦」在桌面允许捷径；`in_page` 链实测 `[('tap','281 268'),('text','玩具'),('tap','947 268')]`，零 `openapp`、零 token；`verify780.py` 回归全过。BUILD SUCCESSFUL；aapt versionCode=319 / `7.81-search-gate-in-page`；签名 `d1bb29c2` 一致；包内 `codexd.py=e203f082…` 与源码一致、包内五符号 ALL PASS，dex 含 `search_gate`；旧 v7.80 APK 已清理。
+
+**产物**：`Lumetro-v7.81-search-gate-in-page.apk`，190,449,398 字节，MD5 `af4d5d5213e95c90f6e4c282af4de8ef`，签名 `d1bb29c2` 可直接覆盖安装。**分享卡已推送成功**（`shared to user-selected app`；17:22 应要求重推 1 次，同一裸 APK）。
+**版本号**：318→319，versionName `7.81-search-gate-in-page`。
+**缓存**：零归零；有搜索栏时省去深链重启与多轮空转，token 净下降。
+**待实机验收**：①「打开淘宝」→「搜索玩具」应在淘宝首页直接点搜索栏输入，不重启、不跳深链；②高德地图已打开时「导航到御金香」应在当前页搜索栏输入，不再跳百度；③桌面「打开B站搜周杰伦」仍走 appsearch 捷径；④反馈包诊断段应出现 `search_gate main allow=0 in_page=1 reason=screen_has_search_bar` 与 `页面内搜索（点击搜索栏输入·未走深链）`。
+
+## 2026-12-27 16:30 · v7.80-continuous-session（持续会话：首轮完整性判定 + 完成后等待下一步 + 明确结束）
+
+**背景**：v7.79 反馈包 `FILE_1798359141004.json`（版本 317）显示 16:10:20「听歌」→「随便」链路已打通（缓存命中 64.7%），但用户指出根本差异：原项目 a13n-go 是「唤起后持续推进的会话」，而我们仍把第一句话当作**整个任务**一次性编排、答完即终；且 16:11:25/41/48 三次「打开淘宝」均 `input=0/output=0`、退出码 1（快速连发被 `sendTask` 的 running/去重守卫拒绝，而 `PendingStickyBar.submit` 已先关窗清挂起，导致输入被吞）。另外诊断段 `diagHits=60` 全被 `AiLogOverlay` 单帧重复行占满，`PendingBar` 行被挤出反馈包。
+
+**改动（纯本地、零 token、不动 system 前缀 / 五符号 / HTML / 缓存前缀）**：
+1. `codexd.py` 新增 `_task_completeness(goal, by_id, resume_n, supplement)`：首轮本地判定「完整 / 缺槽位」「已确定部分 / 缺失部分」，不额外调模型。
+   - `pure_open`（「打开淘宝」「打开淘宝。」「启动高德地图」）：本地 `openapp→wait→ocr` 直达（零 token），执行完进入会话等待态问「还需要做什么？」；补 `_APP_ALIAS_PKG` 常用别名，别名无包名时不伪装确定性。
+   - `generic_play / generic_search`（「听歌」「搜东西」）：确定前缀执行完（打开应用→识屏）**直接挂起追问听什么**（零 token，省掉无意义 decide 轮），首次补充「周杰伦」用 appsearch 填用户原词并继续追问具体曲目，第二次补充或「随便」放行播放。
+   - 明确目标沿用主编排 + 视觉闭环；**所有任务真正完成后统一发 `agent_await_next`（`mode=followup`）保持会话**，不再结束。
+2. `_PENDING_USER` / `pending_user.json` 增加 `mode=slot|followup`；`_pending_resume_line` 区分「补槽位恢复原目标」与「新指令不继承旧目标」；`_END_SESSION_RE` 整句匹配「不需要/不用了/退下/结束/就这样/够了/拜拜/OK/done」等明确结束指令，命中后 `agent_session_end` 零 token 关会话，不误伤「不要结束播放」等。
+3. `PendingStickyBar.kt`：支持 slot/followup 两种标题与 hint，新增「**结束**」按钮；提交前 `AiConsoleClient.canSubmit()` 守卫（上一条运行中保留条与输入、不吞指令），`sendTask` 未接受时 `restorePendingForRetry` 恢复挂起态与问答条；点击结束调 `endSession()`，零跳转、不杀进程。
+4. `AiConsoleClient.kt` / `TaskProgressNotice.kt` / `AiLogOverlay.kt`：识别 `agent_await_next` / `agent_session_end`，持久化与旁路恢复 `pending_mode`，通知栏 followup 显示「✅ 任务已完成 · 还需要做什么？」，点击恢复保留 mode。
+5. `WebConsoleActivity.java`：导出补收 `task_completeness` / `session await next` / `session end` 与 `pendingMode=`，诊断段上限 60→120 行，防止 `PendingBar` / `inline answer submit` 被 `AiLogOverlay` 挤掉。
+
+**验证**：`verify780.py` 全过——五符号 AST 哈希 `b015910e/1bc5cb5d/c1b117e9/e0ef5eda/a37c9d07` ALL PASS，两 HTML MD5 未变；完整性判定覆盖「打开淘宝」「打开淘宝。」「启动高德地图」「听歌」「搜东西」「周杰伦」「具体目标」全通过；结束指令正向 14 / 负向 6 全对；slot/followup 续跑行全对；原生锚点齐备。BUILD SUCCESSFUL；aapt versionCode=318/versionName `7.80-continuous-session`；签名 `d1bb29c2` 一致；包内 `codexd.py=456c019d…` 与源码一致、包内五符号 ALL PASS；dex 含 `agent_await_next`/`agent_session_end`/`inline end button click`/`submit deferred`/`session end button clicked`；旧 v7.79 APK 已清理。
+
+**产物**：`Lumetro-v7.80-continuous-session.apk`，190,446,590 字节，MD5 `9fb9ffc8ac9fa15f6fa4c7bde1260bf9`，签名 `d1bb29c2` 可直接覆盖安装。**分享卡已推送成功**（16:30 首次 + 16:32 重推，均 `shared to user-selected app`）。
+**版本号**：317→318，versionName `7.80-continuous-session`。
+**缓存**：零归零；首轮纯打开与泛任务缺槽位改为本地确定性前缀，token 净下降。
+**待实机验收**：①「打开淘宝」→ 直接打开且不烧规划 token，底部出现「✅ 已完成 · 还需要做什么？」问答条；②「听歌」→ 打开 B 站后立刻问听什么，答「周杰伦」→ 搜索并追问具体曲目，答「晴天」/「随便」→ 播放后再次问还需要做什么；③输入「不需要」或点「结束」按钮 → 底部条立刻消失、会话真正结束；④反馈包诊断段应出现 `task_completeness`、`session await next` / `session end`、`PendingBar addView OK mode=followup`、`inline answer submit`，且 `diagHits` 不再被 AiLogOverlay 占满。
+
+## 2026-12-27 15:56 · v7.79-inline-pending-answer（悬浮窗内联回答 + 续跑原目标槽位恢复）
+
+**背景**：v7.78 反馈包 `FILE_1798357449353.json`（版本 316）修好的诊断段确认 `native pending hit` → `TaskNotice pending shown` → `PendingBar addView OK` → 6s 后 `PendingBar removeView OK`，常驻条已生效；但用户提出两点：①中途询问应在悬浮窗内直接回答、回答完立刻关窗，不应跳转 AI 窗破坏进程；②回答「周杰伦」后搜索了周杰伦却直接结束，应继续追问具体曲目。根因：`RUNNER.start` 续跑时 `job["prompt"]` 变成「周杰伦」，`_run_device` 与 `_vision_agent_loop` 均用 `goal = job["prompt"]` 判 `_task_slot_state`，原目标「听歌」的 `_need_keyword=True` 被直接关闭，15:43:36 仅一轮 decide（`json_mode=0`）就 finish。
+
+**改动（纯本地、零 token、不动 system 前缀 / 五符号 / HTML / 缓存前缀）**：
+1. `PendingStickyBar.kt`：从「点击跳 AI 窗」升级为**内联问答条**（提问 + EditText + 发送按钮，IME_ACTION_SEND）；去掉 `FLAG_NOT_FOCUSABLE` 让输入框可取焦点；提交后 `hide()` 立刻关窗 + 收键盘 + `clearPending()` + `AiConsoleClient.sendTask(ans)` 复用后端续跑，**零 Activity 跳转、不打断进程**。通知「回复/继续」与 `AiLogOverlay` 兜底点击也改为重挂内联条，不再 `startActivity`。
+2. `codexd.py`：
+   - `_PENDING_RESUME_N` + `_pending_resume_line` 在续跑行标「用户第N次补充」，非续跑新 job 重置；
+   - `_run_device` 前置槽位闸门与 `_vision_agent_loop` 从续跑行恢复**原目标**做 `_task_slot_state`，第一次补充（「周杰伦」）保持 `_need_keyword=True`，本地 `_slot_local_prefix_picks(..., keyword=...)` 用 `appsearch` 填入用户原词（零 token，不代猜），搜索结果页后禁点选/禁 finish，追问具体曲目；第二次补充或「随便/随机/任意/都行」才放行点选播放；
+   - `_emit_pending` 再次挂起时保留原目标，不让补充词覆盖槽位语义。
+
+**验证**：`verify779.py` 全过——首轮「听歌」无 appsearch、第一次补充「周杰伦」恢复原目标且本地 appsearch 用户原词、第二次补充「晴天」放行；内联条锚点齐备且无 `startActivity`；五符号 ALL PASS，HTML 未动；BUILD SUCCESSFUL；aapt versionCode=317/versionName `7.79-inline-pending-answer`；签名 `d1bb29c2` 一致；包内 `codexd.py=1b5ace18…` 与源码一致，dex 含 `inline answer submit`/`resume sendTask`；旧 v7.78 APK 已清理。
+
+**产物**：`Lumetro-v7.79-inline-pending-answer.apk`，190,442,218 字节，MD5 `ed22111d7a33796639493127cdc341a8`，签名 `d1bb29c2` 可直接覆盖安装。**分享卡已推送成功**（`shared to user-selected app`）；16:08 应用户要求重推，同样成功。
+**版本号**：316→317，versionName `7.79-inline-pending-answer`。
+**缓存**：零归零。
+**待实机验收**：①「听歌」挂起后底部出现带输入框的问答条，直接输入「周杰伦」点发送 → 条立刻消失且不跳 AI 窗；②搜索完周杰伦后再次挂起追问具体曲目，再答「晴天」或「随便」→ 点进播放完成。
+
+## 2026-12-27 15:32 · v7.78-pending-sticky-bar（诊断路径修复 + 顶层挂起常驻条）
+
+**背景**：v7.77 实机反馈包 `FILE_1798355805072.json`（版本 315，15:09:09「听歌」）证实后端 `pending_user emitted` 正常发出（07:09:18），但诊断段 `webPending=(空)` / `pendingPersisted=(空)` / `webStepCount=0` 且一条强制落盘行都没有。定位到两个根因：①`ExternalLogger.primaryExternalFile()` 写 `<getExternalFilesDir>/logs/lumetro_debug.log`，而 `WebConsoleActivity` 导出器自 v7.75 起一直读 `<getExternalFilesDir>/lumetro_debug.log`（少了 `logs/`），三版 force 行从未进入反馈包；同时导出时挂起已被 15:09:28「随便」等后续任务 start 清掉，故 `webPending=(空)` 不能反证挂起未置位。②底部 `AiLogOverlay` 是 `TYPE_ACCESSIBILITY_OVERLAY`，会被原生 AI 对话窗 / 工作台的 `TYPE_APPLICATION_OVERLAY` 盖住，且 `TaskProgressNotice.ensureChannel()` 在 vivo 通知权限未授予时静默 return，无任何日志。
+
+**改动（纯本地、零 token、不动 system 前缀 / 五符号 / HTML / 缓存前缀）**：
+1. `WebConsoleActivity.java`：导出器改读 `logs/lumetro_debug.log`（兼容根目录旧文件），输出 `diagLog=` / `diagHits=`，过滤补收 `PendingBar` 标签，修复诊断盲区。
+2. `TaskProgressNotice.kt`：`ensureChannel()` 在通知权限关闭时 `force=true` 落盘 `notifications disabled channel=lumetro_task_progress`。
+3. 新增 `PendingStickyBar.kt`：挂起专用顶层常驻条，以 Application 上下文用 `TYPE_APPLICATION_OVERLAY` 在挂起时后添加（z-order 高于已打开的对话窗），贴底显示「❓ 等你补充 · 点此回复」+ 提问摘要，点击清挂起并拉起对话窗；1s 看门狗防窗口被移除；无权限失败时回退并通知无障碍层兜底。
+4. `AiConsoleClient.kt`：新增 `pendingQuestion()` / `notifyOverlayFallback()`，在 `persistPending()` / `clearPendingPersisted()` / `restorePending()` 集中驱动顶层常驻条（覆盖全部置位与清理入口）。
+5. `AiLogOverlay.kt`：顶层条已接管时让位收起运行层，避免贴底双条重叠；顶层条失败仍走原常驻兜底。
+
+**验证**：`verify778.py` 全过——15:09:09「听歌」回放槽位闸门 + 挂起文案 + 后端 `pending_user emitted` + 原生锚点齐备；五符号 ALL PASS；两个 HTML 未动；BUILD SUCCESSFUL；aapt versionCode=316/versionName `7.78-pending-sticky-bar`；签名 `d1bb29c2` 一致；包内 `codexd.py=d59768dc…` 与源码一致，dex 含 `PendingBar`/`LUMETRO_PENDING_STICKY`/`diagLog=`/`notifications disabled`；旧 v7.77 APK 已清理。
+
+**产物**：`Lumetro-v7.78-pending-sticky-bar.apk`，190,440,362 字节，MD5 `faf9e90b5a59a5c99ec6328060607f01`，签名 `d1bb29c2` 可直接覆盖安装。**分享卡已推送成功**（`shared to user-selected app`）。
+**版本号**：315→316，versionName `7.78-pending-sticky-bar`。
+**缓存**：零归零。
+**待实机验收**：①原生 AI 对话窗输入「听歌」，底部出现「❓ 等你补充 · 点此回复」常驻条且不随任务结束消失；②导出反馈包诊断段应出现 `diagLog=.../logs/lumetro_debug.log`、`diagHits>0`、`PendingBar addView OK` / `AiLogBridge native pending hit`；③若底部仍无，看是否出现 `PendingBar addView FAILED` 或 `TaskNotice notifications disabled`。
+
+## 2026-12-27 14:45 · v7.77-native-pending-bridge（原生对话窗挂起链路补齐）
+
+**背景**：v7.76 实机反馈包 `FILE_1798353811410.json`（版本 314，14:42:11 / 14:42:31 两轮「听歌」）给出决定性证据：14:42:42 `pending_user emitted` 确已发出，但诊断段 `webPending=(空)`、`pendingPersisted=(空)`、`webStepCount=0`，且一条 `AiLogBridge/AiLogOverlay/TaskNotice` 强制落盘行都没有。说明 `AiConsoleClient.pushWebLog` **一次都没被调用**——用户是在**原生 AI 对话窗**提交任务（`NativeAiChatWindow.submit() → AiConsoleClient.sendTask() → dispatchEvent()`），而 v7.73–v7.76 所有挂起呈现逻辑全挂在 WebView 的 `CXNative.aiLog` 桥上；`dispatchEvent` 的 `"step"` 分支把 `agent_pending_user` 当普通步骤写进 process，随后 `end` 让底部图层 0.5s 收起，通知栏也从未出现。
+
+**改动（纯本地、零 token、不动 system 前缀 / 五符号 / HTML / 缓存前缀）**：
+`AiConsoleClient.kt` 原生 SSE 链路与 WebView 桥同口径对齐：
+1. `dispatchEvent("step")` 识别 `act == "agent_pending_user"` / `label` 含「等待你的下一步指令」「⏓ 等你补充」 / `pending:true`，置位 `webPending` + 持久化 prefs + 后端信号文件 + `TaskProgressNotice.showPending` + `force=true` 落盘 `native pending hit`，并 `notifyListeners()` 驱动底部任务图层常驻；
+2. `dispatchEvent("start")` 清挂起态/持久化/通知，`stopJob()` 与 `finishFromResult()` 仅非挂起时取消持续通知（挂起不随 `end` 撤销）；
+3. 真实动作步同步 `webStepCount = currentTaskStepCount` 并刷新 `TaskProgressNotice.showProgress`，原生链路也有 `#N` 步骤进度。
+
+**验证**：`verify777.py` 全过——14:42:31 末轮回放 `UNCERTAIN_SAY_RE=True`、`action=none`、本地前缀 `openapp tv.danmaku.bili` 不含 `appsearch`，原生锚点齐备；五符号 ALL PASS；BUILD SUCCESSFUL；aapt versionCode=315/versionName `7.77-native-pending-bridge`；签名 `d1bb29c2` 一致；包内 `codexd.py=d59768dc…` 与源码一致、HTML 未动、dex 含 `native pending hit`/`lumetro_task_progress`/`pending_user.json`；旧 v7.76 APK 已清理。
+
+**产物**：`Lumetro-v7.77-native-pending-bridge.apk`，190,438,954 字节，MD5 `e5e2fdc9899f49382da741ad72dbb8e5`，签名 `d1bb29c2` 可直接覆盖安装。**分享卡已推送成功**（`shared to user-selected app`）。
+**版本号**：314→315，versionName `7.77-native-pending-bridge`。
+**缓存**：零归零。
+**待实机验收**：①原生 AI 对话窗输入「听歌」，通知栏出现「❓ 等你补充 · 任务已暂停」、底部任务图层出现「❓ 等你补充 ↳ 点此回复」且常驻；②诊断段应可见 `native pending hit` 与 `AiLogOverlay onState/addView/pending watchdog` 行。
+
+## 2026-12-27 14:30 · v7.76-task-progress-notice（a13n-go 持续通知进度机制移植 + 底部任务图层持久化加固）
+
+**背景**：v7.75 实机（`FILE_1798352411933.json`，14:18:12「听歌」→ 14:19:21「随便听歌」）反馈「根本都没有底部的常驻图层存在」。核对反馈包：14:18 挂起 `pending_user emitted` 确已发出，但导出时 `webPending=(空)`（已被 14:19 新任务 `start` 清掉），新增诊断段一条 `AiLogOverlay` 状态行都没有——`ExternalLogger` 自 v7.36 起只落盘错误日志，把 `onState/addView/hideActive` 全过滤，形成诊断盲区。另核实 `github.com/saurlax/a13n-go` 的 `spec/live-mobile.md` 明确 "Go creates no overlay windows"：它并无系统悬浮窗，任务进度显示来自 `MobileNotifications.controlNotice()` 的持续通知（`setOngoing(true)` + `setOnlyAlertOnce(true)` + `BigTextStyle` + 实时回复更新 + Android 16 promoted ongoing）与会话页 tool_call/tool_result 流。
+
+**改动（全部纯本地、零 token、不动 system 前缀 / 五符号 / HTML / append-only 缓存前缀）**：
+1. **移植 a13n-go 持续通知** 新增 `TaskProgressNotice.kt` + `AndroidManifest.xml` 注册 `TaskNoticeActionReceiver`：独立低优先级频道 `lumetro_task_progress`，运行中 `⚙ 任务进行中 · <步骤>` 持续更新进度、挂起时 `❓ 等你补充 · 任务已暂停`（`BigTextStyle` + `VISIBILITY_PUBLIC`），带「回复/继续」「停止」两个动作；点击直通 `WebConsoleActivity`，不依赖无障碍浮层存活。
+2. **挂起态三重持久化与旁路恢复** `codexd.py`：`_pending_set` 原子落盘 `ROOT/pending_user.json`（与 `codexweb.log` 同目录，原生可读），`_pending_clear` / TTL 过期即删；`AiConsoleClient.kt`：挂起同步写 `ai_console` prefs、新 job/急停/回复清 prefs 与信号文件，新增 `restorePending(notify)` 先 prefs 后信号文件恢复（5 分钟 TTL），每步计数 `webStepCount()`；`AiLogOverlay.kt` 结束边沿与看门狗均从信号文件兜底恢复常驻入口。
+3. **底部任务图层进度化与诊断强制落盘** `AiLogOverlay.kt`：左区显示 `#N` 已执行步数（借 a13n-go 进度语义），`onState/addView/removeView/hideActive/watchdog/finish edge/buildParams` 全部 `force=true` 落盘；`SidebarAccessibilityService.kt` 服务连接时 `restorePending()` 并透传 `webStepCount()`；`WebConsoleActivity.java` 导出器补收 `pendingPersisted`、`webStepCount` 及 `AiLogBridge/TaskNotice` 诊断行（最多 60 行）。
+
+**验证**：`verify776.py` 全过——14:18「听歌」回放本地前缀 `openapp tv.danmaku.bili` 不含 `appsearch`、后端信号文件写/续跑注入/清除全通、原生锚点齐备；`py_compile` OK；五符号 `b015910e/1bc5cb5d/c1b117e9/a37c9d07/e0ef5eda` ALL PASS、`index.html=5c02b901…`、`chat.html=bf8834de…` 未动；BUILD SUCCESSFUL；aapt versionCode=314/versionName `7.76-task-progress-notice`；签名 `d1bb29c2` 一致；包内 `codexd.py=d59768dc…` 与源码一致、包内五符号 ALL PASS、dex 含 `lumetro_task_progress`/`pending_user.json`/`pending hit`；旧 v7.75 APK 已清理。
+
+**产物**：`Lumetro-v7.76-task-progress-notice.apk`，190,438,398 字节，MD5 `0994ae3e224f5701d4bfad5eb1ed7778`，签名 `d1bb29c2` 可直接覆盖安装。**分享卡已推送成功**（`shared to user-selected app`）。
+**版本号**：313→314，versionName `7.76-task-progress-notice`。
+**缓存**：零归零（system 前缀 / 五符号 / 请求字节不变）。
+**待实机验收**：①输入「听歌」，通知栏立刻出现「❓ 等你补充 · 任务已暂停」，底部任务图层显示「❓ 等你补充 ↳ 点此回复」且 500ms 后不消失；②点通知「回复/继续」或底部条，直接回复「周杰伦」续跑播放；③若仍不显示，导出反馈包新诊断段会给出 `pendingPersisted` / `AiLogBridge pending hit` / `AiLogOverlay addView` 精确断点。
+
+## 2026-12-27 14:14 · v7.75-pending-overlay-sticky（挂起态显式化 + 常驻覆盖层加固）
+
+**背景**：v7.74 实机反馈包 `FILE_1798351493401.json`（版本 312，本地 14:03:44 / 14:04:04 两轮「听歌」）证实后端挂起链路已生效——台账中**零主编排调用**（`json_mode=0/timeout=120` 0 次），仅 2 次闭环 `decide`，本地前缀 `openapp tv.danmaku.bili → wait 1200ms → ocr`，`⏓ 等待你的下一步指令` step 发出且两轮均被 `_emit_pending` 拦下；但用户观感是「没等我补充就结束了任务，底部没有持续存在的悬浮层」。根因在呈现层：①挂起后 job 仍按 `end` 结束，对话文案是不带挂起标记的普通问句，与「已完成」无法一眼区分；②常驻覆盖层只靠单一 `webPending` 置位与 `AiLogOverlay.onState` 分支，缺 step 之外的兜底，且瞬态 `hideActive()` 与窗口重建可直接把它收掉、任务已 end 后无后续事件再拉起。
+
+**改动（全部纯本地、零 token、不动 system 前缀 / 五符号 / HTML / append-only 缓存前缀）**：
+1. **挂起文案显式化** `codexd.py:_emit_pending`：返回文本加 `⏓ 等你补充 · 任务已暂停（直接回复关键词即可继续，无需重发原指令）` 前缀，作为对话区分标记，同时给原生 `pushWebLog` 提供 step 之外的兜底锚点；`_qq` / `_PENDING_USER` / step `out` 仍保持纯问题文案，续跑语义不变。
+2. **原生置位双保险** `AiConsoleClient.kt`：`pushWebLog` 的 pending 判定从「仅 step 帧」扩到识别 `⏓ 等你补充` 锚点（前端 message 事件同样经 `aiLog` 桥转发），已有 `webPending` 时不被覆盖；新增 `isPending()` 供瞬态收起入口查询。
+3. **常驻覆盖层加固** `AiLogOverlay.kt`：`hideActive()` 在 `isPending()` 时拒绝收起并记日志；新增 1s 看门狗 `schedulePendingWatch()`，`container.parent == null` 时自动重挂「❓ 等你补充 ↳ 点此回复」，直到 `clearPending()` / 新任务 `start` / `hide()` 取消；`end` 事件不清 `webPending` 的既有语义不变。
+4. **反馈包可验收诊断** `WebConsoleActivity.java`：codexweb.log 过滤补收 `pending_user` 与 `slot_gate`；新增「任务日志覆盖层挂起诊断」段，导出 `webPending` 当前状态与 `AiLogLayer/AiLogOverlay/AiLogBridge` 的 `onState/addView/removeView/watchdog/hideActive` 关键行（最多 40 行），下次实测可直接定位卡在 bridge、onState 还是窗口层。
+
+**验证**：`verify775.py` 全过——真实反馈包两轮「听歌」回放本地前缀不含 `appsearch`、`_task_slot_state("听歌") need=True`、第 1 轮 `UNCERTAIN_SAY_RE` 命中、原生三处落点齐备；`py_compile` OK；五符号 `b015910e/1bc5cb5d/c1b117e9/a37c9d07/e0ef5eda` ALL PASS、`AGENT_DECIDE_PROMPT` 4570B 不变、`index.html=5c02b901…`、`chat.html=bf8834de…` 未动；BUILD SUCCESSFUL（默认 release 签名）；aapt versionCode=313/versionName `7.75-pending-overlay-sticky`；签名 `d1bb29c2` 一致；包内 `codexd.py=76b90f1e…` 与源码一致、包内五符号 ALL PASS、dex 含 `pending_user sticky`；旧 v7.74 APK 已清理。
+
+**产物**：`Lumetro-v7.75-pending-overlay-sticky.apk`，190,435,074 字节，MD5 `9536b35a3af1cdcfe96e7db76ae20889`，签名 `d1bb29c2` 可直接覆盖安装。**分享卡已推送成功**（`shared to user-selected app`）。
+**版本号**：312→313，versionName `7.75-pending-overlay-sticky`。
+**缓存**：零归零（system 前缀 / 五符号 / 请求字节不变）。
+**待实机验收**：①输入「听歌」后对话显示「⏓ 等你补充 · 任务已暂停」而非普通完成问句；②底部「❓ 等你补充 ↳ 点此回复」常驻不消失，点它直接回复「周杰伦」续跑完成播放；③导出反馈包新增段可见 `webPending` 非空与 `AiLogOverlay` 的 `onState/pending watchdog` 行，若仍异常可据此定责。
+
+## 2026-12-27 13:50 · v7.74-slot-gate-orchestration（主编排前置槽位闸门）
+
+**背景**：v7.73 反馈包（版本 311，本地 13:39–13:41）实证通道全绿（3/3 决策成功、命中率 70.0%、零 `peer_closed`/`retry`/新崩溃），但分级确定性在「听歌」上未生效——主编排阶段模型自行把「听歌」翻成 `appsearch bili 音乐` 并执行，闭环首轮本地搜索助手直接交回结果页，随后 `tap_text` + 就地播放成功检测直接 `finish`，挂起从未触发；`_task_slot_state("打开b站搜索")` 也被纯打开正则误判为 False。
+
+**改动（全部纯本地、零 token、不动 system 前缀 / 五符号 / HTML / append-only 缓存前缀）**：
+1. **主编排入口前置槽位闸门（根治）** `codexd.py:_run_device`：调 `direct_chat` 前先判 `_task_slot_state`；命中缺槽位则跳过主编排规划调用（零 token），本地 `_slot_local_prefix_picks` 组装确定前缀 `openapp <经验库首选/明确应用> → wait 1200ms → ocr` 交视觉闭环，`debug_io` 如实标注「本地槽位闸门」，不再代猜关键词。
+2. **闭环三处绕过补齐**：本地搜索助手入口 `_entry_arg and not _need_keyword`（不消费主编排代填关键词）；缺槽位时结果/播放页上的 `tap_text`/`tap` 点任意内容也判代猜转挂起（首页点「搜索」进搜索页属确定前缀仍放行）；就地播放成功检测与触顶兜底在 `_need_keyword` 时先 `_emit_pending`，不把随便点中的一条判成功。`_emit_pending` 提到循环外供三处共用。
+3. **槽位正则修正**：`_PURE_OPEN_APP_RE` 排除含「搜索/搜/找/播放/听/看/刷」的伪纯打开；`_GENERIC_OBJ` 补「一下/一下吧/搜/搜索」等虚词，修「搜一下」误抽具体对象；`_pending_resume_line` 续跑行补带原目标。
+
+**验证**：`verify774.py` 全过——`assemble_flow` 接受本地确定前缀（openapp→wait→screenshot）；真实反馈包 13:39「听歌」回放判定 `PENDING`、13:40「打开b站搜索」命中 `need=True app=b站` 且本地前缀不含 appsearch；首页点搜索框放行/结果页点内容挂起；pending 续跑行带原目标、session 隔离与清理通过；6 组确定性任务无回归。五符号 `b015910e/1bc5cb5d/c1b117e9/a37c9d07/e0ef5eda` ALL PASS、`AGENT_DECIDE_PROMPT` 4570B 不变、`index.html=5c02b901…`、`chat.html=bf8834de…` 未动。
+
+**产物**：`Lumetro-v7.74-slot-gate-orchestration.apk`，versionCode 312，190,434,526 字节，MD5 `ee065be205ef53fb323a108d22edcd7e`，签名 `d1bb29c2` 一致可直接覆盖；包内 `codexd.py=1f384cd6…`、`index.html=5c02b901…`、`chat.html=bf8834de…` 与源码一致，包内五符号 ALL PASS，旧 APK 已清理。**分享卡已推送成功**（`shared to user-selected app`）。
+
+**版本号**：311→312，versionName `7.74-slot-gate-orchestration`。
+**缓存**：零归零（system 前缀 / 五符号 / 请求字节不变）。
+**待实机验收**：①输入「听歌」是否零 token 直接打开 B 站并识屏、随后覆盖层常驻「❓ 等你补充」，不再出现 `appsearch bili 音乐`；②回复「周杰伦」后续跑行带原目标且不重复前缀、完成播放；③确定性任务零回归、命中率不降。
+
+## 2026-12-27 13:33 · v7.73-confirm-loop-and-pending-overlay（分级确定性 + 常驻任务日志覆盖层）
+
+**背景**：评估 a13n-go（`saurlax/a13n-go`）后借用其「不确定不重放输入」「屏幕单调帧版本」「结果未知绝不重放」与实时接管思路；用户提出分级确定性编排——百分百确定直接做完，不确定则先执行确定部分再挂起等用户下一步指令，并指定直接改任务日志覆盖层 `AiLogOverlay` 做常驻入口。同时合并上轮 v7.73 建议（appsearch 深链降级、能力边界审核收紧、拒绝与闭环决策解耦）。
+
+**改动（全部纯本地、零 token、不动 system 前缀 / 五符号 / HTML / append-only 缓存前缀）**：
+1. **分级确定性 + pending_user 第三态** `codexd.py:_task_slot_state`：本地零 token 判定泛播放/泛搜索是否缺具体关键词（显式「随便/任意/随机」授权、序数/页码/排除约束、具体对象均视为确定；纯打开类不走判定）。缺槽位时首轮 user 追加一行本地规格（普通任务恒空），禁止 `appsearch`/`text` 代猜关键词，确定前缀（openapp / 点搜索框）照常执行，随后发 `agent_pending_user` step 挂起；`_UNCERTAIN_SAY_RE` 识别 AI 主动要求补充也转挂起。挂起不记失败、exit=0，`_diag_status` 写「等待用户补充下一步指令」。
+2. **续跑通道**：全局 `_PENDING_USER`（TTL 300s、按 session 隔离），`Runner.start` 仅在真正建 job 时消费，写 `ctx["resume_line"]` 注入新 job 首轮 user 段（已完成前缀 + 用户补充 + 勿重复），`/api/chat/stop` 清挂起，新增只读 `/api/device/pending`。
+3. **a13n-go 借用**：`screen_rev` 单调屏幕帧版本（连续 2 次观察无新帧 → `policy-stop reason=stale_screen_rev`，LOCATE 注记附帧版本）；`unknown_input` 派发后结果未知不重放（同 `(action,arg)` 首次驳回不派发、第 2 次 `policy-stop reason=unknown_input_replay`，成功落地清零）。
+4. **appsearch 深链失败即时降级** `PhoneControl.kt`：`am start` 报 `Activity not started / unable to resolve Intent` 时本地自动 `monkey -p <pkg> LAUNCHER` 拉起应用，写 `fallback=appsearch_deeplink` 与降级说明，交视觉闭环点搜索框 + text，不让单入口失败升级成「做不到」。
+5. **能力边界审核收紧 + 解耦** `TaskCapabilityGuard.kt`：正则补「无法实现/不能实现/清单里的模块/建议去模块 DIY 新建相应的」；加前置条件（已有落地 `hasLanding` 或闭环产出合法决策 `closedLoopDecision` 或处于 `RECOVERY_RE` 降级/追问语境时一律不拦）；`agent_pending_user` 跳过全部 SPIN 计数。
+6. **常驻任务日志覆盖层** `AiLogOverlay.kt` + `AiConsoleClient.kt` + `SidebarAccessibilityService.kt`：`logSnapshot()` 第 5 段透传 `webPending`，`pushWebLog` 识别「等待你的下一步指令」置位且 `end` 不清；`AiLogOverlay` 收到 pending 常驻显示「❓ 等你补充 ↳ 点此回复」+ 提问内容、**不自动收起**，点击清 pending 并拉起 `WebConsoleActivity` 回复（非 pending 态点击仍为急停）；新任务 `start` / 急停自动清 pending。
+
+**验证**：`verify773.py` 全过——五符号 `b015910e/1bc5cb5d/c1b117e9/a37c9d07/e0ef5eda` ALL PASS、`AGENT_DECIDE_PROMPT` 4570B 不变、`index.html=5c02b901…`/`chat.html=bf8834de…` 未动；15 组槽位判定（「听歌/听小说/搜个音乐」True，「随便放首歌/听周杰伦的歌/听歌但不要第一屏/听小说选第十个/去B站」False）；pending set/resume/session 隔离/clear 通过；真实反馈包 11:52 序数任务 12 轮决策回放无误判；不重放与 stale_screen_rev 状态机通过。Gradle `assembleRelease` BUILD SUCCESSFUL（仅 3 条既有 deprecated 警告）。
+
+**产物**：`Lumetro-v7.73-confirm-loop-and-pending-overlay.apk`，versionCode 311，190,433,174 字节，MD5 `6d8598622b6138c69ddeaef7bce4d7a4`，签名 `d1bb29c2` 一致可直接覆盖；包内 `codexd.py=c11cb0c3…`、`index.html=5c02b901…`、`chat.html=bf8834de…` 与源码一致，包内五符号 ALL PASS，旧 APK 已清理。
+**分享卡**：已推送（`shared to user-selected app`），摘要含分级确定性 + pending_user 第三态、常驻「❓ 等你补充」覆盖层、a13n-go 不重放输入与 screen_rev、appsearch 降级与能力审核收紧，缓存零归零。
+
+**版本号**：310→311，versionName `7.73-confirm-loop-and-pending-overlay`。
+**缓存**：零归零（system 前缀 / 五符号 / 请求字节不变）。
+**待实机验收**：①输入「听歌」是否先执行确定前缀、随后任务日志覆盖层常驻显示「❓ 等你补充」且点击可回对话窗输入关键词续跑；②回复「周杰伦」后是否不重复已执行步骤、完成播放；③反馈包见 `agent_pending_user`、`stale_screen_rev`、`fallback=appsearch_deeplink`（若触发），普通任务零回归、命中率不降。
+
+## 2026-12-27 12:05 · v7.72-orchestration-stages（补任务编排层 + 导出过滤补全）
+
+**背景**：v7.71 反馈包（本地 11:44–11:54）显示通道侧 17/17 决策成功、复用均值 1.963s→1.032s（快 47.4%）、零 `peer_closed`/`retry`/崩溃、缓存命中率守住；但「听小说，搜索结果选第十个」12 轮全部输出相同 `swipe 540 1900 540 700 600`，用户 T13 手动停止。根因是编排层缺失：目标原话原样塞进 user 段、无跨轮进度状态、`recent_actions` 只服务删除类任务、`no_progress` 只认屏幕签名不变（本例屏幕每轮都在变）。核对 Operit `PhoneAgent.kt`（`AgentConfig maxSteps=20`、`_executeStep` 截图→全量历史→`sendMessage`→`finish/do`→while）确认其任务编排无规划/进度/循环/达成校验可取，故本版只在 Lumetro 自身编排层落地。
+
+**改动（全部纯本地、零 token、不动 system 前缀 / 五符号 / HTML / append-only 缓存前缀）**：
+1. **任务规格解析** `codexd.py:_parse_task_spec`：本地提取 `intent / app / ordinal#N / page#P / verify`，仅当目标含序数或页码约束时以一行紧凑规格注入首轮 user 段（普通任务恒空、零噪音）；中文数字 1–20 与阿拉伯数字均支持，「第 N 页」与「第 N 个/条」分开，不混判。
+2. **LOCATE → SELECT → VERIFY 分阶段编排**：序数/页码任务在 appsearch 交回结果页后进入 LOCATE，每轮以 `_screen_candidate_titles` 提取本屏可见候选标题，写 `history_lines` 增量（下一轮 `_fb` 发出，绝不回改已 append 的 `agent_messages`），给出「已翻第 K 屏 + 候选样本 + 目标第 N 条 + 单次滑动不超过 1 屏」；连续 2 轮纯滑无点选追加硬约束禁止再滑、必须 `tap_text` 真实标题；模型点选后转 VERIFY 并提示核对播放/详情、勿再滑动或重复点。
+   - 保守口径：本地只提供显式累计计数与候选参考，**不替模型硬判第 N 条、不代点名**，规避 OCR 双列卡片误数风险。
+3. **通用同动作循环闸门**：`_same_act_streak` / `_no_pick_swipe` 从删除类专用扩展至全任务；连续 3 轮相同 `(action,arg)` 或连续 4 轮纯 swipe 无 tap/text 落地 → `policy-nudge reason=same_action_loop` 硬约束换策略；连续 5 轮相同动作或连续 6 轮纯 swipe → `policy-stop reason=same_action_loop` 早停归档未确认，`log("policy_stop ... reason=same_action_loop")`。与 v7.71 `no_progress`（签名不变 ≥3）互补，覆盖「屏幕在变但永不收敛」。
+4. **导出过滤补全** `WebConsoleActivity.java:4259`：反馈包 `codexweb.log` 最近 200 行过滤条件补收 `model_exchange` 与 `policy_stop`，v7.71 留痕与策略早停可验收。
+
+**验证**：用反馈包 11:52 任务真实 12 轮观察/决策回放——规格解析 `ordinal=#10`、页码任务 `page=#2`、普通任务空；候选提取在 R1/R6/R12 均返回本屏可见标题；同动作循环闸门第 3 轮触发 `POLICY_NUDGE`、第 5 轮 `POLICY_STOP`（原 12 轮全滑到用户手动停止），分阶段 LOCATE→VERIFY→DONE 迁移通过。五符号 `b015910e/1bc5cb5d/c1b117e9/a37c9d07/e0ef5eda` ALL PASS，`AGENT_DECIDE_PROMPT` 4570 字节不变，`ui/index.html=5c02b901…`、`ui/chat.html=bf8834de…` 未动，py_compile OK。
+
+**产物**：`Lumetro-v7.72-orchestration-stages.apk`，versionCode 310，190,428,330 字节，MD5 `008874f45c4b4c4ea1f40b89d8130512`，签名 `d1bb29c2` 一致可直接覆盖；包内 `codexd.py=6f2fd5b8…`、`index.html=5c02b901…`、`chat.html=bf8834de…` 与源码一致，包内五符号 ALL PASS，旧 APK 已清理。**分享卡已推送成功**（`shared to user-selected app`）。
+
+**版本号**：309→310，versionName `7.72-orchestration-stages`。
+**缓存**：零归零（system 前缀 / 五符号 / 请求字节不变）。
+**待实机验收**：①「听小说，搜索结果选第十个」是否第 3 轮收到 LOCATE 硬约束、第 5 轮止损而非滑满 16 步；②反馈包见 `model_exchange` 与 `policy_stop reason=same_action_loop`，无任何 Key 泄露；③普通任务（听歌/高德/发消息）零回归、命中率不降。
+
+## 2026-12-27 11:45 · v7.71-fino-operit-policies（借用 FinoTV + Operit 全部有价值项）
+
+**背景**：用户要求「将有价值的都借用过来」。逐项对照 FinoTV（`AgentModule` / `AgentLLMClient` / `ExecutionPolicy`+`Policies` / `AgentLoop`）与 Operit（`SharedHttpClient` / EventListener 分段计时 / 并发闸门 / `LlmNetworkEventListener` 全量 IP），落地仍缺失的部分；已具备项（v7.61 显式 `thinking: disabled`、v7.57 分段计时、v7.70 `ips=`、v6.13 稳定前缀 append-only、v7.58 能力边界审核）保持不变；不可照搬项（function calling 协议、OkHttp 原生池、`IOException` 超时一律重试、60s/1000s 超时、生成参数、每轮固定模板重建 messages 破坏前缀缓存）明确不迁。
+
+**改动（全部纯本地传输/策略层，零 token、不改 payload / messages / system 前缀 / 五符号 / 缓存前缀）**：
+1. `codexd.py` 传输层：
+   - 借用 Operit `SharedHttpClient` 并发闸门：`_DC_GATE = threading.Semaphore(3)`，超过 8s 排队快失败并记 `stage=gate err=gate_timeout`，finally 必释放。
+   - 借用 FinoTV `AgentLLMClient.readWhileActive`「取消即断」：`_DC_ACTIVE_CONNS` 活跃连接注册表 + `_dc_abort_active()`，在 `RUNNER.stop()` 中 `shutdown(SHUT_RDWR)+close()` 立即打断阻塞中的模型 socket，停止不再等满 12s 决策超时；台账 `conn_ledger ev=abort` 记释放时长，异常/超时绝不复用。
+   - 借用 FinoTV `ModelExchange` 请求/响应留痕：`direct_chat` finally 输出 `model_exchange tag=decide req_chars/resp_chars/in/cached/out/stage/err/early`，省略图片与 API Key（Key 绝不落日志），自动纳入反馈包 `codexweb.log`。
+   - 借用 FinoTV `shouldRetry` 分类：外层决策循环对 4xx（400/401/403/404/其他 4xx）立即失败不重试；429 退避 0.5s→1.0s；传输层「POST 超时不重试」与外层 2 次尝试口径不变。
+2. `codexd.py` 视觉闭环（FinoTV `Policies` 映射至现有动作/屏幕签名）：
+   - `no_progress`：`nochange_streak==2` 即注入硬约束提示（禁止重复同类操作 + `policy-nudge` 事件），`>=3` 直接 `policy-stop reason=no_progress` 早停归档未确认（原 3 提示 / 5 早停，省 2 轮无效 input+output）。
+   - `stale_observations`：连续 2 次观察失败/空或连续 2 帧拍到控制槽自身，`policy-stop reason=stale_observations` 早停，替代无限 sense/空观察空转。
+   - `unverified_completion`：本地达成校验已驳回过、仍无终态证据时禁止输出完成宣称，改返「未能确认完成（本地未验证到目标达成，禁止宣称完成）」并记 `reason=unverified_completion`；首次 `unknown` 仍信 AI，不误伤正常任务。
+3. `TaskCapabilityGuard.kt`（FinoTV 工具 schema 与派发双层强制）：新增本地观察新鲜度/无进展计数，`staleObsStreak>=2` / `noProgressStreak>=3` 命中 `SPIN` 早停；只做计数相等比对，不把 OCR 文字当指令、不审屏幕内容。
+
+**验证**：本地自签 HTTPS keep-alive 模拟服务 4 组全过——① 正常路径 payload 与 v7.70 逐字段一致、`model_exchange` 留痕且不含 API Key、`cached=80`；② 3 并发慢响应 + 第 4 并发排队，`_dc_abort_active()` 1.057s 切断 3 条 socket（`ev=abort` 3 条、无 8s 等待、闸门归位 3），第 4 个正常拿到槽；③ 400 响应中文分类正确且外层不重试关键字就位、429 退避 1s；④ 策略闸门与五符号静态核对。五符号哈希 `b015910e/1bc5cb5d/c1b117e9/a37c9d07/e0ef5eda` ALL PASS，`AGENT_DECIDE_PROMPT` 4570 字节与 HEAD 逐字节一致，`ui/index.html=5c02b901…`、`ui/chat.html=bf8834de…` 未动，py_compile OK。
+
+**产物**：`Lumetro-v7.71-fino-operit-policies.apk`，versionCode 309，190,425,450 字节，MD5 `80f229770b5d955a50b7d9908258d97d`，签名 `d1bb29c2` 一致可直接覆盖；包内 `codexd.py=64ccf02d…`、`index.html=5c02b901…`、`chat.html=bf8834de…` 与源码一致，包内五符号 ALL PASS，旧 APK 已清理。**分享卡已推送成功**（`shared to user-selected app`）。
+
+**版本号**：308→309，versionName `7.71-fino-operit-policies`。
+**签名**：debug key（`d1bb29c2`），可直接覆盖 v7.56–v7.70。
+**缓存**：零归零（system 前缀 / 五符号 / 请求字节完全不变，命中率不受影响）。
+**待实机验收**：①任务中途点停止时立即结束、不再等满 12s，`conn_ledger` 见 `ev=abort`；②反馈包见 `model_exchange` 与 `policy_stop`，无任何 Key 泄露；③空转任务在第 3 步无进展即止损（原 5 步），连续 2 次观察失败即止损，不再耗满 16 步；④被驳回过仍未验证的任务不再假报「已完成」；⑤429/5xx 与常规搜索/发送/播放/导出零回归。
+
+## 2026-12-27 07:18 · v7.70-dns-ips-diag（补记 getaddrinfo 全量 IP，坐实 DNS 尖峰成因）
+
+**背景**：对照 Operit `AIServiceFactory.kt` 的 `LlmNetworkEventListener`（`dnsEnd` 带全量解析 IP），低风险借用其诊断思路。此前 v7.64 观测到 4 次 2.728~2.815s 的 `dns` 固定阈值尖峰，v7.66 又实证 `af=4,6 addr_n=2~3 tries=1`，只差「尖峰轮实际返回了哪些 IP」即可区分 IPv6 查询超时与备用 DNS/netd 缓存过期。
+
+**改动（仅 direct_chat 传输层，纯本地诊断，零 token、零额外解析、不改请求字节/缓存红线）**：
+- `_dc_diag_reset` 增 `box.ips`，`_diag_create_connection` 从同一份 `infos` 去重提取全部解析 IP，格式 `4:x.x.x.x|6:xxxx::...`（最多 8 个，超出标 `|+N`）。
+- `conn_ledger ev=connected` 与 `direct_chat diag` 行尾追加 `ips=`；`stage=probe err=unreachable` 快失败行补 `ips=-`；原有字段顺序与命名完全不变。
+- 判据：若 2.8s 尖峰轮 `ips` 缺 IPv6 而常态含 IPv6 → IPv6 查询超时；若地址集合一致 → 偏向备用 DNS 或 netd 缓存过期。
+
+**验证**：本地自签 HTTPS keep-alive 模拟服务 6 组全过——单份 JSON `ips=4:127.0.0.1`、重复 JSON 早停 `early=1`、双栈首连 IPv6 失败回退 IPv4 `ips=6:::1|4:127.0.0.1 tries=2 first_err=ConnectionRefusedError:111`、非 `json_mode` 参数与 payload 不变、4 线程并发 `inflight=0`、断网 probe 失败 `ips=-`。
+
+**产物**：`Lumetro-v7.70-dns-ips-diag.apk`，versionCode 308，190,423,266 字节，MD5 `a4934c48dc214f1f207047881a024f0d`，签名 `d1bb29c2` 一致可直接覆盖。包内 `codexd.py`=`f8a6912f…`、`index.html`=`5c02b901…`、`chat.html`=`bf8834de…`，红线未动。
+
+## 2026-12-26 20:53 · v7.69-eof-probe-skip（EOF 确认 + 复用跳 probe + 台账口径修正）
+
+**背景**：v7.68 反馈包 `FILE_1798288912536.json` 9 轮决策零失败、闸门④ `reason=peer_closed retry=1` 6/6 全部恢复成功，但连续 6 次复用间隔 5.8~8.6s 均被对端关闭，复用几乎未跑起来；`probe` 每轮 0.294s（9 轮合计 2.65s，占均值 1.767s 的 17%）。用户确认 ①②③ 全做。
+
+**改动（仅 direct_chat 传输层，零 token、不动 messages/system 前缀/五符号/HTML 红线）**：
+- ① `reason=peer_closed` 分支改为先 `_dc_ka_drop` + `conn.close()` 再记 `close` 台账，`sock_closed` 由误报 0 变为实测 1，排除 fd 泄漏误判。
+- ② 新增 `_dc_drain_eof(resp, conn, budget=0.15)`：SSE `[DONE]` break 后以 0.15s 短超时读尽响应体尾并确认 `will_close=False`，只有读到真正 EOF 才允许归还复用槽；早停或服务端声明 `Connection: close` 一律不回收。
+- ③ 连接槽选择移到 `probe` 之前；`net_check=True` 仅在 `_reused=0`（无新鲜复用连接）时做 3s 裸 TCP 预检，复用轮跳过 `probe` 省 0.25~0.36s；断网时新建连接仍保留快速失败路径。`ev=open` 增加 `probe=run|skip|off`。
+
+**验证**：本地自签 HTTPS keep-alive 模拟服务 8 组全过——连续复用 `reused=0,1,1` 且 `probe=run,skip,skip`、静默关闭空闲连接 `retry=1` 且 `sock_closed=1`、服务端 `Connection: close` 不归还且无 `peer_closed`、早停不回收、断网无复用连接时 `stage=probe err=unreachable` 快速失败、超时不重试、非 `json_mode` payload 不变、4 线程并发 `inflight=0`。
+
+**产物**：`Lumetro-v7.69-eof-probe-skip.apk`，versionCode 307，190,422,922 字节，MD5 `a394775704e60b888d780d49919fa58f`，签名 `d1bb29c2` 一致可直接覆盖。包内 `codexd.py`=`c76d5186…`、`index.html`=`5c02b901…`、`chat.html`=`bf8834de…`，红线未动。
+
+## 2026-12-26 20:38 · v7.68-keepalive-peer-closed-retry（闸门④：复用死连接重建重发一次）
+
+**背景**：v7.67 反馈包 `FILE_1798288379028.json` 11 条决策中复用命中 6 次，4 次成功 `total` 0.766~1.160s（均 0.780s vs 新建 1.689s，`dns/tcp/tls=0.000s`），但 2 次复用 `age=13.0s/7.9s` 在 `stage=connect err=neterr` 立即失败（hold 0.009/0.014s、probe 0.357/0.339s 成功、错误「网络不可用：0/空」），导致两个「听歌，但是我想听搜索结果第二页」任务中断。形态为服务端/NAT 静默关闭的空闲连接，正是预留给 v7.68 的闸门④场景。
+
+**改动（仅 direct_chat 传输层，零 token、不动 messages/system 前缀/五符号/HTML 红线）**：
+- 新增 `_dc_peer_closed(exc)`：识别 `RemoteDisconnected / ConnectionResetError / BrokenPipeError / ConnectionAbortedError / BadStatusLine` 及同类文案，严格排除 `TimeoutError` 与含 timeout 文案的异常。
+- 发送段 `request + getresponse` 包一层最多 2 次尝试：仅当「首次尝试 + `_reused=1` + 收到响应头前 + `_dc_peer_closed`」时记 `reason=peer_closed retry=1`、丢弃旧槽、新建连接重发一次；超时与已收响应头后的错误绝不重试（POST 计费风险，借鉴 bothouse 实测）。
+- 台账 `close`/`end` 与 `direct_chat diag` 行尾增加 `retry=0|1`，原有字段顺序不变；`sock_closed` 改用真实 `conn.sock` 核对。
+
+**验证**：本地自签 HTTPS keep-alive 模拟服务 7 组全过——服务端静默关闭空闲连接后 `retry=1` 重建成功且 `CAPTURED` 仅 2 次（死连接写入未送达服务端，无重复计费）、请求体逐字节一致；新建/复用连接超时均 `retry=0` 仅 1 次请求；连续复用 `reused=0,1,1 retry=0`；早停不回收；非 `json_mode` payload 不变；4 线程并发 `inflight=0`、无 `sock_closed=0`。
+
+**产物**：`Lumetro-v7.68-keepalive-peer-closed-retry.apk`，versionCode 306，190,422,434 字节，MD5 `ab6b9a5ea184a37d4ca1ab29a8794393`，签名 `d1bb29c2` 一致可直接覆盖。包内 `codexd.py`=`19cc5036…`、`index.html`=`5c02b901…`、`chat.html`=`bf8834de…`，红线未动。
+
+## 2026-12-26 19:28 · v7.67-keepalive-reuse（direct_chat 线程局部 HTTPS 连接复用）
+
+**背景**：v7.66 反馈包 `FILE_1798283124907.json` 6 轮决策证实建连 `dns+tcp+tls` 占总耗时 19.088/34.991s（54.5%），抖动轮 tls 达 6.787s / 4.417s，而 `ttfb=0.001s` 模型秒回。用户确认按「v7.67 最小版 + age 60s」推进，社区 DeepSeek 实测服务端保活 ~240s（客户端 60s 留余量），超时不重试的教训写入闸门④规划。
+
+**改动（仅 direct_chat 传输层，零 token、不动 messages/system 前缀/五符号/HTML 红线）**：
+- `_dc_diag_opener` 拆出 `_dc_diag_build(box)` 与 `_dc_diag_reset(box)`，新建连接与复用连接共用同一套 DNS/TCP/TLS 分段计时与 `af/addr_n/tries/first_err` 诊断。
+- 新增 `_DC_KEEPALIVE = threading.local()` 单连接槽 + `_DC_KA_TTL = 60.0`；`direct_chat` 发送段由 `urllib.request.Request + opener.open` 改为 `http.client.HTTPSConnection` 持久实例，每线程一条无 LIFO 沉底问题。
+- 闸门① `base/key` 一致 + `age<60s` + `fd>=0`；闸门② 仅响应体完整读完/[DONE] 且 `resp.will_close=False` 才归还；闸门③ 早停/异常/超时/HTTP 非 2xx 一律关闭绝不回收（早停时底层仍有未读 SSE 字节，必须显式 `conn.close()`）；闸门④（无响应头失败重建重试）留待 v7.68，POST 计费风险下仅「对端在请求发出前关闭」才重试、超时一律不重试。
+- 台账与 `direct_chat diag` 新增 `reused/recycled/age`；回收时 `sock_closed` 记 1（请求层已释放）并带 `recycled=1`，保持旧筛查口径兼容。
+
+**验证**：本地自签 HTTPS keep-alive 模拟服务 8 组全过——连续 4 轮 `reused=0,1,1,1` 且仅 1 条 TCP 连接、重复 JSON 早停 `early=1 recycled=0` 后必重建、服务端 `Connection: close` 不回收、age>60s 重建、key 变更重建、HTTP 500 不重试不复用、非 `json_mode` 参数与 `messages/model` 逐字节不变、4 线程并发 `peak=4 inflight=0`；并 monkeypatch 严格拒绝 `check_hostname` 复现 proot 兼容性。
+
+**产物**：versionCode 305 / `7.67-keepalive-reuse`；APK 190,421,770 字节 / MD5 `a51229ab2cca184bb9ebb363419864fe`；签名前缀 `d1bb29c2`（一致，可覆盖安装）；包内 `codexd.py`=`a7e3f374…`、`index.html`=`5c02b901…`、`chat.html`=`bf8834de…` 未动红线；旧 v7.66 已清理。
+
+**待实机验收**：连续决策 `conn_ledger` 出现 `reused=1` 且 `dns/tcp/tls=0.000s`；60s 内同任务多轮平均 `total` 下降；断网/超时/早停后下一轮正常重建、无串包或 HTTP 协议错乱；若出现脏连接迹象可单开关关闭复用退回 v7.66 行为。
+
+## 2026-12-26 12:51 · v7.66-https-compat-fix（修复 v7.65 的 check_hostname 兼容性回归）
+
+**用户反馈**：v7.65 反馈包 `FILE_1798260419260.json`（12:46:57，303）中 3 个任务「听歌 / 听小说 ×2」全部失败，原因 `HTTPSConnection.__init__() got an unexpected keyword argument 'check_hostname'`。
+
+**实机台账定位**：v7.65 仅 3 条 `direct_chat diag`，全部 `stage=connect total=0.370~0.581s af=- addr_n=0 tries=0 first_err=-`，即 `_create_connection` 尚未进入就抛 TypeError（probe 正常 0.28~0.48s）；同包 `tag=chat` 完整成功（hold_start=0.812s, reason=done, hold=1.198s, inflight 归零），`sock_closed=0` 为 0 条——证明 API 链路与连接管理本身正常，纯属 v7.65 参数兼容性回归。另：崩溃日志仍只有 12-25 14:25 与 12-26 11:42 两条旧 NPE，v7.64 `shareDone` 判空生效，本次导出无新崩溃。
+
+**根因**：v7.65 为修 TLS 口径在覆写的 `https_open` 里传了 `check_hostname=getattr(self, "_check_hostname", None)`；设备 proot/Alpine 的 `http.client.HTTPSConnection.__init__` 无此形参（本机 Python 3.11.1 有，故本地模拟未覆盖到）。`ssl.create_default_context()` 默认已开启 `check_hostname=True`，无需额外传参。
+
+**改动**：`https_open` 只透传 `context=self._context`，去掉 `check_hostname`；保留 v7.65 的 `tls` 独立计时与 `af/addr_n/tries/first_err` 诊断。纯本地诊断，零 token、不改请求字节与缓存红线。
+
+**验证**：本地自签 HTTPS 模拟服务 5 组全过，并额外 monkeypatch `HTTPSConnection.__init__` 严格拒绝 `check_hostname` 以复现设备侧旧版行为；单份 JSON `tls=0.002s af=4 tries=1`、重复 JSON 早停 `early=1`、IPv6 回退 `af=4,6 tries=2 first_err=ConnectionRefusedError:111`、非 `json_mode` 参数不变、4 线程并发 `peak=4 inflight=0`。
+
+**产物**：versionCode 304 / `7.66-https-compat-fix`；APK 190,420,466 字节 / MD5 `63250bb07f8de2edd01ac2c4532b5d67`；签名前缀 `d1bb29c2`（一致，可覆盖安装）；包内 `codexd.py`=`b183d321…`、`index.html`=`5c02b901…`、`chat.html`=`bf8834de…` 未动红线；旧 v7.65 已清理。
+
+**待实机验收**：「听歌」「听小说」决策恢复 1.5~2.0s；`direct_chat diag` 的 `tls` 出现非零值、`af`/`tries`/`first_err` 齐全；慢 `dns` 行可用 `af=4,6` + `tries>=2` 坐实双栈回退。
+
+## 2026-12-26 12:10 · v7.65-tls-af-diag（修正 TLS 诊断口径 + DNS 地址族/回退实证）
+
+**背景**：用户问「dns 和 hdr 慢的原因展开讲讲」。基于 v7.63 反馈包 43 条 `direct_chat diag` 分析，发现两处诊断缺口：①`tls` 恒 `0.000s`；②`dns` 慢点集中在 2.728~2.815s 却无地址族信息。用户确认按两点出 v7.65。
+
+**两点改动（纯本地诊断，零 token、不改任何请求字节 / system 前缀 / 缓存红线）**：
+1. **修 `https_open` 透传 `context`**：`_dc_diag_opener` 里覆写的 `HTTPSHandler.https_open` 漏传 `context=self._context`，导致 `_DiagHTTPS` 用默认 SSLContext，`ssl_ctx.wrap_socket = _w_wrap` 从未命中，TLS 握手耗时全被误算进 `hdr`。现补 `context=self._context, check_hostname=getattr(self, "_check_hostname", None)`，`tls` 独立可见，`hdr` 回到纯「请求头写出 + 服务端响应头等待」口径。
+2. **`_diag_create_connection` 增记解析与回退**：`box.af`（如 `4` / `4,6`）、`box.addr_n`、`box.tries`、`box.first_err`（首个地址 connect 失败类型+errno），写入 `conn_ledger ev=connected` 与 `direct_chat diag` 行尾（兼容原字段顺序）。
+
+**验证**：本地自签 HTTPS 模拟服务 5 组全过——单份 JSON（`tls>0, af=4, tries=1, first_err=-`）、重复 JSON 早停（`early=1, sock_closed=1`）、IPv6 首连失败回退 IPv4（`af=4,6, tries=2, first_err=ConnectionRefusedError:111`）、非 `json_mode` 参数不变、4 线程并发（`peak=4, inflight=0`）；自签证书 SAN 校验失败恰好反证 `context` 已真实透传。
+
+**产物**：versionCode 303 / `7.65-tls-af-diag`；APK 190,420,394 字节 / MD5 `1e4c58e6d827312edc83aeb5a98f8181`；签名前缀 `d1bb29c2`（一致，可覆盖安装）；包内 `codexd.py`=`5534815d…`、`index.html`=`5c02b901…`、`chat.html`=`bf8834de…` 未动红线；旧 v7.64 已清理。
+
+**待实机验收**：复现一次慢任务后导出反馈包，看 `direct_chat diag` 的 `tls` 与 `af/addr_n/tries/first_err`——若慢 `dns` 行 `af=4,6` 且 `tries=2`，坐实 IPv6/A 双栈回退；若 `tls` 高而 `hdr` 低，定位到 TLS 握手；若 `hdr` 仍高而 `ttfb` 低，定位到边缘网关响应头。
+
+## 2026-12-26 11:54 · v7.64-sharedone-null-guard（台账实证：非连接池；崩溃根因 shareDone NPE 根治）
+
+**用户反馈**：v7.63 反馈包 `FILE_1798257153969.json`（11:52:32）已有台账，问「有台账了吗」并要分析。
+
+**台账实测结论（137 行：94 条 `conn_ledger` + 43 条 `direct_chat diag`；proot 时区 UTC，日志时间 +8h = 设备本地时间）**：
+1. **「连接池 / 卡住通道」假设被数据否定**：`peak` 最大 2，且恒为 `probe` 先 `end` 后 `decide` 才 `open` 的串行配对；每次 `decide ev=end` 后 `inflight=0`；`tag=chat` 0 条（无 180s SSE 长连接残留）；全部 `ev=close` 的 `sock_closed=1`，无 `sock_closed=0`、无缺失 close。本地 socket 全部正常关闭，无连接泄漏或并发叠压。
+2. **真实故障在 TCP 建连/探测层**：6 条失败全部落在 `stage=probe err=unreachable`（14:33:54 / 15:55:39 / 16:12:56 UTC）或 `stage=connect err=timeout`（15:48:54 / 15:51:19 / 16:12:56 前后，即 16:12:52 UTC），且发生时 `inflight=0`——与用户「API 直连也无法使用」一致，属设备网络或 `api.deepseek.com` 侧临时不通，非 App 占用通道。
+3. **正常决策已很快**：16 条成功决策平均 `total=2.685s`（最新 03:52 UTC / 11:52 本地仅 1.70s / 1.90s），`body` 平均 0.267s、`ttfb` 平均 0.320s、`early=0` 无重复 JSON；偶发慢点集中在设备侧 `dns`（最高 2.815s）、`hdr`（最高 7.443s）、`probe`（最高 5.552s）。
+
+**崩溃根因坐实（`lumetro_crash.log` 两次相同堆栈）**：
+`java.lang.NullPointerException: Attempt to invoke virtual method 'void android.webkit.WebView.evaluateJavascript(...)' on a null object reference`，栈顶 `NativeBridge.shareDone`（s3.M1.f）← `exportDebugLog`（s3.M1.c）← `ui.post` lambda（s3.J1.run）。时间 `2026-12-26 11:42:19.941`（与 11:42:26 重启后 6s 完成导出吻合）；同类崩溃 `2026-12-25 14:25:43.400` 早已存在。原因：`web` 指向 `slotWebs[activeSlot]`，槽切换/销毁时可能为 null，而 `shareDone` 未判空直接 `web.evaluateJavascript`，在异步分享回调里崩主线程。
+
+**改动（纯原生单处 + 版本号，零 token、不动 codexd.py 与红线）**：`NativeBridge.shareDone` 判空 `web == null` 时仅记日志返回，并整体 `try/catch(Throwable)`；覆盖 `exportDebugLog`/`shareText`/`shareBundle` 全部结果回调，根治该类 NPE。
+
+**验证**：`assembleRelease` BUILD SUCCESSFUL（1m16s）；versionCode 302 / `7.64-sharedone-null-guard`；签名前缀 `d1bb29c2`（一致，可覆盖安装）；APK 190,419,886 字节 / MD5 `d69a1a357fe495a79405fb611049ddde`；包内 `codexd.py`=`354c3a73…`、`index.html`=`5c02b901…`、`chat.html`=`bf8834de…` 未变；dex 含 `shareDone skipped (web=null)` 标记；旧 v7.63 已清理，`/workspace` 只留 v7.64。
+
+**待实机验收**：①连续导出反馈/文本分享/诊断包均不再崩溃（`lumetro_crash.log` 无新增 NPE）；②反馈包末尾仍带台账与崩溃日志两段；③网络正常时决策 1.5–2.0s，断网时 `stage=probe/connect` 快速失败并保持 `inflight=0`。
+
+## 2026-12-26 11:48 · v7.63-export-crash-and-ledger（反馈包纳入台账与崩溃堆栈 + 导出防崩）
+
+**用户反馈**：第一次导出反馈数据导致应用崩溃；附 11:42:26 导出的 v7.62 反馈包 `FILE_1798256551318.json`，要求看台账。
+
+**反馈包实证（无台账、可佐证进程重启）**：
+1. 全包 19,371B，仅 5 段（失败记录/任务经验/会话往返/输入框 a11y/耗电基线），**`conn_ledger` 与 `direct_chat diag` 均为 0 行**。根因：`exportDebugLog()` 从未打包后端 `home/codexweb.log`（proot `/root/codex-web` bind mount 源），CrashLogger 的 `logs/lumetro_crash.log` 同样未导出。故该包无法回答「通道是否卡住」。
+2. 崩溃重启旁证：耗电基线显示「轮询（自本进程 0m6s）：device/poll 14 次」「PARTIAL_WAKE_LOCK acquire 1 次，持锁跨度 0m6s」「进程CPU -0.9s（负数）」——进程仅存活 6 秒即完成本次导出，与「第一次导出崩溃后重启」吻合。
+3. 会话侧无卡住迹象：2 个任务（07:50:06 / 11:41:42「听歌」）各 1 轮决策即成功，无「已等3秒」、无决策失败、无失败任务记录；命中率 64.3%（input=4182 cached=2688 output=118），主编排 input=1769 cached=1536 output=81。
+
+**改动（纯原生导出路径 + 版本号，零 token、不动 codexd.py 与任何红线）**：
+1. `exportDebugLog()` 末尾追加两段：`API 连接台账与决策诊断`（从 `filesDir/home/codexweb.log` 筛 `conn_ledger`/`direct_chat diag` 最近 200 行）与 `应用崩溃日志`（`filesDir/logs/lumetro_crash.log` 最近 64KB）。
+2. 导出/分享三条入口（`exportDebugLog`/`shareText`/`shareBundle`）把 `if (aiFloatShown) collapseAiFloat();` 包进 `try/catch(Throwable)`——此前位于 `try` 外，收浮层异常会绕过友好报错直接崩进程。
+3. `exportDebugLog` 的 `catch (Exception e)` 扩为 `catch (Throwable t)`、`safeMsg` 参数扩为 `Throwable`，Error（如 OOM）转为可见失败提示而非进程崩溃。
+
+**验证**：`assembleRelease` BUILD SUCCESSFUL（2m37s）；versionCode 301 / `7.63-export-crash-and-ledger`；签名前缀 `d1bb29c2`（一致，可覆盖安装）；APK 190,419,814 字节 / MD5 `047278a9d0ae8e148d0daaa5ae80549b`；包内 `codexd.py`=`354c3a73…`、`index.html`=`5c02b901…`、`chat.html`=`bf8834de…` 未变；dex 含 `lumetro_crash.log`(3)、`codexweb.log`(2)、`API 连接台账与决策诊断`(1)、`conn_ledger`(1)；旧 v7.62 已清理，`/workspace` 只留 v7.63。
+
+**待实机验收**：装 v7.63 后复现导出——反馈包末尾应出现「API 连接台账与决策诊断」与「应用崩溃日志（如有崩溃）」两段；若再遇导出崩溃，重启后导出的包即可看到上次崩溃堆栈与当时的 `conn_ledger` 并发/关闭状态，据此定位真因（OOM / 分享面板 / 收浮层 / 系统杀进程）。
+
+## 2026-12-26 00:06 · v7.62-conn-ledger（API 连接台账：定位「卡住通道导致直连不可用」）
+
+**用户假设与验证方向**：用户提出「是不是连接池的原因，实测任务似乎会卡住通道导致 API 直连也无法使用」。代码实证：`codexd.py` 纯 `urllib.request` + `http.client`，每次 `build_opener` 新建 `_DiagHTTPS` 实例与 TCP+TLS，`with _resp` 退出即关，**无连接池、无 keep-alive 复用**；原生 `HttpURLConnection` 全部打本地 `127.0.0.1:8123` 并 `disconnect()`。因此传统连接池不成立，但「通道挤占」仍可能来自并发叠压、v7.61 流式早停后服务端连接残留、主对话 180s SSE 长连接。为用真实数据定位，本版加纯本地连接台账。
+
+**改动（仅 `codexd.py` 本地日志 + 版本号，零 token、不改任何请求字节 / system 前缀 / 五符号 / 缓存红线）**：
+1. 新增 `_CONN_LEDGER`（线程安全）与 `_conn_ledger(tag, ev, **kv)`：记录 `seq / tag / ev / inflight / peak`，覆盖 4 类模型 API 调用 `probe`（`_api_reachable` 裸 TCP 预检）、`decide`（`direct_chat`）、`chat`（主对话 SSE）、`balance`（低频余额查询不计入 start/end）。
+2. `direct_chat` 生命周期打点：`start → open → connected(dns/tcp/tls/hdr) → close(hold/early/sock_closed) → end(stage/err/early)`；`_dc_diag_opener` 在建连成功时把 socket 记入 `threading.local().last_sock`，`with _resp` 退出后核对 `fileno() < 0` 实证本地 fd 是否已释放；异常分支与 probe 失败分支也保证 `end` 配对，inflight 不泄漏。
+3. 主对话 SSE 打点：`start → connected(hold_start) → close(reason=done|stopped|eof|except, hold) → end`，可直接看出 180s 长连接是否残留；`_api_reachable` 打点 `start → end(ok/dst/sock_closed/elapsed)`。
+4. 日志统一前缀 `conn_ledger`，只记 host:port 与耗时，绝不记录 API Key、请求体或屏幕内容。
+
+**验证**：`py_compile OK`；本地模拟 SSE 服务 5 组用例全过——①单份 JSON 7 条台账、`probe/decide` 配对、`sock_closed=1`、inflight 归零；②重复 JSON 早停 `early=1` 且 `sock_closed=1`；③4 线程并发 `peak=4`、`start/close/end` 各 4 条、inflight 归零；④非 json_mode 保持 `stream=false` 无 `response_format/stop`；⑤probe 失败 `ok=0`、`stage=probe err=unreachable`、inflight 归零；`messages` 逐字节不变。`assembleRelease` BUILD SUCCESSFUL（首次缺 `ANDROID_HOME`、二次缺 `KEYSTORE_FILE`，按 §5 环境变量补齐）；versionCode 300 / `7.62-conn-ledger`；签名前缀 `d1bb29c2`（与 v7.61 一致，可直接覆盖安装）；APK 190,419,614 字节 / MD5 `188235d61f0937f555ba08f52f9c3c92`；包内 `codexd.py`=`354c3a73…`（16 处 `conn_ledger`）、`index.html`=`5c02b901…`、`chat.html`=`bf8834de…` 与源码一致；旧 v7.61 已清理，`/workspace` 只留 v7.62。
+
+**待实机验收**：复现「任务卡住后直连也不可用」时，导出反馈包或 `codexweb.log` 中查 `conn_ledger`，重点看：①卡住瞬间 `inflight` 是否 >0、`peak` 是否 ≥2（并发叠压）；②`ev=close` 是否缺位或 `sock_closed=0`（本地 fd 未释放）；③`tag=chat` 的 `hold` 是否在任务结束后仍持续（180s SSE 残留）；④配合 `direct_chat diag` 的 `stage`（connect/ttfb/body）区分建连被拒与服务端排队；⑤同时用另一 App 直连同一 Base URL 做交叉判据，切开中转站侧限流与本机问题。
+
+## 2026-12-25 23:21 · v7.61-stream-decision-fast-path（视觉决策改流式快速路径）
+
+**用户证据**：DeepSeek 官方 App 输入同样内容毫秒级回复；AI 对话模式在**同一设备、同一 Base URL、发完整内容**也秒回。据此推翻「设备侧网络栈慢」的归因——链路与模型推理均正常，慢在 `direct_chat` 决策路径独有的请求参数与等待方式。两条路径网络栈（urllib + 同一 CA bundle）、thinking（显式 disabled）完全一致，差异只有 `stream` / `response_format` / `stop` / `max_tokens` / `net_check` / 模型名。
+
+**改动（仅 `codexd.py` 的 `json_mode=True` 分支，system 前缀/五符号/缓存红线零改动）**：
+1. `direct_chat(json_mode=True)` 改 `stream=True`、`temperature=0`，**去掉** `response_format={"type":"json_object"}` 与 `stop`（v7.60 B 实测未生效，22:39:54 仍连写两份 JSON）；与主对话走同一条流式快速路径。
+2. 新增 SSE 逐块解析：拼 `delta.content`，用 `JSONDecoder().raw_decode` 检测首个完整决策 JSON；正常单份继续读到 `[DONE]` 以完整记录 usage，**一旦首个 JSON 之后再出现内容（尾部续写/重复 JSON）立即断流**，省掉无谓 output token。
+3. `net_check` 预检 8s→3s；`direct_chat diag` 末尾新增 `early=%d` 标记早停；非 `json_mode` 调用保持原非流式行为零变化。
+
+**验证**：`py_compile OK`；本地 SSE 服务验证 ①单份分块 JSON 返回完整决策 + usage 完整、`early=0`；②重复 JSON 触发早停只返回首份、`early=1`（服务端 BrokenPipe 符合预期）；③非 json_mode 保持 `stream=false` 无额外参数；④并发 4 线程诊断 4 行；⑤连接拒绝异常分类正确；`messages` 逐字节不变。`assembleRelease` BUILD SUCCESSFUL；versionCode 299 / `7.61-stream-decision-fast-path`；签名前缀 `d1bb29c2`（一致）；APK 190,418,406 字节 / MD5 `2c7d3a0250c9a356e6a4769b3ec63300`；包内 `codexd.py`=`97cdb2dd…`、`index.html`=`5c02b901…`、`chat.html`=`bf8834de…` 与源码一致；旧 v7.60 已清理，`/workspace` 只留 v7.61。
+
+**待实机验收**：①「听歌」「B站听歌，但不要听第一个歌单」等决策是否不再出现「已等3秒」整包等待、接近对话模式速度；②看门狗进度与 `direct_chat diag` 的 `ttfb/body/early` 分段；③重复 JSON 是否触发 `early=1` 且反馈包不再出现「原始(被裁尾部)」；④能力边界审核、目标注入、say/arg 校验、加载态早停、导出收窗零回归。
+
+**分享卡推送（23:41）**：`Lumetro-v7.61-stream-decision-fast-path.apk`（190,418,406 字节，MD5 `2c7d3a0250c9a356e6a4769b3ec63300`）已通过系统分享面板推送成功（`shared to user-selected app`）。
+
+## 2026-12-25 22:30 · v7.60-adaptive-wait-stop-sayarg（A 自适应早停 + B 截断重复 JSON + C say/arg 一致性校验）
+
+**用户反馈**：v7.59 反馈包中 22:12:18「听歌，但注意不要选第一个」第一条结果仍错（模型 `say` 写「点开第二个音乐合集，避开第一个结果」，`arg` 却抄了屏幕第一条「【真无损5.1声道】经典老歌150首」，本地只裁尾部 JSON、不校验语义，点完直接 `✅ finish`）；要求按日志提速空间落地 A+B+C。
+
+**改动（`codexd.py`，纯本地、零 token、system 前缀/五符号/缓存红线零改动）**：
+1. **A 自适应早停等待**：`_is_loading_screen` 提为模块级，主编排等待与视觉闭环共用。①主编排紧跟 `appsearch` 且 `ms>=1200` 的 wait 改 300ms 步进 + `_fast_screen(job, budget=0.35)` 快识屏，连续两次非加载态提前结束，识屏超时继续睡到原 deadline，不让检查本身拖慢；②闭环加载态短路由固定 1.5s 盲等改 300ms 步进 `observe()`，连续两次非加载态提前进决策，最多仍 1.5s。
+2. **B 决策 JSON 重复输出截断**：`direct_chat(json_mode=True)` 请求顶层加 `stop=["}  {", "} {", "}{"]`（反馈包中两份 JSON 间正是 `}  {`），第一份结束即停，省 30–40 output token 生成时间；`stop` 不在 messages 内，普通对话调用不带。
+3. **C say/arg 一致性本地校验**：新增 `_first_result_title` / `_say_arg_conflict`，`tap_text` 落地前若 `say` 含「避开第一个/不要第一个/第二个/往下翻」等约束且 `arg` 命中屏幕第一条结果标题，则回滚本轮 user 观察、不写 assistant、驳回重选（连续驳回上限 2 次防死循环），进度显示「本地校验驳回：…」。assistant append 下移到校验之后保持前缀奇偶稳定。
+
+**验证**：`py_compile OK`；用真实反馈包 22:12 屏幕验证 `_first_result_title` 准确取出「【真无损5.1声道】经典老歌150首」，矛盾决策命中、正常决策/无约束/空屏全部 PASS；本地 HTTP 服务验证 `stop` 仅影响 json_mode 顶层且 `messages` 逐字节不变；`_fast_screen` 0.05s 正常返回、永不返回时 0.404s 守门退出；`assembleRelease` BUILD SUCCESSFUL；versionCode 298 / `7.60-adaptive-wait-stop-sayarg`；签名前缀 `d1bb29c2`（一致）；APK 190,417,778 字节 / MD5 `4550270b21e8f1ed0fd4e7617ca07621`；包内 `codexd.py`=`c933f237…`、`index.html`=`5c02b901…`、`chat.html`=`bf8834de…` 与源码一致；旧 v7.59 已清理，`/workspace` 只留 v7.60。
+
+**待实机验收**：①「用b站听歌，但是不要播放第一个搜索结果，往下翻选一个」应出现 `本地校验驳回` 或直接避开第一条，不再错点；②appsearch 后等待与加载态短路出现提前进决策，任务总耗时下降；③决策输出尾部不再连写两份 JSON（`原始(被裁尾部)` 消失）；④能力边界审核、目标注入、12s 超时、分段计时、导出收窗零回归。
+
+**分享卡**：2026-12-25 22:31 推送成功（`shared to user-selected app`），交付 `/workspace/Lumetro-v7.60-adaptive-wait-stop-sayarg.apk`。
+
+## 2026-12-25 22:06 · v7.59-goal-retain-export-hide（首轮目标防丢失 + 导出反馈先收浮层）
+
+**用户反馈**：①点「导出调试反馈」时 AI 窗没有隐藏，遮挡系统分享面板；②v7.58 测试最后一条「用b站听歌，但是注意不要选第一个视频」明显做错——仍点了第一条「【真无损5.1声道】经典老歌150首」，`say` 甚至写「打开第一条音乐视频看看」，本地还 `✅ finish` 报成功。
+
+**根因（反馈包 21:57:57 实证）**：
+- `codexd.py` v7.58 加载态本地短路在 `step_no == 1` 命中 `_is_loading_screen(screen)` 后直接 `continue`，`for step_no` 递增到 2；而「【用户目标】+ goal_for_agent + _exp_hint_for_task」只写在 `if step_no == 1:` 分支里。结果是首轮真正发给模型的 user 消息（决策轮 2/3）已从 else 分支起步，**模型全程没收到用户原始目标**，「不要选第一个视频」等否定约束直接丢失，后续屏幕又与 21:56「听歌」高度相似，模型沿袭习惯点第一条；本地 `finish-reject` 只校验「是否进入具体内容」，不校验约束，故错了也报成功。
+- 21:56:53「听歌」同样短路丢目标，但目标无否定约束所以未暴露；21:56:37「给联通发短信查一下话费」已验证能力边界审核生效（失败记录 `原因：能力边界（清单里没有）：…`）。
+- 导出反馈：`NativeBridge.exportDebugLog()` 与 `shareText()`/`shareBundle()` 调起 `ACTION_SEND` 前未收起 AI 系统浮层，浮层 z-order 高于分享面板。
+
+**修复**：
+1. `codexd.py`：新增 `_goal_injected = [False]`，把首轮【用户目标】与 `_exp_hint_for_task` 的注入条件从 `step_no == 1` 改为 `if not _goal_injected[0]:`，仅在真正 append 首条观察消息时置 True；加载态短路期间不 append、不发请求、不改 `_goal_injected`，**system 前缀/缓存字节零变化**。
+2. `WebConsoleActivity.java`：`exportDebugLog()`、`shareText()`、`shareBundle()` 在 `ui.post` 内调起分享前加 `if (aiFloatShown) collapseAiFloat();`，只收浮层不动 Activity task（同时收键盘并复位抽屉/滚动，新闻内嵌阅读器激活时按既有保护不收）。
+3. `WebConsoleActivity.java`：失败记录中 `[主编排/规划阶段 token]` 差额（21:56:37 出现 `input=-541`）用 `Math.max(0, ...)` 钳零，避免中断跨任务错位产生误导。
+
+**验证**：`py_compile OK`；`assembleRelease` BUILD SUCCESSFUL；versionCode 297 / `7.59-goal-retain-export-hide`；签名前缀 `d1bb29c2`（一致）；APK 190,415,610 字节 / MD5 `f0238d149de3a211977536cca7cb5a37`；包内 `codexd.py`=`d930312b…`、`index.html`=`5c02b901…`、`chat.html`=`bf8834de…` 与源码一致；dex 含「能力边界（」「空转早停：」；旧 v7.58 已清理，`/workspace` 只留 v7.59。
+
+**待实机验收**：①「导出调试反馈」点击后 AI 窗先收起、系统分享面板无遮挡；②发「用b站听歌，但是注意不要选第一个视频」后首轮观察原文含 `【用户目标】…不要选第一个视频`，模型避开第一条；③能力边界审核、加载态本地短路、12s 快速超时、分段计时零回归。
+
+**分享卡**：2026-12-25 22:08 推送成功（`shared to user-selected app`），交付 `/workspace/Lumetro-v7.59-goal-retain-export-hide.apk`。
+
+## 2026-12-25 21:12 · v7.58-guard-and-fast-decide（能力边界审核 + 空转早停 + 决策快速超时 + 加载态本地短路）
+
+**用户诉求**：把前面几个方案一起做完再测。汇总落地四块（v7.57 分段计时已先出包）：
+
+**1. 慢任务提示与超时收紧（`codexd.py`）**
+- 修「已等已等3秒」重复：`emit_vstep` 的 think label 改为 `（服务端响应中，%s）`，arg 仍为 `已等3秒`。
+- 决策超时 `30→12s`，看门狗打点按 `_DECIDE_TIMEOUT` 对齐（3/6/9 秒）；第 1 次失败在重试前发 `emit_vstep("think", ..., False, "", "连接超时/服务波动，正在重试：…")`，不再静默吞掉超时。两次上限 24s（原 60s）。
+- `direct_chat` 分段计时（`v7.57`）保留。
+
+**2. 加载态本地短路（`codexd.py`）**
+- 新增 `_is_loading_screen(screen)`：仅审 `【可交互控件】` 之前的正文，强特征（「正在加载数据」「加载中，请稍候」「正在加载中」「加载中...」「正在刷新」且 ≤10 行）或弱特征（「加载中」「Loading」「请稍候」「正在加载」且 ≤4 行）才判真。用真实反馈包校验：B站加载态 `True`、结果页/微信/空屏 `False`。
+- 命中后 `emit_vstep("local_wait", ...)` 显示「⏳ 本地等待加载（零 token）」，本地等 1.5s 重识屏并 `continue`，**不 append agent_messages、不发模型请求**；最多连续 2 次（3s），之后交回模型，避免无限等待。
+
+**3. 能力边界审核 + 空转早停（新增 `TaskCapabilityGuard.kt` + `AiConsoleClient.kt`）**
+- 仅审 AI 产出字段（`message` 文本 / `plan.reply` / `step` 中 `agent_decide` 的 `out=say`），**绝不审 OCR 屏幕文字**；识别「清单里没有 / 没有模块·别名·包名 / 建议新建模块 / 做不到 / 无法完成 / 不支持」等；「正在重试/我再试试」类继续意图豁免。用 18:13「给联通发信息查一下话费」原话验证命中，正常文案全 PASS。
+- 空转早停：连续 3 轮 `agent_decide` 仅 `wait/sense/none` 无落地动作、同动作连续失败 ≥3、单轮思考 >45s。
+- 命中后主线程 `FloatToast` 顶部原话反馈 + `appendProcess` 留痕 + `stopJob()`（1.5s 兜底本地收尾），`statusText` 显示「能力边界（…）」，`FailedTaskStore` reason 写「能力边界（关键词）：AI 原话」或「空转早停：…」。纯本地零 token。
+
+**4. 红线/缓存**：`index.html` / `chat.html` MD5 仍 `5c02b901…` / `bf8834de…`；`codexd.py` 由用户授权从 `a5680a0d…` → `a22d2f33…`(v7.57) → `e7574efe…`(v7.58)，所有改动仅本地诊断、等待、超时与重试提示，system 前缀/五符号/请求 payload 字节全不变、缓存零归零。
+
+**验证**：`py_compile OK`；`compileReleaseKotlin` + `assembleRelease` BUILD SUCCESSFUL；versionCode 296 / `7.58-guard-and-fast-decide`；签名前缀 `d1bb29c2`（一致）；APK 190,415,198 字节 / MD5 `8211bc5614f769e5c33e541a65956b7d`；包内 3 文件 MD5 与源码一致，含 `_DECIDE_TIMEOUT = 12`、`_is_loading_screen`、`local_wait`、重试提示、分段计时，R8 mapping 确认 `TaskCapabilityGuard` 编入；旧 v7.57 已清理，`/workspace` 只留 v7.58。
+
+**待实机验收**：①发「给联通发信息查一下话费」应立刻顶部 Toast 显示能力边界原话并停止，失败记录 reason 为「能力边界（清单里没有）：…」；②B站搜索加载态应看到「⏳ 本地等待加载（零 token）」且少一次模型往返；③慢任务进度不再出现「已等已等」，超时可见「连接超时/服务波动，正在重试」，不再静默等 27s；④复现慢任务后从 `codexweb.log` 取 `direct_chat diag` 各段耗时定位 DNS/TCP/TLS/hdr/ttfb；⑤空转/重复失败 3 次能早停；⑥搜索/发送/播放/冻结/键帽等既有功能零回归。
+
+**分享卡**：2026-12-25 21:20 推送成功（`shared to user-selected app`），21:30 按用户要求重推成功，交付 `/workspace/Lumetro-v7.58-guard-and-fast-decide.apk`。
+
+## 2026-12-25 20:58 · v7.57-direct-chat-timing（direct_chat 分段计时诊断，授权动 codexd.py）
+
+**背景**：反馈包 12-25 18:17:20「到B站听歌」决策轮 2 出现「服务端响应中，已等3秒…27秒」，但用户拿同条完整请求原文直测 API 秒回。需区分 DeepSeek 服务端慢、设备出站没收到、SSE 入站/主线程阻塞。代码核查确认：入站 SSE 正常（`codexd.py` 每 15s ping + `wfile.flush`，`AiConsoleClient.streamOnce` readTimeout=20000，9 条逐 3 秒进度按序到达）；决策超时 30s + 静默重试 1 次（`_dec_err` 仅最终失败才 emit，UI 只显示"服务端响应中"）。用户明确授权修改 `codexd.py` 加分段计时。
+
+**改动（仅 `codexd.py` + `app/build.gradle.kts` 版本号）**：
+1. 新增 `_dc_diag_opener(ssl_ctx)`：局部 `HTTPConnection`/`HTTPSConnection` 子类在 `__init__` 后覆盖实例属性 `_create_connection`（该属性在 `HTTPConnection.__init__` 内被绑定为 `socket.create_connection`），拆出 `dns`（`socket.getaddrinfo`）与 `tcp`（多地址逐一连，含 IPv6→IPv4 回退）；包装本次 `ssl_ctx.wrap_socket` 拆出 `tls`；零全局 patch、`threading.local` 线程隔离，无锁无串扰。
+2. `direct_chat` 加 `_t_start` / `_probe`（`_api_reachable` 8s 探测）/ `_hdr`（`_opener.open` 等待响应头减去 dns+tcp+tls）/ `_ttfb`（`resp.read(1)`）/ `_body`（`resp.read()` 剩余）；`finally` 无条件写一行 `direct_chat diag probe=... dns=... tcp=... tls=... hdr=... ttfb=... body=... total=... stage=... err=...` 到 `codexweb.log`（进 `/api/export` 的 `log_tail`），毫秒精度 `%.3f`。
+3. 请求 payload / headers / 字节序完全不变，`resp.read(1)+resp.read()` 与原 `resp.read()` 等价；未碰 system 前缀、五符号、缓存红线。
+
+**验证**：`py_compile OK`；本地 HTTP/HTTPS（含 SAN 自签证书）模拟、0.3s 服务端延迟精确落在 `hdr=0.303s`、并发 3–4 线程无串扰、连接拒绝/证书失败异常分支仍输出 diag、`socket.getaddrinfo/create_connection` 全局引用不变；包内 `codexd.py`/`index.html`/`chat.html` MD5 与源码一致（`a22d2f33…` / `5c02b901…` / `bf8834de…`）；BUILD SUCCESSFUL；versionCode 295 / `7.57-direct-chat-timing`；签名前缀 `d1bb29c2`（与 v7.56 一致）；APK 190,412,946 字节 / MD5 `a839b2f25e7d086a7a7f264156dd0c8a`；旧 v7.56 已清理，`/workspace` 只留 v7.57。
+
+**红线/缓存**：`index.html` 与 `chat.html` MD5 未动；`codexd.py` 由用户明确授权从 `a5680a0d` 变为 `a22d2f33`，仅新增本地日志与等价读取拆段，system 前缀零改动、缓存零归零。
+
+**待实机验收**：复现一次 20–30 秒慢任务后，取 `codexweb.log` 中 `direct_chat diag` 行：① `dns` 大＝DNS 解析慢；② `tcp` 大＝TCP/IPv6 回退；③ `tls` 大＝TLS 握手；④ `hdr` 大＝请求已发出但响应头等待（服务端/链路）；⑤ `ttfb` 大＝首字节延迟；⑥ `err=timeout` 且 `attempt=2` 秒回＝静默超时重试。据此再定优化点。
+
 ## 2026-12-25 14:17 · v7.56-t9-digit-unfreeze-tap（T9 数字段匹配 + 已冻结图标首点只解冻不收窗）
 
 **用户反馈**：① T9 无法匹配数字，如「交管12123」直接输 123 搜不到；② 点击已冻结图标会直接隐藏窗口并清空搜索结果，但已冻结第一次点击是解冻而不是启动，隐藏契机应是「已启动」。

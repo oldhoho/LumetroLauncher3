@@ -26,7 +26,10 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 object MlKitOcr {
-    private const val PRELOAD_UNUSED_RELEASE_DELAY_MS = 60_000L
+    // v8.11: PaddleOCR V5 三项模型合计 ~34MB，nativeCreate 每次要重新加载+编译，
+    // 实测导致每轮识屏 2~14s（B站单任务 5 次 OCR 共 46.3s，而模型决策只有 0.5~1.7s）。
+    // 常驻引擎 10 分钟，仅内存压力时释放；复用后每轮只剩纯推理。
+    private const val PRELOAD_UNUSED_RELEASE_DELAY_MS = 600_000L
 
     private val running = AtomicBoolean(false)
     private val preloadMutex = Mutex()
@@ -69,7 +72,7 @@ object MlKitOcr {
                         LogModule.OCR, "detect_started",
                         LogLevel.DEBUG,
                         fields = mapOf("width" to img.width, "height" to img.height))
-                    withBuiltInEngine(retainPreloaded = false) { engine ->
+                    withBuiltInEngine(retainPreloaded = true) { engine ->
                         processWithEngine(engine, img, nodes)
                     }
                     AppLogger.event(
@@ -114,7 +117,7 @@ object MlKitOcr {
             if (img.width < 2 || img.height < 2) return@withLock ""
             running.set(true)
             try {
-                withBuiltInEngine(retainPreloaded = false) { engine ->
+                withBuiltInEngine(retainPreloaded = true) { engine ->
                     engine.recognizeTextBox(img)?.text.orEmpty()
                 }.orEmpty()
             } finally {
@@ -142,7 +145,20 @@ object MlKitOcr {
             if (preloaded != null) {
                 if (retainPreloaded) block(preloaded) else preloaded.use(block)
             } else {
-                createEngine()?.use(block)
+                val created = createEngine()
+                if (created == null) {
+                    null
+                } else if (retainPreloaded) {
+                    // v8.11: retainPreloaded=true 时新建引擎也必须留在 preloadedEngine，
+                    // 否则下一轮仍会重建（旧实现 createEngine()?.use 用完即毁）。
+                    preloadMutex.withLock {
+                        preloadedEngine = created
+                        schedulePreloadReleaseLocked()
+                    }
+                    block(created)
+                } else {
+                    created.use(block)
+                }
             }
         }
 
@@ -167,12 +183,20 @@ object MlKitOcr {
     }
 
     private fun createEngine(): OcrEngine? {
-        return OcrEngine.create(Lumetro.instance, AcceleratorType.CPU)
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        val engine = OcrEngine.create(Lumetro.instance, AcceleratorType.CPU)
             .getOrElse { error ->
                 AppLogger.event(LogModule.OCR, "engine_initialization_failed", LogLevel.ERROR, error = error)
                 Log.e(TAG, "OCR engine init failed", error)
                 null
             }
+        runCatching {
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "OcrEngineInit",
+                "cost=${android.os.SystemClock.elapsedRealtime() - t0}ms ok=${engine != null}",
+                force = true)
+        }
+        return engine
     }
 
     private fun processWithEngine(

@@ -295,6 +295,20 @@
             android:name=".pin.PinPoolReminderReceiver"
             android:exported="false" />
 
+        <!-- v7.76: 任务进度持续通知「回复/继续」「停止」动作（a13n-go 持续通知机制移植） -->
+        <receiver
+            android:name=".components.core.ai.TaskNoticeActionReceiver"
+            android:exported="false" />
+
+        <!-- v8.00: a13n-go Live Mobile 闭环——按需屏幕共享授权 + 常驻控制通知 -->
+        <activity
+            android:name=".live_mobile.LiveMobilePermissionActivity"
+            android:exported="false"
+            android:theme="@style/Theme.GestureEVO.transparent" />
+        <receiver
+            android:name=".live_mobile.LiveMobileNotice$Controls"
+            android:exported="false" />
+
         <!-- v144: 识屏能力开放给独立 CodexWeb「手机控制」模式调用。
              exported 但由共享 token + 显式组件 + ResultReceiver 点对点回传保护;
              两个 App 签名不同,无法用 signature 权限,故采用 token 校验。 -->

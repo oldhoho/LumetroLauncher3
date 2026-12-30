@@ -171,6 +171,15 @@ object AccessibilityRecovery {
      * @param force 忽略节流（仅调试用，常规调用传 false）
      */
     fun scheduleIfNeeded(context: Context, tag: String, force: Boolean = false) {
+        // v8.35: 无障碍已在系统设置里开启时，绝不做自动恢复跳转。
+        // 旧判据 isReallyEnabled 要求「声明 + 服务实例已连接」，声明已开但实例暂未
+        // 连上的瞬时窗口会触发 restoreNow 的 `am start A11yRebindActivity`，
+        // 表现为「无障碍明明已开启，在 home 页返回还是跳转」。
+        // 只有设置层确实未声明启用才允许静默恢复；已声明开启即完全不干预。
+        if (isDeclaredEnabled(context)) {
+            resetAttempts(context)
+            return
+        }
         // 已经健康：无需动作，并清零失败退避（下次真掉线可立即恢复）
         if (isReallyEnabled(context)) {
             resetAttempts(context)
@@ -232,8 +241,9 @@ object AccessibilityRecovery {
         mainHandler.post(object : Runnable {
             override fun run() {
                 try {
-                    if (!isReallyEnabled(app)) {
-                        log("monitor unhealthy, triggering self-heal")
+                    // v8.35: 巡检同样只看设置层声明；已开启就不触发 restoreNow 跳转
+                    if (!isDeclaredEnabled(app)) {
+                        log("monitor a11y declared off, triggering self-heal")
                         scheduleIfNeeded(app, "monitor")
                     } else {
                         // 健康：清零退避，保证下次掉线立即恢复

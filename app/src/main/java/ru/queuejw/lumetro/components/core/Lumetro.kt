@@ -9,6 +9,12 @@ import rikka.shizuku.Shizuku
 import ru.queuejw.lumetro.components.core.sidebar.AccessibilityRecovery
 import ru.queuejw.lumetro.components.freeform.util.CrashLogger
 import ru.queuejw.lumetro.components.freeform.util.ExternalLogger
+import ru.queuejw.lumetro.utils.MlKitOcr
+import me.fleey.ppocrv5.ocr.OcrModelAssets
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class Lumetro : Application() {
 
@@ -69,6 +75,15 @@ class Lumetro : Application() {
             AccessibilityRecovery.startMonitor(this)
         } catch (e: Exception) {
             Log.e(TAG, "a11y monitor start error", e)
+        }
+
+        // v8.11: 后台预热并常驻 PaddleOCR 引擎。此前每轮 detect 用完即销毁、
+        // 下一轮重新加载 34MB 模型，实测单次识屏 2~14s；预热后任务首步即命中常驻引擎。
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching {
+                OcrModelAssets.prewarm(this@Lumetro)
+                MlKitOcr.preload()
+            }.onFailure { Log.w(TAG, "OCR prewarm failed", it) }
         }
 
         try {

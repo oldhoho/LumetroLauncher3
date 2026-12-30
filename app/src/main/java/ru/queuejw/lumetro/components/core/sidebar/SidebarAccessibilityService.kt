@@ -64,6 +64,51 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
             private set
         private var instance: SidebarAccessibilityService? = null
 
+        // v8.09 A2: 事件驱动 UI 变更版本。只有真实界面事件才推进 rev，
+        // PhoneControl.executeOcr 据此判断缓存是否仍有效（rev 不变即复用 OCR 正文），
+        // 彻底取代"固定盲等 + 无条件全屏重识别"。纯本地、零 token、不碰任何前缀。
+        @Volatile private var uiChangeRev = 0L
+        @Volatile private var uiChangeAt = 0L
+        @Volatile private var lastWakeLogAt = 0L
+
+        @JvmStatic fun uiChangeRev(): Long = uiChangeRev
+        @JvmStatic fun uiChangeAt(): Long = uiChangeAt
+
+        @JvmStatic fun noteUiChange(event: AccessibilityEvent?) {
+            if (event == null) return
+            // v8.11: vivo/Android 16 会把状态栏、输入法、系统插件、自身浮层的
+            // WINDOW_STATE_CHANGED 频繁当成 rev 推进（实测每 1~3s 一次），
+            // 使 rev==lastOcrRev 的 OCR 缓存几乎永不命中。只认真实应用窗口的
+            // 状态变化与前台包内的控件事件，不改发给模型的任何字节。
+            val pkg = event.packageName?.toString() ?: ""
+            val selfPkg = instance?.applicationContext?.packageName ?: ""
+            if (pkg.isEmpty() || pkg == selfPkg) return
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                if (pkg.contains("systemui", ignoreCase = true) ||
+                    pkg.contains("inputmethod", ignoreCase = true) ||
+                    pkg.contains("wetype", ignoreCase = true) ||
+                    pkg.contains("upslide", ignoreCase = true)) return
+                val winType = runCatching {
+                    instance?.windows?.firstOrNull { it.id == event.windowId }?.type ?: -1
+                }.getOrDefault(-1)
+                if (winType >= 0 && winType != AccessibilityWindowInfo.TYPE_APPLICATION) return
+            } else if (pkg != (instance?.currentForegroundPackage() ?: "")) {
+                return
+            }
+            val rev = ++uiChangeRev
+            uiChangeAt = System.currentTimeMillis()
+            val now = uiChangeAt
+            if (now - lastWakeLogAt >= 1000L || rev % 10L == 0L) {
+                lastWakeLogAt = now
+                runCatching {
+                    ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                        "A11yWake",
+                        "rev=$rev type=${event.eventType} pkg=${event.packageName} at=$now",
+                        force = true)
+                }
+            }
+        }
+
         @JvmStatic fun getInstance(): SidebarAccessibilityService? = instance
 
         fun startScreenContent(): Boolean {
@@ -180,8 +225,9 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
             val status = snap.getOrElse(1) { "" }
             val step = snap.getOrElse(2) { "" }
             val body = snap.getOrElse(3) { "" }
-            ExternalLogger.log("AiLogLayer", "listener fired running=$running status=$status")
-            aiLogOverlay?.onState(running, status, step, body, "")
+            val pending = snap.getOrElse(4) { "" }
+            ExternalLogger.log("AiLogLayer", "listener fired running=$running status=$status pending=${pending.take(40)}", force = true)
+            aiLogOverlay?.onState(running, status, step, body, "", pending, AiConsoleClient.webStepCount())
         } catch (e: Exception) {
             ExternalLogger.log("AiLogLayer", "listener error: ${e.message}")
         }
@@ -294,6 +340,10 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        try {
+            ru.queuejw.lumetro.live_mobile.LiveMobileController.get(this).attachHost(this)
+            ru.queuejw.lumetro.live_mobile.LiveMobileBridge.start(this)
+        } catch (_: Throwable) {}
 
         try {
             serviceInfo?.let { info ->
@@ -305,8 +355,16 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
                         AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE or
                         AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
                         AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+                // v8.08: a13n-go 原项目 mobile_accessibility.xml 声明 canPerformGestures=true；
+                // 移植时漏了这一项，导致 dispatchGesture 下发后系统静默丢弃、回调永不触发。
                 info.notificationTimeout = 100
                 serviceInfo = info
+                try {
+                    ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                        "LiveMobile",
+                        "a11y connected canPerformGestures=${ru.queuejw.lumetro.live_mobile.gesturesEnabled(serviceInfo)}",
+                        force = true)
+                } catch (_: Throwable) {}
             }
             Log.d(TAG, "Accessibility service connected")
 
@@ -376,7 +434,9 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
             aiLogOverlay?.release()
             aiLogOverlay = AiLogOverlay(this)
             AiConsoleClient.addListener(aiLogListener)
-            ExternalLogger.log("AiLogLayer", "service connected: overlay inited + listener registered")
+            // v7.76: 无障碍服务重建后恢复未过期的挂起态，底部图层与持续通知一并重挂。
+            AiConsoleClient.restorePending()
+            ExternalLogger.log("AiLogLayer", "service connected: overlay inited + listener registered", force = true)
             AiStatusManager.init(this)
             AiStatusManager.addListener(aiStatusListener)
             // 工作台重建后若状态还在 10 秒有效期内，立即恢复显示
@@ -612,6 +672,16 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         try {
             if (event == null) return
+            ru.queuejw.lumetro.live_mobile.LiveMobileController.peek()?.onUiEvent(event)
+            // v8.09 A2: 与 a13n-go observeAfterInput 一致，只认四类实质界面事件，
+            // 避免 CONTENT_CHANGED 洪流让 OCR 缓存永久失效。
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_SELECTED
+            ) {
+                noteUiChange(event)
+            }
             when (event.eventType) {
                 AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
                     // v166: 系统感知——把媒体播放通知喂给 SystemSense，作为 OCR 之外的
@@ -851,6 +921,7 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
     }
 
     override fun onDestroy() {
+        try { ru.queuejw.lumetro.live_mobile.LiveMobileController.peek()?.detachHost(this) } catch (_: Throwable) {}
         try { ru.queuejw.lumetro.web.GestureRecorder.detach() } catch (e: Exception) {}
         inspireFloating?.destroy()
         inspireFloating = null

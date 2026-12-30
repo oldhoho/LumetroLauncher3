@@ -11,8 +11,10 @@ import org.json.JSONObject
 import rikka.shizuku.Shizuku
 import ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService
 import ru.queuejw.lumetro.inspire.ManagedBitmap
+import ru.queuejw.lumetro.inspire.collectA11yScreenText
 import ru.queuejw.lumetro.inspire.collectClickableHints
 import ru.queuejw.lumetro.inspire.findClickableNodeByLabel
+import ru.queuejw.lumetro.inspire.resolveNodeEntry
 import ru.queuejw.lumetro.inspire.withAccessibilityNodes
 import ru.queuejw.lumetro.utils.MlKitOcr
 import java.net.URLEncoder
@@ -38,17 +40,52 @@ object PhoneControl {
     private var lastOcrAt = 0L
     private val OCR_CACHE_TTL_MS = 4000L
 
+    // v8.09 A1+A2: 事件驱动的 OCR 正文缓存。只有无障碍 UI 变更版本(rev)与前台包
+    // 都没变时才复用，hints 仍每次刷新以保留最新节点编号/actions。零 token、不动前缀。
+    @Volatile private var lastOcrText: String? = null
+    @Volatile private var lastOcrRev = -1L
+    @Volatile private var lastOcrPkg = ""
+    private val OCR_REV_TTL_MS = 5000L
+
+    // v8.13 A 档：a11y 优先 + OCR 按需。记录最近一次真实 OCR 的信息量作同包基线，
+    // 若 a11y 文本量明显低于基线（自绘/图片页）就回退 OCR，避免识别质量倒退；
+    // 纯本地零 token，不进任何提示词/缓存前缀。
+    @Volatile private var lastOcrBasePkg = ""
+    @Volatile private var lastOcrBaseAt = 0L
+    @Volatile private var lastOcrBaseLines = 0
+    @Volatile private var lastOcrBaseChars = 0
+    private const val A11Y_MIN_LINES = 8
+    private const val A11Y_MIN_CHARS = 50
+    // v8.30 机制2：a11y 足够时跳过 PaddleOCR。v8.13 的 8 行/50 字门槛太松
+    // （高德重节点页 23 行/71 字信息稀疏），这里收紧到 14 行/160 字/8 个可点节点，
+    // 并和同包真实 OCR 基线比对（覆盖率 ≥60% 行、≥55% 字），不达标即回落 OCR。
+    private const val A11Y_STRICT_MIN_LINES = 14
+    private const val A11Y_STRICT_MIN_CHARS = 160
+    private const val A11Y_STRICT_MIN_NODES = 8
+
+    // v8.14 局部 OCR：首屏全屏 OCR 建立结构图，后续按阶段裁区域推理，
+    // 坐标偏移还原到全屏像素。结构图随前台包/超时重建，局部结果过稀自动回退全屏。
+    private data class ScreenStructure(
+        val pkg: String, val width: Int, val height: Int,
+        val topCut: Int, val bottomCut: Int,
+        val searchTop: Int, val searchBottom: Int,
+        val hasSearchBox: Boolean, val at: Long,
+    )
+    @Volatile private var screenStructure: ScreenStructure? = null
+    @Volatile private var lastActionKind = ""
+    @Volatile private var lastActionAt = 0L
+
     // v6.9.1（方案A）：底部 AI 运行提示浮层过滤阈值。
     // 反馈包 FILE_1797328011782 实证：CodexWeb 自身的运行提示浮层固定在屏幕底部
     // (y≈2280–2337)，其回显文字("决定下一步…/长按已弹出菜单，点删除确…")会被 OCR
     // 识别进屏幕文字，AI 据此 tap_text "删除" 时命中浮层里的回显 @720,2320，而非真实
     // 删除按钮 @540,1887。纯本地按纵坐标比例过滤，零 token、不碰任何 system 前缀/缓存。
     // 阈值 0.93：约 2400 高的屏幕 cutoff≈2232，保留真实项(1873/1887)，滤掉浮层(2287/2320)。
-    private const val BOTTOM_OVERLAY_RATIO = 0.93f
-    // v6.9.2（优化②）：顶部状态栏降噪阈值。反馈包 1797333687048 每屏都有
-    // "18:51 / bibt / Q / 0.00 / KB/s / 5ミ" 等状态栏噪声(@y=45~70)，对 AI 决策零价值，
-    // 却每轮全价重发进 user 段。2400 高屏 cutoff≈84，覆盖状态栏且不伤标题栏(y≈197)。
-    private const val TOP_STATUS_BAR_RATIO = 0.035f
+    // v8.15（按实机截屏 1000444584 硬编码边界）：
+    // 状态栏 y≈0..100（4.2%），工作台底栏 dock y≈2260..2400（5.8%）。
+    // 硬编码排除 0..4.5% 与 94%..100%，不依赖首屏 OCR 推断的易漂移结构图。
+    private const val BOTTOM_OVERLAY_RATIO = 0.94f
+    private const val TOP_STATUS_BAR_RATIO = 0.045f
     @Volatile
     private var lastOcrH = 0
 
@@ -137,6 +174,11 @@ object PhoneControl {
      * 返回与 CodexWeb PhoneControlBridge.execute 相同结构：ok/cmd/exit/out/err。
      */
     suspend fun execute(action: String, arg: String): JSONObject = withContext(Dispatchers.IO) {
+        // v8.14: 记录最近实质动作供 executeOcr 自动判定搜索/内容阶段（纯本地）。
+        if (action != "ocr" && action != "ocr_xy") {
+            lastActionKind = if (action == "tap_text") "tap" else action
+            lastActionAt = System.currentTimeMillis()
+        }
         // v7.06: 只在「启动/切换新应用」类动作执行前主动收浮层——避免 AI 窗遮挡
         // 新应用窗口并进入随后的屏幕识别；识屏/点击/滑动类动作不收，浮层保持可用。
         if (action == "openapp" || action == "chat" || action == "appsearch") {
@@ -152,10 +194,19 @@ object PhoneControl {
         // v150: 带坐标识屏（给"眼睛"空间感）与运行时"点文字"。两者都走
         // 无障碍截屏 + 内置 OCR，不经 shell；tap_text 的点击经 Shizuku。
         if (action == "ocr_xy") {
-            return@withContext executeOcr(withCoord = true)
+            return@withContext executeOcr(withCoord = true, regionHint = arg)
         }
         if (action == "tap_text") {
             return@withContext executeTapText(arg)
+        }
+        // v7.84: 按节点 ID 精确点击——先做身份/时效/前台包校验，陈旧即拒绝不重试。
+        if (action == "tap_node") {
+            return@withContext executeTapNode(arg)
+        }
+        // v8.09 A4: 连续同屏坐标点击合并为一次无障碍手势下发（10ms 间隔），
+        // 不经 device_validate 白名单，失败由主线回退逐点提交、绝不重放。
+        if (action == "taps") {
+            return@withContext executeTaps(arg)
         }
         // v166: 系统感知模块——读时间/亮度/电量/音量/Wi-Fi/前台应用/媒体播放态。
         // 不经 Shizuku、不调用模型，零 token。
@@ -219,17 +270,66 @@ object PhoneControl {
             val out = proc.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
             val err = proc.errorStream.use { it.readBytes().toString(Charsets.UTF_8) }
             val code = proc.waitFor()
+            // v7.73: appsearch 深链失败即时降级——单入口失败不升级成"做不到"。
+            // 例：网易云 orpheus://search?keyword=... 在本机未注册，am start 报
+            // "Activity not started, unable to resolve Intent"；本地直接 monkey 拉起
+            // 应用，交给视觉闭环点搜索框 + text 完成搜索，并写明降级原因。
+            val dlFail = action == "appsearch" && code != 0 &&
+                (out + err).let {
+                    it.contains("Activity not started", true) ||
+                        it.contains("unable to resolve Intent", true)
+                }
+            if (dlFail) {
+                val pkg = launchTargetPkg(action, arg)
+                if (pkg != null) {
+                    val fb = "monkey -p $pkg -c android.intent.category.LAUNCHER 1"
+                    try {
+                        val proc2 = m.invoke(null, arrayOf("/system/bin/sh", "-c", fb), null, null) as Process
+                        runCatching { proc2.outputStream?.close() }
+                        val out2 = proc2.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+                        val err2 = proc2.errorStream.use { it.readBytes().toString(Charsets.UTF_8) }
+                        val code2 = proc2.waitFor()
+                        if (code2 == 0) {
+                            o.put("ok", true)
+                            o.put("cmd", fb)
+                            o.put("exit", 0)
+                            o.put("out", "深链不可用，已降级为 monkey 拉起 $pkg；请由视觉闭环在应用内点搜索框并输入关键词")
+                            o.put("err", "")
+                            o.put("fallback", "appsearch_deeplink")
+                            try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                                "DeviceCmd", "  -> appsearch deeplink fallback OK: $fb") } catch (ignored: Throwable) {}
+                            return@withContext o
+                        }
+                        o.put("fallback_err", (out2 + err2).trim().take(160))
+                    } catch (t: Throwable) {
+                        o.put("fallback_err", t.message.orEmpty().take(160))
+                    }
+                }
+            }
             // v6.2.0: 失败必须如实上报。旧代码只要命令跑起来就 ok=true，
             // 导致 exit=252(No activities found)/exit=1 被当成功，主编排不 fail-fast、
             // 闭环也看不到负反馈（"失败后才求助"永远不触发）。现在 exit!=0 即失败。
+            // v8.10: openapp 失败不直接等同「未安装」——用 Shizuku 同进程 pm path 核实包是否真实存在。
+            // 此前任意 exit!=0（冻结/Shizuku 瞬时失败/LAUNCHER 解析异常/mankey 被 OEM 拦）都会被
+            // codexd.py 永久拉黑成「已确认未安装/幻觉包名」，高德地图等由此在后续任务全部被入口拦截。
+            var pkgNote = ""
+            if (code != 0 && action == "openapp" && arg.isNotBlank() && Regex("^[A-Za-z0-9_.]+$").matches(arg)) {
+                val installed = runCatching {
+                    val chk = m.invoke(null, arrayOf("/system/bin/sh", "-c", "pm path ${q(arg)}"), null, null) as Process
+                    runCatching { chk.outputStream?.close() }
+                    chk.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }.contains("package:")
+                }.getOrDefault(false)
+                pkgNote = if (installed) " pkg_installed=true(包已安装,仅启动失败)" else " pkg_installed=false(包未安装)"
+            }
             o.put("ok", code == 0)
             o.put("cmd", cmd)
             o.put("exit", code)
             o.put("out", out.trim().take(4000))
-            o.put("err", err.trim().take(4000))
+            o.put("err", err.trim().take(4000) + pkgNote)
             try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
                 "DeviceCmd", "  -> exit=$code out=${out.trim().take(160).replace("\n", " ")}" +
-                    (if (err.isNotBlank()) " err=${err.trim().take(120).replace("\n", " ")}" else "")) } catch (ignored: Throwable) {}
+                    (if (err.isNotBlank()) " err=${err.trim().take(120).replace("\n", " ")}" else "") +
+                    pkgNote) } catch (ignored: Throwable) {}
         } catch (t: Throwable) {
             o.put("ok", false)
             o.put("error", "${t.javaClass.simpleName}: ${t.message}" +
@@ -923,6 +1023,18 @@ object PhoneControl {
                     }
                     "jd", "京东" -> "com.jingdong.app.mall"
                     "baidu", "百度" -> "com.baidu.searchbox"
+                    // v8.10: 补齐常用中文别名——此前「appsearch 高德地图」被白名单判
+                    // 「不支持的设备操作或参数不合法」，模型失去应用搜索兜底路径。
+                    // 无 deep link 的别名统一走 monkey 拉起，再由视觉闭环点搜索框+text。
+                    "amap", "高德", "高德地图" -> "com.autonavi.minimap"
+                    "baidumap", "百度地图" -> "com.baidu.BaiduMap"
+                    "weixin", "微信" -> "com.tencent.mm"
+                    "qq" -> "com.tencent.mobileqq"
+                    "qqmusic", "qq音乐" -> "com.tencent.qqmusic"
+                    "meituan", "美团" -> "com.sankuai.meituan"
+                    "pdd", "拼多多" -> "com.xunmeng.pinduoduo"
+                    "xhs", "小红书" -> "com.xingin.xhs"
+                    "kuaishou", "快手" -> "com.smile.gifmaker"
                     else -> if (Regex("^[A-Za-z0-9_.]{1,120}$").matches(app)) app else return null
                 }
                 val enc = runCatching { URLEncoder.encode(kw, "UTF-8") }.getOrNull() ?: return null
@@ -969,13 +1081,97 @@ object PhoneControl {
      * 与灵感识屏共用同一套引擎(MlKitOcr)和截屏(SidebarAccessibilityService)，
      * 但不需要用户手势/浮窗会话，供 AI 主动调用。
      */
-    private suspend fun executeOcr(withCoord: Boolean = false): JSONObject {
+    internal suspend fun executeOcr(
+        withCoord: Boolean = false,
+        withHints: Boolean = true,
+        regionHint: String = "",
+    ): JSONObject {
+        val t0 = android.os.SystemClock.elapsedRealtime()
         val o = JSONObject()
         val svc = SidebarAccessibilityService.getInstance()
         if (svc == null) {
             o.put("ok", false)
             o.put("error", "无障碍服务未开启：请到系统设置启用本启动器的无障碍服务后重试")
             return o
+        }
+        val rev = SidebarAccessibilityService.uiChangeRev()
+        val pkg = runCatching { svc.rootInActiveWindow?.packageName?.toString() ?: "" }.getOrDefault("")
+        val now = System.currentTimeMillis()
+        val wantRegion = regionHint.substringAfter("region=", "").trim()
+        val cachedBody = lastOcrText
+        val cachedAt = lastOcrAt
+        // v8.09 A1+A2: 界面事件版本与前台包均未变时复用 OCR 正文，省掉 1.3~3.8s
+        // 全屏 PaddleOCR 识别；节点清单与软键盘提示仍实时刷新，信息量不降。
+        if (withCoord && !cachedBody.isNullOrEmpty() && now - cachedAt <= OCR_REV_TTL_MS &&
+            rev == lastOcrRev && pkg == lastOcrPkg) {
+            val text = if (withHints) appendOcrHints(cachedBody, svc) else cachedBody
+            lastOcrAt = now
+            o.put("ok", true)
+            o.put("cmd", "ocr_xy")
+            o.put("exit", 0)
+            o.put("out", text)
+            o.put("cached", true)
+            runCatching {
+                ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                    "OcrSkip", "rev=$rev pkg=$pkg age=${now - cachedAt}ms", force = true)
+            }
+            return o
+        }
+        // v8.30 机制2（早期 termux-ai-agent UI 树优先回灌）：a11y 文本足够丰富时
+        // 跳过截图 + PaddleOCR（反馈包单次 OCR 1.3~8.3s）。仅非首屏、严格阈值、
+        // 同包真实 OCR 基线覆盖达标时启用；WebView/自绘丢节点自动回落 OCR。
+        // 输出格式与 PaddleOCR 逐字节同构（屏幕尺寸 + 文字 @x,y + 节点清单），
+        // 不改任何提示词/五符号/缓存前缀，纯本地零 token。
+        if (withCoord && withHints && wantRegion != "full") {
+            val snap = runCatching { collectA11yScreenText(svc) }.getOrNull()
+            val hints = runCatching { collectClickableHints(svc) }.getOrDefault("")
+            val nodeCount = hints.lineSequence().count { it.startsWith("- N") }
+            if (snap != null && hints.isNotEmpty() && nodeCount >= A11Y_STRICT_MIN_NODES) {
+                val body = formatOcrText(ArrayList(snap.lines), true, snap.width, snap.height)
+                val a11yLines = snap.lines.size
+                val a11yChars = snap.lines.sumOf { it.content?.length ?: 0 }
+                val baseOk = lastOcrBasePkg != pkg || lastOcrBaseAt == 0L ||
+                    lastOcrBaseLines < A11Y_STRICT_MIN_LINES ||
+                    (a11yLines * 10 >= lastOcrBaseLines * 6 &&
+                        a11yChars * 20 >= lastOcrBaseChars * 11)
+                if (a11yLines >= A11Y_STRICT_MIN_LINES &&
+                    a11yChars >= A11Y_STRICT_MIN_CHARS && baseOk) {
+                    val text = appendOcrHints(body, svc, hints)
+                    lastOcrText = body
+                    lastOcrRev = rev
+                    lastOcrPkg = pkg
+                    lastOcrAt = now
+                    o.put("ok", true)
+                    o.put("cmd", "ocr_xy")
+                    o.put("exit", 0)
+                    o.put("out", text)
+                    o.put("engine", "a11y")
+                    o.put("count", a11yLines)
+                    runCatching {
+                        ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log("A11yFirst",
+                            "lines=$a11yLines chars=$a11yChars nodes=$nodeCount " +
+                                "base=$lastOcrBaseLines/$lastOcrBaseChars pkg=$pkg", force = true)
+                    }
+                    runCatching {
+                        ru.queuejw.lumetro.components.freeform.util.ExternalLogger.logDiag("OcrCost",
+                            "mode=a11y cost=${android.os.SystemClock.elapsedRealtime() - t0}ms " +
+                                "rev=$rev pkg=$pkg nodes=$a11yLines")
+                    }
+                    return o
+                }
+            }
+        }
+        // v8.14: v8.13 实测 a11y 优先在高德重节点页耗时 1.5~4.5s 且仅 23 行/71 字，
+        // 不快且信息稀疏；改为用户建议的「首屏全屏 OCR 建结构图 + 后续局部 OCR」。
+        val st = screenStructure
+        val stValid = st != null && st.pkg == pkg && st.width > 0 && now - st.at <= 120_000L
+        val mode = when {
+            !withCoord || wantRegion == "full" || !stValid -> "full"
+            wantRegion == "search" || wantRegion == "content" -> wantRegion
+            lastActionKind in setOf("openapp", "appsearch") && now - lastActionAt < 12_000L -> "search"
+            lastActionKind == "text" -> "search"
+            lastActionKind == "tap" && st != null && st.hasSearchBox && now - lastActionAt < 6_000L -> "search"
+            else -> "content"
         }
         var shot: ManagedBitmap? = null
         try {
@@ -986,9 +1182,46 @@ object PhoneControl {
                 return o
             }
             val bitmap = shot.requireBitmap()
-            // v6.9.1（方案A）：先剔除底部 AI 提示浮层，缓存与文本都基于过滤后的节点。
-            val rawNodes = MlKitOcr.detect(bitmap)
-            val nodes = filterBottomOverlay(rawNodes, bitmap.height)
+            var nodes: ArrayList<ru.queuejw.lumetro.inspire.ScreenContentNode>
+            var regionFallback = false
+            if (mode == "full" || st == null) {
+                val rawNodes = MlKitOcr.detect(bitmap)
+                nodes = filterBottomOverlay(rawNodes, bitmap.height)
+                screenStructure = buildScreenStructure(nodes, bitmap.width, bitmap.height, pkg, now)
+                runCatching {
+                    ru.queuejw.lumetro.components.freeform.util.ExternalLogger.logDiag(
+                        "OcrStructure",
+                        "top=${screenStructure?.topCut} bottom=${screenStructure?.bottomCut} " +
+                            "search=${screenStructure?.searchTop}..${screenStructure?.searchBottom} " +
+                            "hasBox=${screenStructure?.hasSearchBox} pkg=$pkg")
+                }
+            } else {
+                val imeVisible = runCatching {
+                    svc.windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
+                }.getOrDefault(false)
+                val crops = cropOcrRegions(bitmap, st, mode, imeVisible)
+                val merged = ArrayList<ru.queuejw.lumetro.inspire.ScreenContentNode>()
+                for ((crop, oy) in crops) {
+                    try {
+                        for (n in MlKitOcr.detect(crop)) {
+                            val b = android.graphics.Rect(n.bound.left, n.bound.top + oy,
+                                n.bound.right, n.bound.bottom + oy)
+                            merged.add(ru.queuejw.lumetro.inspire.ScreenContentNode(b, n.content))
+                        }
+                    } finally {
+                        if (crop !== bitmap) runCatching { crop.recycle() }
+                    }
+                }
+                nodes = filterBottomOverlay(merged, bitmap.height)
+                val chars = nodes.sumOf { it.content?.length ?: 0 }
+                // v8.15: 反馈包实证局部裁剪在键盘/结果页只出 1~4 行，阈值收紧到
+                // 6 行 / 30 字，过稀即回退全屏，避免模型在残缺视野里空转。
+                if (nodes.size < 6 || chars < 30) {
+                    regionFallback = true
+                    nodes = filterBottomOverlay(MlKitOcr.detect(bitmap), bitmap.height)
+                    screenStructure = buildScreenStructure(nodes, bitmap.width, bitmap.height, pkg, now)
+                }
+            }
             lastOcrH = bitmap.height
             // v6.6: 缓存带坐标识别结果供紧随其后的 tap_text 复用（省一次全屏识别）。
             if (withCoord && nodes.isNotEmpty()) {
@@ -996,37 +1229,171 @@ object PhoneControl {
                 lastOcrAt = System.currentTimeMillis()
             }
             var text = formatOcrText(nodes, withCoord, bitmap.width, bitmap.height)
+            // v8.09 A1: 仅缓存 OCR 正文（不含 hints），保证缓存命中时节点清单仍实时刷新。
+            if (withCoord) {
+                lastOcrText = text
+                lastOcrRev = rev
+                lastOcrPkg = pkg
+                lastOcrAt = System.currentTimeMillis()
+            }
+            // v8.13 A 档：更新同包 OCR 信息量基线，供后续 a11y 优先判定是否退化。
+            if (withCoord) {
+                lastOcrBasePkg = pkg
+                lastOcrBaseAt = System.currentTimeMillis()
+                lastOcrBaseLines = nodes.size
+                lastOcrBaseChars = nodes.sumOf { it.content?.length ?: 0 }
+            }
             // v6.1.0: 带坐标识屏（视觉闭环每轮 observe 走这条）附带可交互控件语义，
             // 让 AI 面对滚轮/自定义控件时也能"看清"可点的按钮/开关/输入框。
-            // 纯环境信息、限量 24 条，不改任何 system prompt / 缓存前缀。
-            if (withCoord) {
-                val hints = runCatching { collectClickableHints(svc) }.getOrDefault("")
-                if (hints.isNotEmpty()) text += "\n\n" + hints
-                // v6.7.7: 软键盘弹出时给一条"发送键"提示——反馈包实证 AI 会把
-                // Gboard 字母键（如 @978,1797 的键盘按键）误当"发送按钮"去点，
-                // 实际既不发送也不收键盘。这里只报"键盘已弹出"这一客观环境事实
-                // + 两种正确的发送方式，不指挥具体动作、不进 system 前缀/缓存。
-                // 用 IME 窗口存在性判断，比在 OCR 文本里猜"换行/符号/中英"可靠。
-                val imeVisible = runCatching {
-                    svc.windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
-                }.getOrDefault(false)
-                if (imeVisible) {
-                    text += "\n\n【软键盘已弹出】键盘区字母/符号键不是发送键，点它只会输入字符。" +
-                        "发送已输入的文字：优先直接 tap 上方【可交互控件】里标「疑似发送键·输入行最右」的项" +
-                        "（按输入框同一行右侧位置推断，键盘区已排除，这是最可靠的发送方式）；" +
-                        "只有当该发送键项确实不存在时，才退而用 key ENTER。切勿点键盘字母键。"
-                }
-            }
+            // 纯环境信息、限量 60 条，不改任何 system prompt / 缓存前缀。
+            if (withCoord && withHints) text = appendOcrHints(text, svc)
             o.put("ok", true)
             o.put("cmd", if (withCoord) "ocr_xy" else "ocr")
             o.put("exit", 0)
             o.put("out", text)
             o.put("count", nodes.size)
+            runCatching {
+                ru.queuejw.lumetro.components.freeform.util.ExternalLogger.logDiag(
+                    "OcrCost", "mode=$mode fallback=$regionFallback cost=" +
+                        "${android.os.SystemClock.elapsedRealtime() - t0}ms rev=$rev pkg=$pkg nodes=${nodes.size}")
+            }
         } catch (t: Throwable) {
             o.put("ok", false)
             o.put("error", "识屏失败：${t.javaClass.simpleName}: ${t.message}")
         } finally {
             runCatching { shot?.close() }
+        }
+        return o
+    }
+
+    /** v8.14: 按结构图裁出待识别区域，返回 (裁剪图, 原图 y 偏移)。 */
+    private fun cropOcrRegions(
+        bitmap: android.graphics.Bitmap,
+        st: ScreenStructure,
+        mode: String,
+        imeVisible: Boolean,
+    ): List<Pair<android.graphics.Bitmap, Int>> {
+        val w = bitmap.width
+        val h = bitmap.height
+        val topCut = (h * TOP_STATUS_BAR_RATIO).toInt()
+        val bottomCut = (h * BOTTOM_OVERLAY_RATIO).toInt()
+        val cuts: List<Pair<Int, Int>> = if (mode == "search") {
+            // 找输入框/提交键：顶部搜索带（硬编码排除状态栏）+ 底部操作条（硬编码排除工作台 dock）。
+            // v8.15: 软键盘弹出时底部 80%~94% 全是键帽，裁进来只会污染视野，直接不裁底部。
+            val topEnd = maxOf((h * 0.36f).toInt(), st.searchBottom + 80)
+                .coerceAtMost((h * 0.50f).toInt())
+            val top = listOf(topCut to topEnd)
+            if (imeVisible) top else top + listOf((h * 0.80f).toInt() to bottomCut)
+        } else {
+            // 看具体内容：硬编码排除顶部状态栏与底部工作台 dock
+            listOf(topCut to bottomCut)
+        }
+        return cuts.mapNotNull { (y0, y1) ->
+            val y2 = y1.coerceAtMost(h)
+            if (y2 - y0 < 60 || w < 60) null else
+                android.graphics.Bitmap.createBitmap(bitmap, 0, y0, w, y2 - y0) to y0
+        }
+    }
+
+    /** v8.14: 从首屏全屏 OCR 结果推断结构图（状态栏/浮层边界与搜索框带），零 token。 */
+    private fun buildScreenStructure(
+        nodes: List<ru.queuejw.lumetro.inspire.ScreenContentNode>,
+        w: Int, h: Int, pkg: String, now: Long,
+    ): ScreenStructure {
+        // v8.15: 边界按实机截屏硬编码，不再随 OCR 命中行漂移
+        val topCut = (h * TOP_STATUS_BAR_RATIO).toInt()
+        val bottomCut = (h * BOTTOM_OVERLAY_RATIO).toInt()
+        var searchTop = (h * 0.38f).toInt()
+        var searchBottom = (h * 0.12f).toInt()
+        var hasSearchBox = false
+        val keys = listOf("搜索", "搜一搜", "请输入", "搜商品", "搜宝贝", "search")
+        for (n in nodes) {
+            val c = n.content ?: continue
+            if (n.bound.top > h * 0.45f) continue
+            if (keys.any { c.contains(it, ignoreCase = true) }) {
+                hasSearchBox = true
+                searchTop = minOf(searchTop, n.bound.top)
+                searchBottom = maxOf(searchBottom, n.bound.bottom)
+            }
+        }
+        return ScreenStructure(pkg, w, h, topCut, bottomCut,
+            searchTop, searchBottom, hasSearchBox, now)
+    }
+
+    /** v8.09 A1: 把实时节点清单与软键盘事实拼到 OCR 正文后，缓存命中与实时识别共用。 */
+    private suspend fun appendOcrHints(
+        base: String,
+        svc: SidebarAccessibilityService,
+        preHints: String? = null,
+    ): String {
+        var text = base
+        val hints = preHints ?: runCatching { collectClickableHints(svc) }.getOrDefault("")
+        if (hints.isNotEmpty()) text += "\n\n" + hints
+        val imeVisible = runCatching {
+            svc.windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
+        }.getOrDefault(false)
+        if (imeVisible) {
+            text += "\n\n【软键盘已弹出】键盘区字母/符号键不是发送键，点它只会输入字符。" +
+                "发送已输入的文字：优先直接 tap 上方【可交互控件】里标「疑似发送键·输入行最右」的项" +
+                "（按输入框同一行右侧位置推断，键盘区已排除，这是最可靠的发送方式）；" +
+                "只有当该发送键项确实不存在时，才退而用 key ENTER。切勿点键盘字母键。"
+        }
+        return text
+    }
+
+    /**
+     * v8.09 A4: 一次无障碍手势连续下发 2..8 个坐标点击（间隔 10ms），
+     * 对齐 a13n-go mobile_batch 的 taps 合并。仅在主线程派发、IO 线程等待回调；
+     * 权限未生效或回调失败时如实报错，由主线逐点回退，绝不重放已派发输入。
+     */
+    private suspend fun executeTaps(arg: String): JSONObject {
+        val o = JSONObject()
+        val pts = arg.split(";").mapNotNull { part ->
+            val ab = part.split(",")
+            if (ab.size == 2) {
+                val x = ab[0].trim().toIntOrNull()
+                val y = ab[1].trim().toIntOrNull()
+                if (x != null && y != null && x >= 0 && y >= 0) x to y else null
+            } else null
+        }.take(8)
+        if (pts.size < 2) {
+            o.put("ok", false).put("error", "taps 至少需要 2 个合法坐标")
+            return o
+        }
+        val svc = SidebarAccessibilityService.getInstance()
+        if (svc == null || !ru.queuejw.lumetro.live_mobile.gesturesEnabled(svc.serviceInfo)) {
+            o.put("ok", false).put("error", "Accessibility gestures not enabled")
+            return o
+        }
+        val builder = android.accessibilityservice.GestureDescription.Builder()
+        pts.forEachIndexed { i, (x, y) ->
+            val path = android.graphics.Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+            builder.addStroke(
+                android.accessibilityservice.GestureDescription.StrokeDescription(
+                    path, i * 10L, 60L))
+        }
+        val done = java.util.concurrent.CountDownLatch(1)
+        val started = java.util.concurrent.atomic.AtomicBoolean(false)
+        val okTap = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cb = object : android.accessibilityservice.AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(d: android.accessibilityservice.GestureDescription) {
+                okTap.set(true)
+                done.countDown()
+            }
+            override fun onCancelled(d: android.accessibilityservice.GestureDescription) {
+                done.countDown()
+            }
+        }
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        handler.post { started.set(svc.dispatchGesture(builder.build(), cb, handler)) }
+        val ok = done.await(2500, java.util.concurrent.TimeUnit.MILLISECONDS) && started.get() && okTap.get()
+        o.put("ok", ok)
+        o.put("cmd", "taps")
+        o.put("accepted_count", if (ok) pts.size else 0)
+        if (!ok) o.put("error", "taps gesture failed; fall back to individual taps")
+        runCatching {
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "DeviceCmd", "taps count=${pts.size} ok=$ok", force = true)
         }
         return o
     }
@@ -1140,6 +1507,42 @@ object PhoneControl {
      * target 支持 "第一个xxx" / "含xxx" 语义：去掉序数/前缀后做包含匹配，
      * 多个命中时按屏幕从上到下取第一个（或按显式第N个）。
      */
+    /**
+     * v7.84: 按【可交互控件·节点清单】的节点 ID 点击。
+     * 身份校验（节点存在、20s 内、前台包一致）失败即拒绝，绝不盲点旧坐标；
+     * 通过后走与 tap 相同的 Shizuku input tap 通道，保持与既有执行链一致。
+     */
+    private suspend fun executeTapNode(arg: String): JSONObject = withContext(Dispatchers.IO) {
+        val o = JSONObject()
+        val m = Regex("^N?(\\d{1,3})$", RegexOption.IGNORE_CASE).matchEntire(arg.trim())
+        if (m == null) {
+            o.put("ok", false); o.put("error", "tap_node 参数应为 N<id>")
+            return@withContext o
+        }
+        val id = m.groupValues[1].toInt()
+        val curPkg = runCatching {
+            SidebarAccessibilityService.getInstance()?.rootInActiveWindow?.packageName?.toString().orEmpty()
+        }.getOrDefault("")
+        val entry = resolveNodeEntry(id, curPkg)
+        if (entry == null) {
+            o.put("ok", false)
+            o.put("error", "节点 N$id 已失效（屏幕变化或超时），请重新观察")
+            try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "DeviceCmd", "tap_node N${id} REJECT stale pkg=$curPkg", force = true) } catch (_: Throwable) {}
+            return@withContext o
+        }
+        val cmd = "input tap ${entry.bounds.centerX()} ${entry.bounds.centerY()}"
+        try { ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+            "DeviceCmd", "tap_node N${id} label=${entry.label.take(40)} => $cmd", force = true) } catch (_: Throwable) {}
+        val ok = tapAtWithShizuku(entry.bounds.centerX(), entry.bounds.centerY())
+        o.put("ok", ok)
+        o.put("cmd", cmd)
+        o.put("out", "已点击节点 N$id ${entry.label.take(40)}")
+        o.put("exit", if (ok) 0 else 1)
+        if (!ok) o.put("error", "Shizuku 点击下发失败")
+        o
+    }
+
     private suspend fun executeTapText(rawTarget: String): JSONObject {
         val o = JSONObject()
         val svc = SidebarAccessibilityService.getInstance()

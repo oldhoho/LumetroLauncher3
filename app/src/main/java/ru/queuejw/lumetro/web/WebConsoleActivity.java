@@ -153,6 +153,7 @@ public class WebConsoleActivity extends Activity {
     private static WeakReference<WebConsoleActivity> sInstance = new WeakReference<>(null);
     private static volatile long sLastFloatTouchAt = 0L;   // v7.10: 浮层内最近触摸时刻，辅助识别附属菜单
     private static volatile long sLastFloatBackAt = 0L;
+    private static volatile long sLastHideImeAt = 0L;      // v8.41 P2-9: 收键盘节流，规避 Android 16 IME 动画回调竞态
 
     public static long lastFloatTouchAt() { return sLastFloatTouchAt; }
 
@@ -1603,7 +1604,10 @@ public class WebConsoleActivity extends Activity {
         try {
             android.view.inputmethod.InputMethodManager imm =
                     (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            if (imm != null && aiFloatRoot != null) {
+            long _now = android.os.SystemClock.elapsedRealtime();
+            if (imm != null && aiFloatRoot != null
+                    && _now - sLastHideImeAt >= 400L) {
+                sLastHideImeAt = _now;
                 imm.hideSoftInputFromWindow(aiFloatRoot.getWindowToken(), 0);
             }
         } catch (Throwable ignored) {}
@@ -3810,6 +3814,7 @@ public class WebConsoleActivity extends Activity {
         @JavascriptInterface
         public void shareText(final String text) {
             ui.post(() -> {
+                try { if (aiFloatShown) collapseAiFloat(); } catch (Throwable ignored) {}
                 try {
                     Intent send = new Intent(Intent.ACTION_SEND);
                     send.setType("text/plain");
@@ -3828,6 +3833,7 @@ public class WebConsoleActivity extends Activity {
         @JavascriptInterface
         public void shareBundle(final String text) {
             ui.post(() -> {
+                try { if (aiFloatShown) collapseAiFloat(); } catch (Throwable ignored) {}
                 OutputStream out = null;
                 try {
                     File dir = new File(getFilesDir(), "exports");
@@ -3966,12 +3972,35 @@ public class WebConsoleActivity extends Activity {
                         // (agent_decide/agent_finish，data.turn 由 v6.30 后端写入)时，把该轮
                         // va_trace 的模型往返就地插入——形成"看屏→思考→模型决策→动作→看屏"链条。
                         org.json.JSONArray va = rec.optJSONArray("va_trace");
+                        org.json.JSONArray evs = rec.optJSONArray("events");
                         java.util.HashMap<Integer, org.json.JSONObject> vaByTurn = new java.util.HashMap<>();
                         long vaIn = 0, vaCached = 0, vaOut = 0;
+                        // v8.34: 本地消化(wait/sense)轮仍付 token，之前被导出器跳过导致
+                        // 逐条明细与【本轮 token 汇总】对不上（「重新搜音乐」差 18,675）。
+                        long lpIn = 0, lpCached = 0, lpOut = 0;
+                        int lpCount = 0;
+                        // v8.40 P2-7: 预扫 events 的 decide 锚点，把无锚点的中断轮次
+                        // 按 turn 放进 TreeMap，在时间线遍历中就地补插，避免全部堆在末尾
+                        // （反馈包 19:37「决策轮 7 出现在 T12 之后」实证）。
+                        java.util.HashSet<Integer> decideTurns = new java.util.HashSet<>();
+                        if (evs != null) for (int i = 0; i < evs.length(); i++) {
+                            org.json.JSONObject e = evs.optJSONObject(i);
+                            if (e == null || !"step".equals(e.optString("event"))) continue;
+                            org.json.JSONObject ed = e.optJSONObject("data");
+                            if (ed == null) continue;
+                            String ea = ed.optString("action", "");
+                            if (ea.equals("agent_decide") || ea.equals("agent_finish"))
+                                decideTurns.add(ed.optInt("turn", -1));
+                        }
+                        java.util.TreeMap<Integer, org.json.JSONObject> pendingInterrupted =
+                                new java.util.TreeMap<>();
                         if (va != null) for (int i = 0; i < va.length(); i++) {
                             org.json.JSONObject v = va.optJSONObject(i);
                             if (v == null) continue;
-                            vaByTurn.put(v.optInt("turn", i + 1), v);
+                            int vt = v.optInt("turn", i + 1);
+                            vaByTurn.put(vt, v);
+                            if (!v.optBoolean("local_passive", false) && !decideTurns.contains(vt))
+                                pendingInterrupted.put(vt, v);
                             org.json.JSONObject tk = v.optJSONObject("tokens");
                             if (tk != null) { vaIn += tk.optInt("input", 0); vaCached += tk.optInt("cached", 0); vaOut += tk.optInt("output", 0); }
                         }
@@ -3981,7 +4010,6 @@ public class WebConsoleActivity extends Activity {
                         }
                         // 每轮模型往返打印一次（由 decide/finish 步骤触发），避免重复打印。
                         java.util.HashSet<Integer> printedVa = new java.util.HashSet<>();
-                        org.json.JSONArray evs = rec.optJSONArray("events");
                         if (evs != null && evs.length() > 0) {
                             for (int i = 0; i < evs.length(); i++) {
                                 org.json.JSONObject e = evs.optJSONObject(i);
@@ -3991,12 +4019,32 @@ public class WebConsoleActivity extends Activity {
                                 String action = d.optString("action", "");
                                 int turn = d.optInt("turn", -1);
                                 boolean stepOk = d.optBoolean("ok", false);
+                                // v8.40 P2-7: 编号早于当前步骤的中断轮次就地补插，
+                                // 保证「决策轮 N(本轮被中断)」出现在它实际发生的位置附近。
+                                if (turn > 0 && !pendingInterrupted.isEmpty()) {
+                                    java.util.Iterator<java.util.Map.Entry<Integer, org.json.JSONObject>> it =
+                                            pendingInterrupted.entrySet().iterator();
+                                    while (it.hasNext()) {
+                                        java.util.Map.Entry<Integer, org.json.JSONObject> en = it.next();
+                                        if (en.getKey() >= turn) break;
+                                        sb.append("  ┌── 决策轮 ").append(en.getKey())
+                                          .append(" · 模型往返(本轮被中断) ──\n");
+                                        sb.append("  │ 决策: ").append(en.getValue().optString("assistant", ""))
+                                          .append("\n");
+                                        sb.append("  └──────────────\n");
+                                        it.remove();
+                                    }
+                                }
                                 // 决策锚点：在本步骤之前插入该轮模型往返。
                                 if ((action.equals("agent_decide") || action.equals("agent_finish"))
                                         && printedVa.add(turn)) {
+                                    pendingInterrupted.remove(turn);
                                     org.json.JSONObject v = vaByTurn.get(turn);
                                     if (v != null) {
-                                        sb.append("  ┌── 决策轮 ").append(turn).append(" · 模型往返 ──\n");
+                                        boolean passive = v.optBoolean("local_passive", false);
+                                        sb.append("  ┌── 决策轮 ").append(turn)
+                                          .append(passive ? " · 模型往返(本地消化·保缓存) ──\n"
+                                                          : " · 模型往返 ──\n");
                                         String u = v.optString("user", "");
                                         if (!u.isEmpty()) {
                                             // v6.34: 诊断完整反馈开关开启时，user 原文不截断，
@@ -4016,11 +4064,18 @@ public class WebConsoleActivity extends Activity {
                                         if (!rawAsst.isEmpty())
                                             sb.append("  │ 原始(被裁尾部): ").append(rawAsst.replace('\n', ' ')).append("\n");
                                         org.json.JSONObject tk = v.optJSONObject("tokens");
-                                        if (tk != null)
-                                            sb.append("  │ token: input=").append(tk.optInt("input", 0))
-                                              .append(" cached=").append(tk.optInt("cached", 0))
-                                              .append(" output=").append(tk.optInt("output", 0))
-                                              .append(" 全价=").append(Math.max(0, tk.optInt("input", 0) - tk.optInt("cached", 0))).append("\n");
+                                        if (tk != null) {
+                                            int _ti = tk.optInt("input", 0);
+                                            int _tc = tk.optInt("cached", 0);
+                                            int _to = tk.optInt("output", 0);
+                                            sb.append("  │ token: input=").append(_ti)
+                                              .append(" cached=").append(_tc)
+                                              .append(" output=").append(_to)
+                                              .append(" 全价=").append(Math.max(0, _ti - _tc)).append("\n");
+                                            if (passive) {
+                                                lpIn += _ti; lpCached += _tc; lpOut += _to; lpCount++;
+                                            }
+                                        }
                                         sb.append("  └──────────────\n");
                                     }
                                 }
@@ -4045,40 +4100,54 @@ public class WebConsoleActivity extends Activity {
                             }
                         }
                         // 决策偶发"未走完"(如服务端挂起被用户停止)：events 里没有 decide 锚点，
-                        // 这部分 va 轮次在上面没打印，这里兜底补上，避免整轮丢失。
-                        for (int i = 0; i < va.length(); i++) {
-                            org.json.JSONObject v = va.optJSONObject(i);
-                            if (v == null) continue;
-                            int turn = v.optInt("turn", i + 1);
+                        // 这部分 va 轮次已在时间线中按 turn 就地补插，此处仅补打尾部残余。
+                        for (java.util.Map.Entry<Integer, org.json.JSONObject> en : pendingInterrupted.entrySet()) {
+                            int turn = en.getKey();
                             if (!printedVa.add(turn)) continue;
                             sb.append("  ┌── 决策轮 ").append(turn).append(" · 模型往返(本轮被中断) ──\n");
-                            sb.append("  │ 决策: ").append(v.optString("assistant", "")).append("\n");
+                            sb.append("  │ 决策: ").append(en.getValue().optString("assistant", "")).append("\n");
                             sb.append("  └──────────────\n");
                         }
+                        String wire = rec.optString("prompt_sent_wire", "");
+                        if (wire.isEmpty()) wire = rec.optString("prompt_sent", "");
+                        org.json.JSONObject am = rec.optJSONObject("assistant_msg");
                         if (!hasVa) {
                             // 纯对话/编排：prompt_sent_wire + assistant
-                            String wire = rec.optString("prompt_sent_wire", "");
-                            if (wire.isEmpty()) wire = rec.optString("prompt_sent", "");
                             if (!wire.isEmpty()) sb.append("【实际发送 user 段】\n").append(wire).append("\n");
-                            org.json.JSONObject am = rec.optJSONObject("assistant_msg");
                             if (am != null && !am.optString("content", "").isEmpty())
                                 sb.append("【AI 回复】\n").append(am.optString("content")).append("\n");
                         }
-                        // token 汇总（usage 已在上方提前声明）
-                        if (usage != null) sb.append("【本轮 token 汇总】input=")
+                        // v8.41 P2-8: 空轮（无模型往返/无输入输出）不得复制上一轮 token 汇总，
+                        // 反馈包 20:04/20:06 两条空轮复用了上一轮 40290/34176/322 易误读。
+                        boolean noModelThisRound = !hasVa && decideTurns.isEmpty()
+                                && wire.isEmpty()
+                                && (am == null || am.optString("content", "").isEmpty());
+                        if (noModelThisRound) {
+                            sb.append("【本轮未发起模型请求】不沿用上一轮 token 汇总\n");
+                        } else if (usage != null) {
+                            sb.append("【本轮 token 汇总】input=")
                                 .append(usage.optInt("input", 0))
                                 .append(" cached=").append(usage.optInt("cached", 0))
                                 .append(" output=").append(usage.optInt("output", 0))
                                 .append(" 命中率=").append(usage.optDouble("hit_rate", 0.0)).append("%\n");
+                        }
                         // v6.11 token 补全：汇总含主编排 planner 调用，逐轮(va)不含；差额单列使账目对平。
-                        if (hasVa && usage != null) {
-                            long planIn = usage.optLong("input", 0) - vaIn;
-                            long planCached = usage.optLong("cached", 0) - vaCached;
-                            long planOut = usage.optLong("output", 0) - vaOut;
+                        if (!noModelThisRound && hasVa && usage != null) {
+                            // v7.59: 任务被新输入打断时 usage 汇总与 vaIn 可能跨任务错位，
+                            // 差额会出现负数（实测 input=-541），此处钳到 0 避免误导。
+                            long planIn = Math.max(0, usage.optLong("input", 0) - vaIn);
+                            long planCached = Math.max(0, usage.optLong("cached", 0) - vaCached);
+                            long planOut = Math.max(0, usage.optLong("output", 0) - vaOut);
                             if (planIn != 0 || planCached != 0 || planOut != 0)
                                 sb.append("  [主编排/规划阶段 token] input=").append(planIn)
                                   .append(" cached=").append(planCached)
                                   .append(" output=").append(planOut).append("\n");
+                            // v8.34: 本地消化轮已单列展示，附汇总行让逐条明细与 usage 账目对平。
+                            if (lpCount > 0)
+                                sb.append("  [本地消化·保缓存轮 token] 轮数=").append(lpCount)
+                                  .append(" input=").append(lpIn)
+                                  .append(" cached=").append(lpCached)
+                                  .append(" output=").append(lpOut).append("\n");
                         }
                     } catch (Throwable ignored) {}
                 }
@@ -4099,6 +4168,10 @@ public class WebConsoleActivity extends Activity {
         @JavascriptInterface
         public void exportDebugLog() {
             ui.post(() -> {
+                // v7.59: 导出调试反馈会调起系统分享面板；AI 浮层 z-order 高于分享面板，
+                // 不先收起会直接遮挡导出界面。仅收浮层本身，不动 Activity task。
+                // v7.63: 收浮层放在 try 之外曾可能直接崩进程，包进保护。
+                try { if (aiFloatShown) collapseAiFloat(); } catch (Throwable ignored) {}
                 OutputStream out = null;
                 try {
                     StringBuilder sb = new StringBuilder();
@@ -4230,6 +4303,159 @@ public class WebConsoleActivity extends Activity {
                         sb.append("（采集失败：").append(e.getMessage()).append("）\n");
                     }
 
+                    // v7.63: 后端 home 目录 bind mount 到 proot /root/codex-web，
+                    // codexweb.log 内的 conn_ledger / direct_chat diag 此前不在反馈包里；
+                    // CrashLogger 写的 logs/lumetro_crash.log 同样未导出，导致崩溃与通道问题
+                    // 无法凭反馈包定位。两段均纯本地读取、零 token、不改任何模型字节。
+                    try {
+                        java.io.File lg = new java.io.File(getFilesDir(), "home/codexweb.log");
+                        java.util.ArrayDeque<String> tail = new java.util.ArrayDeque<>();
+                        if (lg.isFile()) {
+                            java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(lg));
+                            String ln;
+                            while ((ln = br.readLine()) != null) {
+                                // v7.72: 补收 v7.71 新增的 model_exchange 与 policy_stop，
+                                // 否则反馈包只有 conn_ledger/diag，新留痕与策略早停无法验收。
+                                // v7.75: 补收槽位闸门与挂起留痕，坐实"零 token 不代猜 + 挂起已发"。
+                                if (ln.contains("conn_ledger") || ln.contains("direct_chat diag")
+                                        || ln.contains("model_exchange") || ln.contains("policy_stop")
+                                        || ln.contains("pending_user") || ln.contains("slot_gate")
+                                        || ln.contains("task_completeness") || ln.contains("session await next")
+                                        || ln.contains("session end") || ln.contains("search_gate")
+                                        || ln.contains("nav_route") || ln.contains("nav_disambig")
+                                        || ln.contains("media_sense") || ln.contains("openapp_block")
+                                        || ln.contains("local-normalize") || ln.contains("vision batch")
+                                        || ln.contains("tap_node") || ln.contains("sendTask queued")
+                                        || ln.contains("plan_parse_fail") || ln.contains("plan_parse_retry")
+                                        || ln.contains("plan_parse_drop_unknown_module")
+                                        || ln.contains("FlowHit ") || ln.contains("FlowStep ")
+                                        || ln.contains("FlowFail ") || ln.contains("FlowDone ")
+                                        || ln.contains("FlowPlan ") || ln.contains("FormParse ")
+                                        || ln.contains("FormCompile ") || ln.contains("FormAppFix ")
+                                        || ln.contains("StageBegin ") || ln.contains("StageArchive ")
+                                        || ln.contains("StageContinue ") || ln.contains("StageEnd ")
+                                        || ln.contains("DiceRoll ")
+                                        || ln.contains("vision passive local")) {
+                                    if (tail.size() >= 200) tail.removeFirst();
+                                    tail.addLast(ln);
+                                }
+                            }
+                            br.close();
+                        }
+                        sb.append("\n===== API 连接台账与决策诊断（codexweb.log 最近 ")
+                          .append(tail.size()).append(" 行）=====\n");
+                        for (String ln : tail) sb.append(ln).append("\n");
+                    } catch (Throwable ignored) {}
+                    try {
+                        java.io.File cf = new java.io.File(getFilesDir(), "logs/lumetro_crash.log");
+                        if (cf.isFile()) {
+                            byte[] cb = new byte[(int) Math.min(cf.length(), 65536L)];
+                            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(cf, "r");
+                            if (cf.length() > cb.length) raf.seek(cf.length() - cb.length);
+                            raf.readFully(cb); raf.close();
+                            sb.append("\n===== 应用崩溃日志（lumetro_crash.log 最近 64KB）=====\n")
+                              .append(new String(cb, "UTF-8"));
+                        }
+                    } catch (Throwable ignored) {}
+
+                    // v7.75/v7.76: 任务日志覆盖层挂起诊断（纯本地零 token）——
+                    // 导出 webPending / 持久化挂起态 / 步骤计数与 AiLogLayer/AiLogOverlay/
+                    // AiLogBridge/TaskNotice 关键状态行（v7.76 起强制落盘），
+                    // 用于定位「挂起已发但常驻入口未出现」卡在 bridge / onState / addView / 通知哪一环。
+                    try {
+                        String snap = ru.queuejw.lumetro.ai.AiConsoleClient.INSTANCE.logSnapshot();
+                        String[] parts = snap.split("\\u0001", -1);
+                        String pend = parts.length > 4 ? parts[4] : "";
+                        String saved = getSharedPreferences("ai_console", MODE_PRIVATE).getString("pending_q", "");
+                        String savedMode = getSharedPreferences("ai_console", MODE_PRIVATE).getString("pending_mode", "slot");
+                        sb.append("\n===== 任务日志覆盖层挂起诊断（本地采集·零 token）=====\n");
+                        sb.append("webPending=").append(pend.isEmpty() ? "(空)" : pend).append("\n");
+                        sb.append("pendingMode=").append(savedMode == null || savedMode.isEmpty() ? "slot" : savedMode).append("\n");
+                        sb.append("pendingPersisted=").append(saved == null || saved.isEmpty() ? "(空)" : saved).append("\n");
+                        sb.append("webStepCount=").append(ru.queuejw.lumetro.ai.AiConsoleClient.INSTANCE.webStepCount()).append("\n");
+                        // v7.78: 修复诊断盲区——ExternalLogger.primaryExternalFile() 实际写
+                        // <getExternalFilesDir(null)>/logs/lumetro_debug.log，此前导出器一直读
+                        // 根目录同名文件（少了 logs/），导致 v7.75–v7.77 的 force=true 落盘行
+                        // 从未进入反馈包，误判为「挂起未置位」。两路径都读，优先 logs/。
+                        java.io.File dbg = new java.io.File(new java.io.File(getExternalFilesDir(null), "logs"), "lumetro_debug.log");
+                        if (!dbg.isFile()) dbg = new java.io.File(getExternalFilesDir(null), "lumetro_debug.log");
+                        sb.append("diagLog=").append(dbg.getAbsolutePath()).append("\n");
+                        if (dbg.isFile()) {
+                            // v7.83: 同帧重复行去重（去掉时间戳后内容相同只保留最新一条），
+                            // 防止 AiLogOverlay 单帧高频重复把 PendingBar / nav_disambig 挤出反馈包。
+                            java.util.LinkedHashMap<String, String> hits = new java.util.LinkedHashMap<>();
+                            final int[] dup = {0};
+                            java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(dbg));
+                            String ln;
+                            while ((ln = br.readLine()) != null) {
+                                if (((ln.contains("AiLogLayer") || ln.contains("AiLogOverlay") || ln.contains("AiLogBridge")
+                                        || ln.contains("TaskNotice") || ln.contains("PendingBar"))
+                                        && (ln.contains("pending") || ln.contains("onState") || ln.contains("addView")
+                                            || ln.contains("removeView") || ln.contains("watchdog") || ln.contains("hideActive")
+                                            || ln.contains("listener fired") || ln.contains("finish edge")
+                                            || ln.contains("buildParams") || ln.contains("progress") || ln.contains("cancel")
+                                            || ln.contains("service connected")))
+                                        || ln.contains("[LiveMobile]") || ln.contains("[LMLiveBridge]")
+                                        || ln.contains("[OcrSkip]") || ln.contains("[OcrCost]")
+                                        || ln.contains("[OcrEngineInit]") || ln.contains("[A11yWake]")
+                                        || ln.contains("[A11yFirst]") || ln.contains("[A11yFallback]")
+                                        || ln.contains("[OcrStructure]")
+                                        || ln.contains("[DeviceCmd]") || ln.contains("ocr_skip batch_pair")
+                                        || ln.contains("openapp_launch_fail") || ln.contains("openapp_fail_unverified")) {
+                                    String key = ln.replaceFirst("^\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?\\s*", "");
+                                    if (hits.containsKey(key)) {
+                                        hits.remove(key);
+                                        dup[0]++;
+                                    }
+                                    hits.put(key, ln);
+                                    if (hits.size() >= 200) {
+                                        java.util.Iterator<String> it = hits.keySet().iterator();
+                                        it.next();
+                                        it.remove();
+                                    }
+                                }
+                            }
+                            br.close();
+                            sb.append("diagHits=").append(hits.size()).append(" diagDedup=").append(dup[0]).append("\n");
+                            for (String h : hits.values()) sb.append(h).append("\n");
+                        } else {
+                            sb.append("diagHits=0 (no debug log file)\n");
+                        }
+                        // v8.15: OCR 诊断独立限量文件，避免被 2MB 主日志清空冲掉
+                        try {
+                            java.io.File od = new java.io.File(new java.io.File(getExternalFilesDir(null), "logs"), "ocr_diag.log");
+                            if (od.isFile()) {
+                                java.util.List<String> tail = new java.util.ArrayList<>();
+                                java.io.BufferedReader br2 = new java.io.BufferedReader(new java.io.FileReader(od));
+                                String ln2;
+                                while ((ln2 = br2.readLine()) != null) {
+                                    tail.add(ln2);
+                                    if (tail.size() > 80) tail.remove(0);
+                                }
+                                br2.close();
+                                sb.append("===== OCR 局部识别诊断（独立文件·最近 ").append(tail.size()).append(" 行）=====\n");
+                                for (String t : tail) sb.append(t).append("\n");
+                            }
+                        } catch (Throwable ignored2) {}
+                        // v8.17: Flow* 诊断独立限量文件（与 codexweb.log 同目录），
+                        // 避免被 conn_ledger 冲出 200 行白名单台账。
+                        try {
+                            java.io.File fd = new java.io.File(getFilesDir(), "home/flow_diag.log");
+                            if (fd.isFile()) {
+                                java.util.List<String> tail = new java.util.ArrayList<>();
+                                java.io.BufferedReader br3 = new java.io.BufferedReader(new java.io.FileReader(fd));
+                                String ln3;
+                                while ((ln3 = br3.readLine()) != null) {
+                                    tail.add(ln3);
+                                    if (tail.size() > 80) tail.remove(0);
+                                }
+                                br3.close();
+                                sb.append("===== 流程期待匹配诊断（独立文件·最近 ").append(tail.size()).append(" 行）=====\n");
+                                for (String t : tail) sb.append(t).append("\n");
+                            }
+                        } catch (Throwable ignored3) {}
+                    } catch (Throwable ignored) {}
+
                     File dir = new File(getFilesDir(), "exports");
                     if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdir exports failed");
                     File[] old = dir.listFiles((d, n) -> n != null && n.startsWith("debug-") && n.endsWith(".txt"));
@@ -4253,9 +4479,12 @@ public class WebConsoleActivity extends Activity {
                     startActivity(Intent.createChooser(send, "导出调试反馈"));
                     shareDone(true, "已导出调试包（" + (f.length() / 1024) + " KB）");
                     appendLog("exportDebugLog " + name + " " + f.length() + "B");
-                } catch (Exception e) {
-                    shareDone(false, "导出失败：" + safeMsg(e));
-                    appendLog("exportDebugLog failed: " + safeMsg(e));
+                } catch (Throwable t) {
+                    // v7.63: Error(如 OOM)也要转成可见失败提示，不让导出直接崩进程。
+                    try {
+                        shareDone(false, "导出失败：" + safeMsg(t));
+                        appendLog("exportDebugLog failed: " + safeMsg(t));
+                    } catch (Throwable ignored) {}
                 } finally {
                     if (out != null) try { out.close(); } catch (IOException ignored) {}
                 }
@@ -4263,11 +4492,21 @@ public class WebConsoleActivity extends Activity {
         }
 
         private void shareDone(boolean ok, String msg) {
-            web.evaluateJavascript("window.__cxShareResult && window.__cxShareResult("
-                    + ok + "," + JSONObject.quote(msg) + ")", null);
+            // v7.64: 崩溃日志坐实 exportDebugLog/shareText 的 ui.post 回调里
+            // web 可能为 null（槽切换/销毁），web.evaluateJavascript 直接 NPE 崩主线程。
+            // 判空并兜底吞异常，根治所有分享/导出结果回调。
+            try {
+                WebView w = web;
+                if (w == null) {
+                    appendLog("shareDone skipped (web=null): " + msg);
+                    return;
+                }
+                w.evaluateJavascript("window.__cxShareResult && window.__cxShareResult("
+                        + ok + "," + JSONObject.quote(msg) + ")", null);
+            } catch (Throwable ignored) {}
         }
 
-        private String safeMsg(Exception e) {
+        private String safeMsg(Throwable e) {
             String m = e.getMessage();
             return (m == null || m.isEmpty()) ? e.toString() : m;
         }

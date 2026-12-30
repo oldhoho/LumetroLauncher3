@@ -12,6 +12,38 @@ import kotlinx.coroutines.withContext
 
 data class ScreenContentNode(val bound: Rect, val content: String?)
 
+/** v7.84: 结构化节点注册表项——供 tap_node 做身份校验后精确点击。 */
+data class NodeEntry(
+    val id: Int,
+    val label: String,
+    val cls: String,
+    val bounds: Rect,
+    val focused: Boolean = false,
+    val editable: Boolean = false,
+    val checked: Boolean = false,
+    val clickable: Boolean = true,
+    val pkg: String = "",
+    val ts: Long = 0L,
+    val actions: String = "",
+)
+
+/** v7.84: 最近一次【可交互控件·节点清单】的快照（纯本地，零 token）。 */
+@Volatile
+var lastNodeRegistry: List<NodeEntry> = emptyList()
+
+@Volatile
+var lastNodeRegistryPkg: String = ""
+
+@Volatile
+var lastNodeRegistryAt: Long = 0L
+
+/** 按节点 ID 取当前有效节点；前台包变化或超过 20s 判陈旧，不得点击。 */
+fun resolveNodeEntry(id: Int, currentPkg: String = ""): NodeEntry? {
+    if (id < 1 || System.currentTimeMillis() - lastNodeRegistryAt > 20_000L) return null
+    if (currentPkg.isNotBlank() && lastNodeRegistryPkg.isNotBlank() && currentPkg != lastNodeRegistryPkg) return null
+    return lastNodeRegistry.firstOrNull { it.id == id }
+}
+
 internal class AccessibilityNodeSnapshot(val info: AccessibilityNodeInfo, val parentIndex: Int?) {
     val bounds = Rect()
     var text: String? = null
@@ -213,7 +245,14 @@ fun ManagedBitmap.cropByRect(rect: Rect): ManagedBitmap? =
  *   - 可滚动区域(NumberPicker) @600,900 (Scrollable)
  * 无控件返回空串。带标签控件优先占位，滚动容器用剩余名额补齐。
  */
-suspend fun collectClickableHints(service: AccessibilityService, limit: Int = 24): String =
+private data class _HintItem(
+    val label: String, val cls: String, val bounds: Rect,
+    val focused: Boolean, val editable: Boolean, val checked: Boolean,
+    val clickable: Boolean,
+    val actions: String = "",
+)
+
+suspend fun collectClickableHints(service: AccessibilityService, limit: Int = 60): String =
     withAccessibilityNodes(service, readText = true, nodeLimit = 600, depthLimit = 32) { nodes ->
         // v6.6.2: 分两个桶——带标签的可交互控件优先，合成标签的可滚动容器次之。
         // 旧逻辑 `label ?: continue` 把无标签的 scrollable 容器（RecyclerView/ScrollView/
@@ -262,15 +301,15 @@ suspend fun collectClickableHints(service: AccessibilityService, limit: Int = 24
             return false
         }
 
-        val clickableLines = LinkedHashSet<String>()
-        // v6.15: key=中心坐标去重, value=(bounds, 是否处于输入行右侧)。
+        // v7.84: 结构化节点清单 + 稳定 N<id>，供模型用 tap_node 精确点击；
+        // 本地保留注册表做身份校验（label/class/bounds/前台包/时效），不进模型前缀。
+        val labeled = LinkedHashMap<String, _HintItem>()
         val iconItems = LinkedHashMap<String, Pair<android.graphics.Rect, Boolean>>()
-        val scrollLines = LinkedHashSet<String>()
+        val scrollLines = LinkedHashMap<String, _HintItem>()
         for (n in nodes) {
             if (!n.readable) continue
             val info = n.info
             val cls = info.className?.toString()?.substringAfterLast('.') ?: "View"
-            // 类名兜底：部分 ROM 的滚轮/列表不置 isScrollable 标志，靠类名补判。
             val isScroll = info.isScrollable || listOf(
                 "NumberPicker", "RecyclerView", "ScrollView", "ListView",
                 "ViewPager", "Wheel", "Picker"
@@ -289,55 +328,162 @@ suspend fun collectClickableHints(service: AccessibilityService, limit: Int = 24
                 cls.contains("Switch", true) -> "Switch"
                 else -> cls
             }
+            val editable = cls.contains("EditText", true) || info.isEditable
+            val focused = info.isFocused
+            val checked = info.isChecked
+            // v8.09 A3: 移植 a13n-go 节点 actions 语义（tap/type/forward/backward），
+            // 仅追加到每轮 user 观察段，不动 system 前缀/五符号/缓存前缀。
+            val acts = ArrayList<String>(4)
+            for (a in info.actionList) when (a.id) {
+                AccessibilityNodeInfo.ACTION_CLICK -> acts.add("tap")
+                AccessibilityNodeInfo.ACTION_SET_TEXT -> acts.add("type")
+                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> acts.add("forward")
+                AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> acts.add("backward")
+            }
+            val item = _HintItem(
+                explicitLabel?.replace('\n', ' ').orEmpty(), kind, n.bounds,
+                focused, editable, checked, info.isClickable, acts.joinToString(","))
             if (explicitLabel != null && explicitLabel.length <= 40) {
-                if (clickableLines.size < limit) {
-                    clickableLines.add("- ${explicitLabel.replace('\n', ' ')} " +
-                            "@${n.bounds.centerX()},${n.bounds.centerY()} ($kind)")
+                if (labeled.size < limit) {
+                    labeled["${item.label}\u0001${n.bounds.centerX()},${n.bounds.centerY()}"] = item
                 }
             } else if (isScroll) {
-                // 无标签但可滚动：合成标签，让 (Scrollable) 真正进入 AI 视野。
-                // 类名+中心坐标去重，避免同一区域多个嵌套容器刷屏。
-                scrollLines.add("- 可滚动区域($cls) " +
-                        "@${n.bounds.centerX()},${n.bounds.centerY()} (Scrollable)")
+                val l = "可滚动区域($cls)"
+                scrollLines["$l\u0001${n.bounds.centerX()},${n.bounds.centerY()}"] =
+                    item.copy(label = l, cls = "Scrollable")
             } else if (info.isClickable && !inIme(n.bounds) &&
                     (accessibilityImageClass(info.className) || cls.contains("Button", true))) {
-                // v6.15: 无文字图标按钮——记录几何 + 输入行右侧标志，稍后统一赋角色。
                 val b = n.bounds
                 iconItems["${b.centerX()},${b.centerY()}"] = Pair(b, inputRowRight(b))
             }
-            // 其余无标签且不可交互/非图标 → 对 AI 无意义，跳过。
         }
-        val result = ArrayList<String>(limit)
-        result.addAll(clickableLines)
-        // 输入行右侧图标按 x 降序：最靠右者通常是发送键，给出明确角色标签。
+        val ordered = ArrayList<_HintItem>(limit)
+        ordered.addAll(labeled.values)
         val rowIcons = iconItems.values.filter { it.second }.sortedByDescending { it.first.centerX() }
         val sendKeyKey = rowIcons.firstOrNull()?.let { "${it.first.centerX()},${it.first.centerY()}" }
         var iconAdded = 0
-        // 疑似发送键优先展示（最关键的角色），随后其它图标，配额仍为 4、排在滚动容器前。
-        if (sendKeyKey != null && result.size < limit && iconAdded < 4) {
+        if (sendKeyKey != null && ordered.size < limit && iconAdded < 4) {
             val send = iconItems.getValue(sendKeyKey).first
-            result.add("- （疑似发送键·输入行最右，发消息优先 tap 它）" +
-                    "@${send.centerX()},${send.centerY()} (IconButton)")
+            ordered.add(_HintItem("（疑似发送键·输入行最右）", "IconButton", send,
+                false, false, false, true, "tap"))
             iconAdded++
         }
         for ((key, pair) in iconItems) {
-            if (result.size >= limit || iconAdded >= 4) break
+            if (ordered.size >= limit || iconAdded >= 4) break
             if (key == sendKeyKey) continue
-            val b = pair.first
-            val tag = if (pair.second) "输入区右侧图标（发送/附件/表情等）" else "无文字图标按钮"
-            result.add("- （$tag）@${b.centerX()},${b.centerY()} (IconButton)")
+            // v8.39 P2-9: 无文字图标按位置补语义，避免模型把清除/返回/更多当提交键
+            // （反馈包 19:03 拼多多 @559,189 清除图标被当搜索键点，清空输入后重输一轮）。
+            val tag = if (pair.second) "（输入区右侧图标·清除/语音/更多）"
+                      else "（无文字图标按钮·可能清除/返回/更多，勿盲点）"
+            ordered.add(_HintItem(tag, "IconButton", pair.first, false, false, false, true, "tap"))
             iconAdded++
         }
-        for (line in scrollLines) {
-            if (result.size >= limit) break
-            result.add(line)
+        for (item in scrollLines.values) {
+            if (ordered.size >= limit) break
+            ordered.add(item)
         }
-        if (result.isEmpty()) "" else
-            buildString {
-                append("【可交互控件】（可点击/可勾选/可滚动）\n")
-                result.forEach { append(it).append('\n') }
-            }.trim()
+        val selected = ordered.take(limit)
+        val pkg = runCatching { service.rootInActiveWindow?.packageName?.toString() ?: "" }
+            .getOrDefault("")
+        val now = System.currentTimeMillis()
+        val entries = selected.mapIndexed { i, it ->
+            NodeEntry(i + 1, it.label, it.cls, it.bounds, it.focused, it.editable,
+                it.checked, it.clickable, pkg, now, it.actions)
+        }
+        lastNodeRegistry = entries
+        lastNodeRegistryPkg = pkg
+        lastNodeRegistryAt = now
+        if (entries.isEmpty()) "" else buildString {
+            append("【可交互控件·节点清单】（N1..N${entries.size}；点节点用 tap_node N<id>，也可用 tap_text/tap 坐标）\n")
+            entries.forEach { e ->
+                val flags = ArrayList<String>(3)
+                if (e.editable) flags.add("editable")
+                if (e.focused) flags.add("focused")
+                if (e.checked) flags.add("checked")
+                val kind = if (flags.isEmpty()) e.cls else e.cls + "," + flags.joinToString(",")
+                val actTag = if (e.actions.isNotEmpty()) ",actions=${e.actions}" else ""
+                append("- N${e.id} ${e.label} @${e.bounds.centerX()},${e.bounds.centerY()} ($kind$actTag)\n")
+            }
+        }.trim()
     }
+
+/**
+ * v8.13 A 档：整屏 a11y 原生文本快照，供主线 observe 优先于 PaddleOCR 使用。
+ * 只取节点原生 text（不取合成描述），过滤输入法、自身控制槽、状态栏与底部浮层，
+ * 按层次去冗余并按阅读顺序输出，坐标与 getBoundsInScreen / OCR 正文同源（左上角锚点）。
+ */
+data class A11yScreenSnapshot(
+    val lines: List<ScreenContentNode>,
+    val width: Int,
+    val height: Int,
+    val rawCount: Int,
+)
+
+suspend fun collectA11yScreenText(
+    service: AccessibilityService,
+    limit: Int = 100,
+): A11yScreenSnapshot = withAccessibilityNodes(
+    service, readText = true, nodeLimit = 600, depthLimit = 32
+) { nodes ->
+    val dm = service.resources.displayMetrics
+    val w = dm.widthPixels
+    val h = dm.heightPixels
+    val imeBounds: List<android.graphics.Rect> = runCatching {
+        val region = android.graphics.Region()
+        service.windows?.filter {
+            it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+        }?.mapNotNull { win ->
+            runCatching {
+                win.getRegionInScreen(region)
+                region.bounds
+            }.getOrNull()?.takeIf { !it.isEmpty }
+        } ?: emptyList()
+    }.getOrDefault(emptyList())
+    fun inIme(r: android.graphics.Rect): Boolean =
+        imeBounds.any { it.contains(r.centerX(), r.centerY()) }
+
+    val selfPkg = runCatching { service.packageName }.getOrDefault("")
+    val topCutoff = h * 0.035f
+    val bottomCutoff = h * 0.93f
+    val candidates = ArrayList<Pair<String, android.graphics.Rect>>()
+    for (n in nodes) {
+        if (!n.readable) continue
+        val info = n.info
+        val pkg = runCatching { info.packageName?.toString() ?: "" }.getOrDefault("")
+        if (selfPkg.isNotEmpty() && pkg == selfPkg) continue
+        if (inIme(n.bounds)) continue
+        val cy = n.bounds.centerY()
+        if (cy < topCutoff || cy > bottomCutoff) continue
+        val raw = n.nativeText?.toString()?.trim()
+            ?.replace('\n', ' ')?.replace('\r', ' ') ?: continue
+        if (raw.isEmpty() || raw.length > 120) continue
+        // 纯标点/单个数字对 AI 决策无价值，且会虚增行数。
+        if (raw.length <= 2 && !raw.any { it in '\u4e00'..'\u9fff' || it.isLetterOrDigit() }) continue
+        // 坐标体系一致性兜底：a11y 边界明显超出 displayMetrics 时交回 OCR。
+        if (n.bounds.left < -4 || n.bounds.top < -4 ||
+            n.bounds.right > w * 1.4f || n.bounds.bottom > h * 1.4f) continue
+        candidates.add(raw to android.graphics.Rect(n.bounds))
+    }
+    // 层次去重：父容器常把子 TextView 文本再播报一遍，面积大的外层若包含已保留
+    // 内层文本与边界则丢弃外层，避免 AI 看到重复行、也避免 tap_text 点到父容器中心。
+    val kept = ArrayList<Pair<String, android.graphics.Rect>>()
+    for ((s, r) in candidates.sortedByDescending {
+        it.second.width().toLong() * it.second.height().toLong()
+    }) {
+        val redundant = kept.any { (ks, kr) ->
+            r.contains(kr) && (s == ks || s.contains(ks) && kr.width() <= r.width() * 1.15f)
+        }
+        if (!redundant) kept.add(s to r)
+    }
+    val sorted = kept.sortedWith(
+        compareBy<Pair<String, android.graphics.Rect>> { it.second.top / 24 }
+            .thenBy { it.second.left }
+    )
+    A11yScreenSnapshot(
+        sorted.take(limit).map { (s, r) -> ScreenContentNode(r, s) },
+        w, h, candidates.size
+    )
+}
 
 /**
  * v6.6: 按标签精确/包含匹配找【可点击】无障碍节点，返回其屏幕坐标(x,y)。

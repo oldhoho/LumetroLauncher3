@@ -45,6 +45,15 @@ public class BackendService extends Service {
     private static final StringBuilder tail = new StringBuilder();
     private PowerManager.WakeLock wake;
     private static volatile DevicePump devicePump;
+
+    /**
+     * v8.02: 供 LiveMobileBridge 复用同一 per-boot launch key（X-CX-Key）。
+     * 后端 route() 对所有 /api/ 请求强制鉴权，独立轮询桥必须带同一凭证。
+     */
+    public static String deviceLaunchKey() {
+        DevicePump p = devicePump;
+        return p == null ? "" : p.key();
+    }
     // Android may reclaim the service at any time. Track whether the *user*
     // asked to stop so the supervisor can restart after an OS kill but stays
     // quiet after an explicit stop from the console.
@@ -771,6 +780,10 @@ public class BackendService extends Service {
         private DevicePump(android.content.Context ctx, String key) {
             this.ctx = ctx.getApplicationContext();
             this.key = key == null ? "" : key;
+        }
+
+        private String key() {
+            return key;
         }
 
         static synchronized void start(android.content.Context ctx, String key) {

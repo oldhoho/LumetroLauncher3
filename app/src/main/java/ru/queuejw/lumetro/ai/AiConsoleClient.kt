@@ -156,6 +156,10 @@ object AiConsoleClient {
     /** 当前任务正在运行时，用户再次点发送属重复提交，直接忽略 */
     @Volatile
     private var submitInFlight = false
+
+    /** v7.84: 单槽输入排队——运行中来自内联条的新指令不丢弃，结束后自动续发 */
+    @Volatile
+    private var queuedTask: String? = null
     private var appContext: Context? = null
 
     /** 保存的完整凭证 URL（含 ?cxkey=...），回显到输入框用 */
@@ -201,6 +205,10 @@ object AiConsoleClient {
 
     /** 本次任务是否收到过 error 事件；防止随后的 end 把错误态覆盖成空闲 */
     private var hadError = false
+
+    /** v7.58: 审核命中后记录的归档原因，finishFromResult 归档时优先使用并清空 */
+    @Volatile
+    private var guardReason = ""
 
     @Volatile
     var running = false
@@ -1405,9 +1413,20 @@ object AiConsoleClient {
         }
         // 网页端：只有附件时用短占位文，后端会再加附件头
         val wireText = text.ifBlank { "请处理附件：" + attachmentSummary() }
-        // 任务还在跑时重复点发送：直接忽略，避免堆积成一堆 turn
+        // v7.84: 任务还在跑时不再直接吞掉内联条回答，单槽排队，结束后自动续发。
+        // force=true 表示来自任务内联条/明确续发；普通重复点发送仍按旧逻辑忽略。
         if (running || submitInFlight) {
-            onResult(false, "上一条还在处理中，请稍候")
+            if (force) {
+                queuedTask = wireText
+                try {
+                    ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                        "AiConsoleClient", "sendTask queued len=${wireText.length} q=${wireText.take(40)}",
+                        force = true)
+                } catch (_: Throwable) {}
+                onResult(false, "上一条还在处理，已排队，结束后自动继续")
+            } else {
+                onResult(false, "上一条还在处理中，请稍候")
+            }
             return
         }
         // 同一会话 + 同一文本在去重窗口内已提交过：视为误触/重试风暴，拒绝。
@@ -1492,6 +1511,8 @@ object AiConsoleClient {
             submitInFlight = false
             running = true
             hadError = false
+            guardReason = ""
+            TaskCapabilityGuard.reset()
             resetUsage()
             statusText = "AI 运行中"
             step = "任务已提交"
@@ -1531,6 +1552,23 @@ object AiConsoleClient {
         }
         syncSignatureFromLocal()
         notifyListeners()
+        drainQueuedTask()
+    }
+
+    /** v7.84: 任务收尾后自动续发单槽排队指令（零 token，纯本地）。 */
+    private fun drainQueuedTask() {
+        val q = queuedTask ?: return
+        queuedTask = null
+        if (q.isBlank() || running || submitInFlight) return
+        scope.launch {
+            delay(250L)
+            sendTask(q, true) { ok, _ ->
+                try {
+                    ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                        "AiConsoleClient", "queued sendTask ok=$ok", force = true)
+                } catch (_: Throwable) {}
+            }
+        }
     }
 
     /**
@@ -1965,6 +2003,9 @@ object AiConsoleClient {
         api("POST", "/api/chat/stop", JSONObject().put("job", job).toString()) {
             running = false
             statusText = "已停止"
+            synchronized(webLogLock) { webPending = "" }
+            clearPendingPersisted()
+            appContext?.let { ru.queuejw.lumetro.components.core.ai.TaskProgressNotice.cancel(it) }
             notifyListeners()
             cb?.invoke(true, "已停止")
         }
@@ -2072,8 +2113,37 @@ object AiConsoleClient {
             Log.d(TAG, "drop stale SSE event '$name' from job=$streamJobId active=$activeJob")
             return
         }
+        // v7.58 审核：只审 AI 产出字段，命中能力边界/空转即停任务、原话顶部 Toast 反馈、
+        // 并以「能力边界/空转早停」归档。纯本地零 token、不改 system 前缀/缓存。
+        if (running) {
+            val hit = TaskCapabilityGuard.observe(name, d)
+            if (hit != null) {
+                val tag = if (hit.kind == TaskCapabilityGuard.Kind.CAPABILITY) "能力边界" else "空转早停"
+                guardReason = hit.reason
+                appendProcess("【审核·$tag】${hit.reason}")
+                Log.i(TAG, "guard hit kind=$tag reason=${hit.reason}")
+                appContext?.let {
+                    runCatching {
+                        ru.queuejw.lumetro.utils.FloatToast.show(it, hit.reason, android.widget.Toast.LENGTH_LONG)
+                    }
+                }
+                stopJob()
+                // stop 请求偶发无响应时本地兜底收尾，避免界面一直转
+                scope.launch {
+                    delay(1500L)
+                    if (running) finishFromResult(org.json.JSONObject().put("exit", 1).put("stopped", true))
+                }
+                return
+            }
+        }
         when (name) {
-            "start" -> step = "任务已启动"
+            "start" -> {
+                step = "任务已启动"
+                // v7.77: 原生链路新任务开始，与 WebView 桥同口径清挂起态与持续通知。
+                synchronized(webLogLock) { webPending = ""; webStepCount = 0 }
+                clearPendingPersisted()
+                appContext?.let { ru.queuejw.lumetro.components.core.ai.TaskProgressNotice.cancel(it) }
+            }
             // v6.70: device.html handleEvent 有 plan/step 的详细渲染，原生此前直接丢弃，
             // 导致本地搜索对话区看不到任何设备动作。这里补齐——结构化写入 process，
             // 格式对齐网页端（✓✗ / 步骤 i/total / 发出 / 收到），零 token、不碰后端。
@@ -2102,6 +2172,47 @@ object AiConsoleClient {
                 val mark = if (ok) "✓" else "✗"
                 val act = d.optString("action")
                 val arg = d.optString("arg")
+                // v7.77: 原生 AI 对话窗（NativeAiChatWindow → sendTask → dispatchEvent）此前
+                // 完全不识别 agent_pending_user，导致这一路提交的任务挂起后底部任务图层
+                // 0.5s 收起、通知栏无提示。与 WebView CXNative.aiLog 桥同口径置位 +
+                // 持久化 + 持续通知 + 强制落盘诊断，两条入口彻底对齐。
+                // v7.80: 明确结束指令 → 零 token 关闭持续会话，收起内联问答条与持续通知。
+                if (act == "agent_session_end" || d.optString("mode") == "end") {
+                    clearPending()
+                    appendProcess("$mark $label")
+                    try {
+                        ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                            "AiLogBridge", "session end hit act=$act", force = true)
+                    } catch (_: Throwable) {}
+                    return
+                }
+                if (act == "agent_pending_user" || act == "agent_await_next" ||
+                    label.contains("等待你的下一步指令") ||
+                    label.contains("⏓ 等你补充") || d.optBoolean("pending")) {
+                    val q = d.optString("out").ifBlank { d.optString("arg") }.ifBlank {
+                        "请告诉我要搜什么具体内容，或回复「随便」由我选。"
+                    }
+                    val mode = if (act == "agent_await_next" || d.optString("mode") == "followup" ||
+                                   q.startsWith("✅")) "followup" else "slot"
+                    val pend = synchronized(webLogLock) {
+                        if (webPending.isBlank()) webPending = q
+                        pendingMode = mode
+                        webStep = "等待你的下一步指令"
+                        webPending
+                    }
+                    persistPending(pend, mode)
+                    appendProcess("$mark $label")
+                    appendProcess("【收到·成功】$pend")
+                    try {
+                        ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                            "AiLogBridge", "native pending hit mode=$mode act=$act q=${pend.take(60)}", force = true)
+                    } catch (_: Throwable) {}
+                    appContext?.let {
+                        ru.queuejw.lumetro.components.core.ai.TaskProgressNotice.showPending(it, pend, pendingPrefix(), mode)
+                    }
+                    notifyListeners()
+                    return
+                }
                 // v6.71: 后端 rawTotal 是 MAX_STEPS=16 的防跑飞上限、rawI 是 think/decide/observe/do
                 // 全算的全局递增序号，都不是真实步数。日志里不再展示误导性的 "i/16"，
                 // 只标明这是第几个事件；真实动作数由下方白名单采集后单独显示。
@@ -2126,6 +2237,12 @@ object AiConsoleClient {
                     )[real]
                     if (cn != null) {
                         currentTaskStepCount++
+                        // v7.77: 原生链路真实动作步同步到底部图层 #N 与持续通知进度。
+                        webStepCount = currentTaskStepCount
+                        appContext?.let {
+                            ru.queuejw.lumetro.components.core.ai.TaskProgressNotice.showProgress(
+                                it, "步骤 $currentTaskStepCount · $cn", arg.take(120))
+                        }
                         val stepObj = org.json.JSONObject()
                         stepObj.put("action", real)
                         stepObj.put("arg", arg)
@@ -2437,12 +2554,17 @@ object AiConsoleClient {
             failedByResult -> "运行结束（退出码 $exit）"
             else -> "AI 空闲"
         }
+        if (guardReason.isNotBlank()) statusText = guardReason.substringBefore("：").take(24)
         if (err.isNotBlank()) {
             appendLog("[结束] " + err.take(500))
             // 有些错误只在 end 的 error 字段里给（未单独发 error 事件），对话里也要有反馈
             appendErrorBubble(err.take(500))
         }
         step = ""
+        // v7.77: 挂起态不随 end 撤销；仅非挂起时取消 a13n-go 风格持续通知。
+        if (webPending.isBlank()) {
+            appContext?.let { ru.queuejw.lumetro.components.core.ai.TaskProgressNotice.cancel(it) }
+        }
         // 本地流已完整播报，标记为已同步，轮询不会再重建消息列表
         syncSignatureFromLocal()
         // 自动朗读的唯一触发点。关键：后端把 end 写进可重放事件列表，SSE 重连会再收到
@@ -2462,6 +2584,7 @@ object AiConsoleClient {
             }
         }
         notifyListeners()
+        drainQueuedTask()
         // v6.71: 本地搜索发的任务（无 WebView bridge）在这里原生归档——
         // 成功进 TaskReplayStore、失败进 FailedTaskStore，与 device.html 的 archiveAutoTask 等价。
         // 纯本地零 token，不碰后端红线。
@@ -2485,6 +2608,7 @@ object AiConsoleClient {
     private var lastArchivedSeq = -1
     private fun archiveLocalTaskIfNeeded(exit: Int, stopped: Boolean, err: String, stepCount: Int, stepsJson: String) {
         val ctx = appContext ?: return
+        val reasonOverride = guardReason.also { guardReason = "" }
         val seq = currentTaskSeq
         if (seq <= 0 || seq == lastArchivedSeq) return
         // 只有本地搜索发起的（用 sendDeviceCommand 走的 device 模式）才需要归档；
@@ -2516,7 +2640,7 @@ object AiConsoleClient {
                 ru.queuejw.lumetro.web.TaskReplayStore.getInstance(ctx).add(title, turns.toString(), finalSteps)
                 Log.i(TAG, "archiveLocalTask ok seq=$seq title=$title steps=$stepCount")
             } else {
-                val reason = err.ifBlank { statusText }
+                val reason = reasonOverride.ifBlank { err.ifBlank { statusText } }
                 ru.queuejw.lumetro.web.FailedTaskStore.getInstance(ctx).add(title, turns.toString(), finalSteps, reason)
                 Log.i(TAG, "archiveLocalTask failed seq=$seq reason=$reason")
             }
@@ -2629,6 +2753,10 @@ object AiConsoleClient {
     private var webRunning = false
     @Volatile
     private var webStep = ""
+    /** v7.76: 底部任务图层/持续通知的步骤计数（本地进度展示，零 token）。 */
+    @Volatile
+    private var webStepCount = 0
+    fun webStepCount(): Int = webStepCount
     @Volatile
     private var webJobId = ""          // v164: WebView 当前任务的 job id（前端电流推送）
     // v6.6.3: 急停闩锁。root cause——点击急停后前端 doStop() 关 SSE 但不再推 end
@@ -2640,6 +2768,12 @@ object AiConsoleClient {
     private var webStopLatch = false
     private val webLogLock = Any()
     private val webLog = StringBuilder()
+    /** v7.73: 等待用户补充下一步指令的提问（非空时任务日志覆盖层常驻不自动收起）。 */
+    @Volatile
+    private var webPending = ""
+    /** v7.80: 挂起模式 slot=缺槽位补充原目标；followup=任务完成后等待下一步指令。 */
+    @Volatile
+    private var pendingMode = "slot"
 
     // v6.1.2: 手机控制任务草稿——发送时前端经桥把 {title,turns,steps} 存这里。
     // 紧急刹车走 native stopWebJob（前端 case "end" 收不到）时，用它写失败记录，
@@ -2719,8 +2853,41 @@ object AiConsoleClient {
             if (webStopLatch && phase != "start") return
             if (phase == "start") webStopLatch = false
             when (phase) {
-                "start" -> { webLog.setLength(0); webRunning = true; webStep = "" }
+                "start" -> { webLog.setLength(0); webRunning = true; webStep = ""; webStepCount = 0; webPending = ""; clearPendingPersisted() }
                 "end", "error" -> { webRunning = false }
+            }
+            if (phase == "step") webStepCount++
+            // v7.73/v7.75: 后端发出的 agent_pending_user step → 浮层常驻等待用户补充。
+            // end 事件不清 webPending，否则挂起态会随 "end" 立刻消失。
+            // v7.75 双保险：step 之外，后端挂起 message 带「⏓ 等你补充」独特前缀，
+            // 即使 step 帧被前端去重/闩锁漏掉也能兜底置位；已有 pending 时不被覆盖，
+            // 保持纯问题文案（不带"任务已暂停"说明行）。普通对话回复不含此锚点，零误触。
+            // v7.80: 会话结束与「已完成·还需要做什么」等待态与原生链路同口径。
+            val endHit = detail.contains("agent_session_end")
+            if (endHit) {
+                webPending = ""
+                pendingMode = "slot"
+                clearPendingPersisted()
+            }
+            val pendHit = !endHit && (label.contains("等待你的下一步指令") ||
+                        detail.contains("agent_pending_user") ||
+                        detail.contains("agent_await_next") ||
+                        detail.contains("⏓ 等你补充"))
+            if (pendHit) {
+                val _mode = if (detail.contains("agent_await_next") ||
+                                detail.contains("\"mode\":\"followup\"") ||
+                                detail.contains("还需要做什么")) "followup" else "slot"
+                if (webPending.isBlank()) {
+                    webPending = detail.ifBlank { "请告诉我要搜什么具体内容，或回复「随便」由我选。" }
+                }
+                pendingMode = _mode
+                webStep = "等待你的下一步指令"
+                // v7.76: 挂起态持久化 + 强制落盘诊断，避免无障碍浮层被收后无从恢复/排查。
+                persistPending(webPending, _mode)
+                try {
+                    ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                        "AiLogBridge", "pending hit mode=$_mode phase=$phase label=$label webPending=${webPending.take(60)}", force = true)
+                } catch (_: Throwable) {}
             }
             if (label.isNotBlank()) webStep = flatLog(label).take(40)
             // v162: 每行="步骤 → 输出"，单行的规整日志；源头抹平换行/emoji，
@@ -2750,6 +2917,26 @@ object AiConsoleClient {
             }
         }
         notifyListeners()
+        // v7.76: 移植 a13n-go 的持续通知——独立于无障碍悬浮窗的进度/挂起通道。
+        // 挂起时发「❓ 等你补充」常驻通知，运行中以 setOnlyAlertOnce 更新步骤进度，
+        // 只在真正结束（且非挂起）时取消；纯本地零 token。
+        try {
+            val ctx = appContext
+            if (ctx != null) {
+                val (pend, pmode) = synchronized(webLogLock) { webPending to pendingMode }
+                if (pend.isNotBlank()) {
+                    ru.queuejw.lumetro.components.core.ai.TaskProgressNotice.showPending(ctx, pend, pendingPrefix(), pmode)
+                } else if (phase == "end" || phase == "error") {
+                    ru.queuejw.lumetro.components.core.ai.TaskProgressNotice.cancel(ctx)
+                } else if (phase == "step" || phase == "message") {
+                    val (st, tail) = synchronized(webLogLock) {
+                        webStep to webLog.toString().trimEnd().split("\n").takeLast(2).joinToString(" · ")
+                    }
+                    ru.queuejw.lumetro.components.core.ai.TaskProgressNotice.showProgress(
+                        ctx, st.ifBlank { "执行中" }, tail)
+                }
+            }
+        } catch (_: Throwable) {}
     }
 
     /**
@@ -2766,9 +2953,13 @@ object AiConsoleClient {
                 webRunning = true
                 webLog.setLength(0)
                 webStep = ""
+                webStepCount = 0
+                webPending = ""
+                clearPendingPersisted()
             }
         }
         notifyListeners()
+        appContext?.let { ru.queuejw.lumetro.components.core.ai.TaskProgressNotice.cancel(it) }
     }
 
     /**
@@ -2782,10 +2973,13 @@ object AiConsoleClient {
         synchronized(webLogLock) {
             webStopLatch = true
             webRunning = false
+            webPending = ""
             webStep = "用户已停止"
             webLog.append("⛔ 用户急停 · 任务判失败\n")
             if (webLog.length > 4000) webLog.delete(0, webLog.length - 4000)
+            clearPendingPersisted()
         }
+        appContext?.let { ru.queuejw.lumetro.components.core.ai.TaskProgressNotice.cancel(it) }
         // 归档交给既有链路：有 WebView 时前端 doStop() 的 archiveFailedRecord
         // 会写失败记录并清草稿；无 WebView 时 emergencyStop fallback 的
         // stopWebJob 会调 archiveFailDraftNative。这里不再归档，避免重复两条。
@@ -2817,6 +3011,144 @@ object AiConsoleClient {
         notifyListeners()
     }
 
+    /** v7.73/v7.76: 用户已点浮层/通知去回复，清掉挂起态与持久化状态，避免常驻入口再次弹出。 */
+    fun clearPending() {
+        synchronized(webLogLock) { webPending = ""; pendingMode = "slot" }
+        clearPendingPersisted()
+        appContext?.let { ru.queuejw.lumetro.components.core.ai.TaskProgressNotice.cancel(it) }
+        notifyListeners()
+    }
+
+    /** v7.75: 供日志浮层瞬态收起入口判断——挂起态下常驻入口不得被误杀。 */
+    fun isPending(): Boolean = synchronized(webLogLock) { webPending.isNotBlank() }
+
+    /** v7.78: 供顶层挂起常驻条看门狗读取当前提问。 */
+    fun pendingQuestion(): String = synchronized(webLogLock) { webPending }
+
+    /** v7.80: 当前挂起模式 slot / followup。 */
+    fun pendingMode(): String = synchronized(webLogLock) { pendingMode }
+
+    /** v7.80: 内联条提交前校验——运行中被拒时保留条与输入，不吞用户指令。 */
+    fun canSubmit(): Boolean = !running && !submitInFlight
+
+    /** v7.80: 发送未被后端接受时恢复挂起态，重挂内联问答条，绝不吞用户回答。 */
+    fun restorePendingForRetry(q: String, mode: String = "slot") {
+        synchronized(webLogLock) {
+            if (webPending.isBlank()) { webPending = q; pendingMode = mode }
+        }
+        val ctx = appContext ?: return
+        try {
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString("pending_q", q)
+                .putString("pending_mode", mode)
+                .putLong("pending_ts", System.currentTimeMillis())
+                .apply()
+        } catch (_: Throwable) {}
+        ru.queuejw.lumetro.components.core.ai.PendingStickyBar.show(ctx, q, mode)
+    }
+
+    /** v7.80: 用户点「结束」按钮，明确关闭持续会话（零 token、不跳窗、不杀进程）。 */
+    fun endSession() {
+        try {
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "PendingBar", "session end button clicked", force = true)
+        } catch (_: Throwable) {}
+        clearPending()
+        appContext?.let { ctx ->
+            try {
+                ru.queuejw.lumetro.utils.FloatToast.show(ctx, "会话已结束", android.widget.Toast.LENGTH_SHORT)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    /** v7.78: 顶层挂起条因权限不足未能挂载时，触发无障碍层兜底常驻。 */
+    fun notifyOverlayFallback() = notifyListeners()
+
+    // v7.76: 挂起态持久化（SharedPreferences，零 token），保证无障碍服务重建、
+    // WebView 销毁、进程重启后仍能恢复「❓ 等你补充」底部任务图层与持续通知。
+    // v7.78/v7.80: 集中驱动顶层内联问答条——所有置位入口（dispatchEvent / pushWebLog /
+    // restorePending）都经此函数，避免再散落调用点遗漏；mode 决定条标题与结束按钮。
+    private fun persistPending(q: String, mode: String = "slot") {
+        val ctx = appContext ?: return
+        try {
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString("pending_q", q)
+                .putString("pending_prefix", pendingPrefix())
+                .putString("pending_mode", mode)
+                .putLong("pending_ts", System.currentTimeMillis())
+                .apply()
+        } catch (_: Throwable) {}
+        if (q.isNotBlank()) {
+            ru.queuejw.lumetro.components.core.ai.PendingStickyBar.show(ctx, q, mode)
+        } else {
+            ru.queuejw.lumetro.components.core.ai.PendingStickyBar.hide(ctx)
+        }
+    }
+
+    private fun clearPendingPersisted() {
+        val ctx = appContext ?: return
+        try {
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .remove("pending_q").remove("pending_prefix").remove("pending_mode")
+                .remove("pending_ts").apply()
+        } catch (_: Throwable) {}
+        // v7.76: 同步删除后端跨进程挂起信号文件，避免下一轮任务误恢复旧挂起。
+        try { java.io.File(ctx.filesDir, "home/pending_user.json").delete() } catch (_: Throwable) {}
+        // v7.78: 所有清理入口（start / setWebJob / clearPending / latchEmergencyStop /
+        // restore 过期）统一收起顶层挂起常驻条。
+        ru.queuejw.lumetro.components.core.ai.PendingStickyBar.hide(ctx)
+    }
+
+    private fun pendingPrefix(): String = synchronized(webLogLock) {
+        webLog.toString().trimEnd().split("\n").takeLast(4).joinToString(" · ")
+    }
+
+    /** 无障碍服务连接 / 结束边沿 / 看门狗恢复未过期（5 分钟内）的挂起态。
+     *  优先读 SharedPreferences，其次读后端跨进程信号文件 home/pending_user.json
+     *  （万一 SSE step 被前端去重/闩锁漏掉，仍能从后端旁路恢复常驻入口）。 */
+    fun restorePending(notify: Boolean = true): Boolean {
+        val ctx = appContext ?: return false
+        try {
+            val p = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            var q = p.getString("pending_q", "").orEmpty()
+            var prefix = p.getString("pending_prefix", "").orEmpty()
+            var mode = p.getString("pending_mode", "slot").orEmpty().ifBlank { "slot" }
+            var ts = p.getLong("pending_ts", 0L)
+            var source = "prefs"
+            if (q.isBlank()) {
+                val sig = java.io.File(ctx.filesDir, "home/pending_user.json")
+                if (sig.isFile) {
+                    val obj = org.json.JSONObject(sig.readText(Charsets.UTF_8))
+                    q = obj.optString("q", "")
+                    prefix = obj.optString("prefix", "")
+                    mode = obj.optString("mode", "slot").ifBlank { "slot" }
+                    ts = obj.optLong("ts", 0L)
+                    source = "signal"
+                }
+            }
+            if (q.isBlank()) return false
+            if (ts <= 0L || System.currentTimeMillis() - ts > 5 * 60 * 1000L) {
+                clearPendingPersisted()
+                return false
+            }
+            synchronized(webLogLock) {
+                if (webPending.isBlank()) webPending = q
+                pendingMode = mode
+                if (webStep.isBlank()) webStep = "等待你的下一步指令"
+            }
+            ru.queuejw.lumetro.components.core.ai.TaskProgressNotice.showPending(ctx, q, prefix, mode)
+            ru.queuejw.lumetro.components.core.ai.PendingStickyBar.show(ctx, q, mode)
+            if (notify) notifyListeners()
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "AiLogBridge", "pending restored mode=$mode from=$source q=${q.take(60)}", force = true)
+            return true
+        } catch (e: Exception) {
+            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                "AiLogBridge", "pending restore FAILED: ${e.message}", force = true)
+            return false
+        }
+    }
+
     /** v162: 把任意 SSE 文本压成单行日志：去 emoji/控制字符、合并空白。 */
     private fun flatLog(s: String): String {
         val b = StringBuilder()
@@ -2835,17 +3167,19 @@ object AiConsoleClient {
     // 服务与主进程同为默认进程，addListener 回调里直接读这些 public 字段即可。
     // v160: WebView 运行态优先；原生 AI 窗 running 时让位给原生数据。
     fun logSnapshot(): String {
-        val useWeb = webRunning || (webLog.isNotEmpty() && !running)
+        val useWeb = webRunning || webPending.isNotBlank() || (webLog.isNotEmpty() && !running)
         if (useWeb) {
-            val s = if (webRunning) "AI 运行中" else "AI 已结束"
-            val body = synchronized(webLogLock) { webLog.toString() }
-            return webRunning.toString() + "\u0001" + s + "\u0001" + webStep + "\u0001" + body.takeLast(4000)
+            val s = if (webPending.isNotBlank()) "等待你的下一步指令" else if (webRunning) "AI 运行中" else "AI 已结束"
+            val (body, pend) = synchronized(webLogLock) { webLog.toString() to webPending }
+            return webRunning.toString() + "\u0001" + s + "\u0001" + webStep + "\u0001" +
+                body.takeLast(4000) + "\u0001" + pend
         }
         val proc = synchronized(_messages) {
             _messages.lastOrNull { it.role == "assistant" }?.process.orEmpty()
         }
         val body = if (proc.isNotBlank()) proc else logText
-        return running.toString() + "\u0001" + statusText + "\u0001" + step + "\u0001" + body.takeLast(4000)
+        return running.toString() + "\u0001" + statusText + "\u0001" + step + "\u0001" +
+            body.takeLast(4000) + "\u0001"
     }
 
     // ------------------------------------------------------------------ http

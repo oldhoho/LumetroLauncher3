@@ -54,13 +54,16 @@ class MainActivity : AppCompatActivity() {
     super.onResume()
     // 每次回到前台，检查权限是否给了
     checkAndReloadApps()
-    // v6.59: HOME 键/图标回到启动器时复查无障碍权限。修复假阳性：设置里显示开启
-    // 但服务实例没连上（被 ROM 杀掉未重绑）→ 经 Shizuku 静默恢复 + force-stop 重绑。
-    Handler(Looper.getMainLooper()).postDelayed({
-        try {
-            AccessibilityRecovery.scheduleIfNeeded(this, "main-resume")
-        } catch (e: Exception) { }
-    }, 800)
+    // v8.35: 无障碍已在设置里开启时不再自动恢复跳转；仅当设置层确实未启用才复查自愈。
+    // 旧版无条件 800ms 后 scheduleIfNeeded，在 home 页返回时会因实例未连上而
+    // am start A11yRebindActivity 弹走当前页。
+    if (!SidebarAccessibilityService.isServiceEnabled(this)) {
+        Handler(Looper.getMainLooper()).postDelayed({
+            try {
+                AccessibilityRecovery.scheduleIfNeeded(this, "main-resume")
+            } catch (e: Exception) { }
+        }, 800)
+    }
 }
 
 override fun onNewIntent(intent: Intent?) {
@@ -181,11 +184,8 @@ private fun checkAndReloadApps() {
             }, 1500)
             return
         }
-        // v6.59: 设置里声明了但服务没连上（假阳性/进程被杀）→ 自愈重绑，不跳设置页
-        if (SidebarAccessibilityService.getInstance() == null) {
-            AccessibilityRecovery.scheduleIfNeeded(this, "check-stale-connected")
-        }
-
+        // v8.35: 设置里已声明启用时不再因「实例暂未连上」触发自动恢复跳转，
+        // 避免 home 页返回/前台切换被 A11yRebindActivity 弹走。
         initApp()
     }
 

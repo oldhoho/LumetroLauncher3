@@ -254,12 +254,38 @@ object SystemSense {
                         val pkg = svc.currentForegroundPackage()
                         lines.add("当前前台应用：${if (pkg.isNotBlank()) pkg else "未知"}")
                     }
+                    // v8.30 机制1：点击前二次重定位所需的实时节点清单（零 OCR、毫秒级）。
+                    // 直接复用无障碍最近一次【可交互控件·节点清单】注册表，格式与 appendOcrHints
+                    // 逐行一致，Python 侧 _flow_nodes 可直接解析；陈旧(>20s)/切包即判不可用。
+                    "nodes" -> {
+                        val reg = ru.queuejw.lumetro.inspire.lastNodeRegistry
+                        val age = System.currentTimeMillis() - ru.queuejw.lumetro.inspire.lastNodeRegistryAt
+                        val fg = svc.currentForegroundPackage()
+                        val regPkg = ru.queuejw.lumetro.inspire.lastNodeRegistryPkg
+                        val stale = age > 20_000L ||
+                            (fg.isNotBlank() && regPkg.isNotBlank() && fg != regPkg)
+                        if (stale || reg.isEmpty()) {
+                            lines.add("【节点清单·实时】无有效节点（陈旧或不可用）")
+                        } else {
+                            lines.add("【节点清单·实时】rev=$age pkg=$regPkg count=${reg.size}")
+                            for (e in reg.take(60)) {
+                                val flags = ArrayList<String>(3)
+                                if (e.editable) flags.add("editable")
+                                if (e.focused) flags.add("focused")
+                                if (e.checked) flags.add("checked")
+                                val kind = if (flags.isEmpty()) e.cls else e.cls + "," + flags.joinToString(",")
+                                val actTag = if (e.actions.isNotEmpty()) ",actions=${e.actions}" else ""
+                                lines.add("- N${e.id} ${e.label} @${e.bounds.centerX()},${e.bounds.centerY()} ($kind$actTag)")
+                            }
+                        }
+                    }
                 }
             }
+            val keys = parseKeys(arg)
             o.put("ok", true)
             o.put("cmd", "sense")
             o.put("exit", 0)
-            o.put("out", lines.joinToString("\n").take(2000))
+            o.put("out", lines.joinToString("\n").take(if ("nodes" in keys) 6000 else 2000))
         } catch (t: Throwable) {
             o.put("ok", false)
             o.put("error", "系统感知失败：${t.javaClass.simpleName}: ${t.message}")
@@ -286,7 +312,7 @@ object SystemSense {
         if (raw.isEmpty() || raw.equals("all", true)) {
             return listOf("media", "time", "brightness", "battery", "volume", "wifi", "foreground")
         }
-        val known = setOf("media", "time", "brightness", "battery", "volume", "wifi", "foreground")
+        val known = setOf("media", "time", "brightness", "battery", "volume", "wifi", "foreground", "nodes")
         return raw.split(Regex("[,\\s]+")).map { it.lowercase() }.filter { it in known }
             .ifEmpty { listOf("media") }
     }

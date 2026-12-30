@@ -115,6 +115,16 @@ object ExternalLogger {
         writePublic(ctx, text)
     }
 
+    /** v8.15: OCR 诊断单独限量落盘，避免被 lumetro_debug.log 的 2MB 清空冲掉。 */
+    fun logDiag(tag: String, msg: String) {
+        val line = "[${fmt.format(Date())}][$tag] $msg"
+        try { Log.i(TAG, line) } catch (_: Exception) {}
+        val ctx = appContext ?: return
+        val dir = File(ctx.getExternalFilesDir(null), "logs")
+        if (!dir.exists()) dir.mkdirs()
+        writeFile(File(dir, "ocr_diag.log"), line + "\n", 256L * 1024L)
+    }
+
     private fun writePublic(ctx: Context, text: String) {
         // Android 10+ 用 MediaStore Downloads 集合（字符串 Uri/列名，避免低版本
         // 加载 MediaStore.Downloads 类时 NoClassDefFoundError）。免 READ/WRITE 权限。
@@ -216,10 +226,10 @@ object ExternalLogger {
     }
 
     @Synchronized
-    private fun writeFile(file: File, text: String) {
+    private fun writeFile(file: File, text: String, maxSize: Long = MAX_SIZE) {
         try {
             // 单一文件：超过上限就清空重写（保留最新日志），不再轮转出 .old/.1 副本。
-            if (file.exists() && file.length() + text.toByteArray(Charsets.UTF_8).size > MAX_SIZE) {
+            if (file.exists() && file.length() + text.toByteArray(Charsets.UTF_8).size > maxSize) {
                 val fw0 = FileWriter(file, false)
                 try { fw0.write("") ; fw0.flush() } finally { fw0.close() }
             }
