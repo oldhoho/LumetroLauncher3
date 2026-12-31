@@ -3,7 +3,6 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-<uses-permission android:name="android.permission.SYSTEM_OVERLAY_WINDOW" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
@@ -17,8 +16,6 @@
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
     <uses-permission android:name="android.permission.BIND_ACCESSIBILITY_SERVICE" />
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-<uses-permission android:name="android.permission.SYSTEM_OVERLAY_WINDOW" />
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
     <uses-permission android:name="android.permission.REORDER_TASKS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -41,7 +38,6 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/lumetro_icon_round"
         android:supportsRtl="true"
-        android:usesCleartextTraffic="true"
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/Base.Theme.MPL"
         tools:targetApi="33">
@@ -309,16 +305,22 @@
             android:name=".live_mobile.LiveMobileNotice$Controls"
             android:exported="false" />
 
-        <!-- v144: 识屏能力开放给独立 CodexWeb「手机控制」模式调用。
-             exported 但由共享 token + 显式组件 + ResultReceiver 点对点回传保护;
-             两个 App 签名不同,无法用 signature 权限,故采用 token 校验。 -->
+        <!-- v8.42 P0-1: 移除公开固定 token，改为每安装随机 token + 调用方签名/包名校验 +
+             用户显式配对（ACTION_PAIR → OcrBridgePairActivity）；ResultReceiver 点对点回传。 -->
         <receiver
             android:name=".ai.OcrBridgeReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="com.aishell.codexweb.action.OCR_REQUEST" />
+                <action android:name="com.aishell.codexweb.action.OCR_PAIR" />
             </intent-filter>
         </receiver>
+
+        <activity
+            android:name=".ai.OcrBridgePairActivity"
+            android:theme="@android:style/Theme.Material.Dialog"
+            android:excludeFromRecents="true"
+            android:exported="true" />
 
         <!-- v6.59: 无障碍权限自愈——开机/更新/解锁后经 Shizuku 静默恢复授权并重绑服务 -->
         <receiver

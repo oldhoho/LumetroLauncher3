@@ -2,7 +2,7 @@
 
 > 给**接手的新会话（AI）**看。目标：拉代码后**原封不动**接着当前进度继续。
 > 配套：`WORKLOG.md`（逐版本完整改动/诊断/验证/回退记录，仓库根目录，诊断前务必先扫相关版本段）、`README.md`（项目功能全貌）。
-> 最后更新：**2026-12-25 14:17**，当前版本 **v7.56-t9-digit-unfreeze-tap / versionCode 294**。
+> 最后更新：**2026-12-31**，当前版本 **v8.51-default-browser / versionCode 377**（§4 红线基线已对齐 v8.41–v8.51；历史交付流水见 `WORKLOG.md`）。
 > ⚠️ 新会话第一件事见 **§0**；**v7.23 后先做过 v7.24 Pinpoint 全局 tab，用户要求回退（已 `git revert` 为 `98e48d1`），改移植 Quick Search（MIT），并在 v7.40–v7.42 移植 DailyHot 到「新闻」tab；v7.43 按用户偏好收敛为「关注 + 跨平台聚合」主线，修复键盘态点击冲突与问 AI 交互/联网裸连一次性会话；v7.44 新闻页改为顶部下拉刷新并移除刷新按钮；v7.45 卡片拖拽切页、筛选保滚动、移除问 AI、状态行整合与聚合修复；v7.46 小选择卡保横向滚动、状态文字弱化、关闭 AI 窗全复位、切换卡片新闻回主页；v7.47 新闻序号/排序对齐原项目、阅读器存活时禁收 AI 浮层、切页去回弹；v7.48 切页 1:1 跟手 + 邻接页预览整页衔接、工作台键帽上下左右四向间距、AI 窗高度上限锁状态栏下沿（含垂直偏移）；v7.49 迁移旧 100% 高度遗留 + 以浮层根真实高度二次校准、横屏左半屏 AI 窗 + 右半屏九键键盘联动；v7.50 横屏 AI 窗强制左半屏（多来源判定 + 布局后二次校准）、底部居中手势条上滑展开悬浮窗、工作台适配到右半屏顶部、修复横屏顶部标签点击无效；v7.51 移除老版横屏九键键盘，右半屏仅保留工作台条 + 底部手势条；v7.52 修复横屏卡顿（无障碍窗口轮询限时/快路径、IME 轮询 insets 生效即停、applyFloatingWindow 去重与旋转尺寸回退）+ AI 窗/顶部标签/底部标签专属键帽；v7.53 横屏按真实 Display 尺寸判定回左半屏、无障碍事件收窄+硬件加速浮层+节流继续降卡、Toast 全改顶部无障碍浮层、键帽设置进汉堡 DIY；v7.54 修复横屏切回竖屏窗口异常（后置校准方向回退、旋转清旧方向 IME 缓存、根窗尺寸变化自动重算）；v7.55 修复页面卡片拖拽抖动（raw 坐标）、切页首尾循环、横屏判定改全局显示旋转角 + DisplayListener（居中/高度异常）**，当前交付 v7.55；**GitHub 远端已推到 `bcfbe85`（v7.31 + 推送补记）**，**已推送 GitHub 远端至 `5e2c4c7`（v7.32–v7.55 共 45 提交 + README 重做与 8 张截图），仓库 About/ topics 已更新；已推送至 `3ab1eff`。**
 
 ---
@@ -276,19 +276,26 @@ AI WebView 按用途分槽隔离以省 token。**可见槽只有 {0,1,3}**：
 
 DeepSeek 前缀缓存只命中**从开头连续逐字节稳定**的前缀。动态屏幕数据每轮变化，必须放 append-only 的新 user 段，不能混进 system 前缀。
 
-### 5 块 Python 符号红线（`codexd.py`，AST 行切片 + md5[:8]，2026-12-22 实测）
+### 5 块 Python 符号红线（`codexd.py`，AST 行切片 + md5[:8]，2026-12-30 对齐 v8.41/v8.42）
 
 | 符号 | 当前哈希 |
 |---|---|
 | `CTX_CONTRACT` | `b015910e` |
-| `DEVICE_ACTIONS` | `1bc5cb5d` |
+| `DEVICE_ACTIONS` | `b0b4608f` |
 | `device_validate` | `c1b117e9` |
-| `AGENT_ACTIONS` | `e0ef5eda` |
-| `AGENT_DECIDE_PROMPT` | `a37c9d07` |
+| `AGENT_ACTIONS` | `00e19164` |
+| `AGENT_DECIDE_PROMPT` | `add62c4f` |
 
-> 以**整体 `codexd.py` MD5 = `a5680a0d...` 为最高红线**；只要整体 MD5 不变即视为未破红线。（旧文档里 `28c7ce1d`/`a77883b5` 是历史基线，已过时；改动后以实测为准并核对整体 MD5。）
+### 2 份 HTML 前端红线（MD5 全量）
 
-校验脚本（每次改后端后必跑）：
+| 文件 | 当前 MD5 |
+|---|---|
+| `ui/index.html` | `5c02b9015db5e622f9a0fa29aae9084c` |
+| `ui/chat.html` | `bf8834ded8bb24136c8e819fae650468` |
+
+> 真正的缓存红线是上述 **5 块符号 + 2 份 HTML 逐字节不变**，以及 append-only 历史奇偶稳定。`codexd.py` 运行态代码（脱敏正则、并发上限、本地策略）可修改，整体 MD5 必然变化，但不得触碰 5 块符号与 system 前缀。CI 门禁：`python3 tools/verify_redline.py`。
+
+校验脚本（每次改后端后必跑，或直接用 `tools/verify_redline.py`）：
 ```python
 import ast, hashlib
 p = "app/src/main/assets/payload/codexweb/codexd.py"

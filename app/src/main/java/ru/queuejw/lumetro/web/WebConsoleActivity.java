@@ -84,9 +84,11 @@ public class WebConsoleActivity extends Activity {
         }
     }
 
-    // v131: origins the page has explicitly registered for the embedded box
-    // console iframe. Only these (plus our own backend) may navigate in-frame.
+    // v131/v8.42: 仅允许 loopback 与用户配置后端注册为 box console origin，
+    // 不再接受任意公网域名（P0-3 JS Bridge 特权外溢）。
     private final Set<String> boxOrigins = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final Map<WebView, Boolean> jsBridgeAttached =
+            Collections.synchronizedMap(new java.util.WeakHashMap<WebView, Boolean>());
     private WebView web;   // v4.1: 指向当前活动槽的 WebView（= slotWebs[activeSlot]）
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -1069,6 +1071,11 @@ public class WebConsoleActivity extends Activity {
             logD(TAG_AI_FLOAT, "added TYPE_APPLICATION_OVERLAY root");
             installDisplayRotationWatcher();   // v7.55: 全局显示旋转监听（后台也能实时感知横竖屏）
             notifyFloatYieldSnapshot();
+            // v8.49 P0-2: 横屏首挂 AI 窗时同步呼出右半屏工作台
+            if (isAiLandscape()) {
+                try { ru.queuejw.lumetro.components.freeform.WorkbenchManager.showWorkbench(); }
+                catch (Throwable ignored) {}
+            }
 
             // Activity 自身窗口彻底透明 + 退到后台，让原来的前台应用回到前台，浮层盖其上
             android.view.Window win = getWindow();
@@ -1645,6 +1652,12 @@ public class WebConsoleActivity extends Activity {
                 }
             } catch (Throwable ignored) {}
         }
+        // v8.49 P0-2: 横屏下 AI 窗与右半屏工作台同属一个工作区，同步隐藏。
+        // 此时 aiFloatShown 已 false，WorkbenchManager.hideWorkbench() 的回联不会递归。
+        if (isAiLandscape()) {
+            try { ru.queuejw.lumetro.components.freeform.WorkbenchManager.hideWorkbench(); }
+            catch (Throwable ignored) {}
+        }
         logD(TAG_AI_FLOAT, "collapsed (float only, task untouched)");
     }
 
@@ -1834,6 +1847,11 @@ public class WebConsoleActivity extends Activity {
             try { if (searchPanel != null) searchPanel.resetOnCollapse(); } catch (Throwable ignored) {}
             logD(TAG_AI_FLOAT, "re-shown on resume");
             notifyFloatYieldSnapshot();
+            // v8.49 P0-2: 横屏下 AI 窗与右半屏工作台同步显示；aiFloatShown 已 true，不递归。
+            if (isAiLandscape()) {
+                try { ru.queuejw.lumetro.components.freeform.WorkbenchManager.showWorkbench(); }
+                catch (Throwable ignored) {}
+            }
         } catch (Throwable t) {
             logD(TAG_AI_FLOAT, "re-show err=" + t);
         }
@@ -2876,6 +2894,45 @@ public class WebConsoleActivity extends Activity {
         }));
     }
 
+    // v8.42 P0-3: 仅本地 loopback 与用户配置的后端被视为可信 origin。
+    private static boolean isLoopbackHost(String host) {
+        return "127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host);
+    }
+
+    private boolean isTrustedOrigin(Uri u) {
+        if (u == null) return false;
+        String scheme = u.getScheme();
+        if (!"http".equals(scheme) && !"https".equals(scheme)) return false;
+        String host = u.getHost();
+        if (host == null) return false;
+        int port = effectivePort(u);
+        if (isLoopbackHost(host)) return true;
+        if (host.equals(backendHost) && port == backendPort) return true;
+        return boxOrigins.contains(host + ":" + port);
+    }
+
+    /** 导航到非可信 origin 时移除全部特权 JS 接口，回到本地 origin 再重新注入。 */
+    private void syncJsInterfaces(WebView w, String url) {
+        if (w == null || url == null) return;
+        try {
+            boolean trusted = isTrustedOrigin(Uri.parse(url));
+            if (!trusted) {
+                w.removeJavascriptInterface("CXNative");
+                w.removeJavascriptInterface("CXPhoneBridge");
+                jsBridgeAttached.remove(w);
+                return;
+            }
+            if (!Boolean.TRUE.equals(jsBridgeAttached.get(w))) {
+                w.addJavascriptInterface(new NativeBridge(), "CXNative");
+                w.addJavascriptInterface(
+                    new ru.queuejw.lumetro.web.PhoneBridge(getApplicationContext()), "CXPhoneBridge");
+                jsBridgeAttached.put(w, Boolean.TRUE);
+            }
+        } catch (Throwable t) {
+            logD("WebConsole", "syncJsInterfaces failed: " + t.getMessage());
+        }
+    }
+
     private void configureWeb(final WebView w, final int slotIdx) {
         WebSettings s = w.getSettings();
         s.setJavaScriptEnabled(true);
@@ -2889,7 +2946,7 @@ public class WebConsoleActivity extends Activity {
         if (android.os.Build.VERSION.SDK_INT >= 21) {
             s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         }
-        w.addJavascriptInterface(new NativeBridge(), "CXNative");
+        syncJsInterfaces(w, "http://127.0.0.1:8123/");
         // v6.58: 手动编程录制结束回调——刷新快捷栏 + 通知前端同步按钮态。
         try {
             ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService.setGestureRecordCallback(
@@ -2900,13 +2957,7 @@ public class WebConsoleActivity extends Activity {
                 })
             );
         } catch (Throwable ignored) {}
-        // v6.21: 手机控制桥——前端四个页面调 window.CXPhoneBridge.*，此前 native
-        // 从未注入该对象，导致"无法授权/不是手机端"。接到 PhoneControl 现成能力。
-        try {
-            w.addJavascriptInterface(new ru.queuejw.lumetro.web.PhoneBridge(getApplicationContext()), "CXPhoneBridge");
-        } catch (Throwable ignore) {
-            logD("WebConsole", "inject CXPhoneBridge failed: " + ignore.getMessage());
-        }
+        // v6.21/v8.42: CXPhoneBridge 由 syncJsInterfaces 统一按可信 origin 注入/移除。
         CookieManager.getInstance().setAcceptCookie(true);
         if (android.os.Build.VERSION.SDK_INT >= 21) {
             CookieManager.getInstance().setAcceptThirdPartyCookies(w, false);
@@ -2967,7 +3018,12 @@ public class WebConsoleActivity extends Activity {
                 return true;
             }
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                syncJsInterfaces(view, url);
+            }
+            @Override
             public void onPageFinished(WebView view, String url) {
+                syncJsInterfaces(view, url);
                 // The page script removes ?token= from the URL on load; mirror that
                 // here so the address never lingers in WebView history either.
                 if (url != null && url.contains("token=")) {
@@ -3237,34 +3293,39 @@ public class WebConsoleActivity extends Activity {
             catch (Throwable t) { return false; }
         }
 
-        /** v131: register the box bridge origin so its hosted console iframe can
-         *  navigate inside the WebView instead of being sent to the browser. */
+        /** v131/v8.42 P0-3: 仅允许 loopback 或用户配置的后端注册为 box console origin，
+         *  拒绝任意公网域名，防止特权 JS 接口外溢到外部页面。 */
         @JavascriptInterface
         public void allowBoxOrigin(String url) {
             try {
                 Uri u = Uri.parse(url);
+                String scheme = u.getScheme();
                 String host = u.getHost();
-                if (host == null) return;
+                if (host == null || (!"https".equals(scheme) && !"http".equals(scheme))) return;
+                if (!isLoopbackHost(host) && !host.equals(backendHost)) return;
                 int port = u.getPort();
-                if (port < 0) port = "https".equals(u.getScheme()) ? 443 : 80;
+                if (port < 0) port = "https".equals(scheme) ? 443 : 80;
                 boxOrigins.add(host + ":" + port);
             } catch (Exception ignored) {}
         }
 
-        /** v134: navigate the main WebView to the box console. A cross-origin
-         *  iframe is refused by WebView frame policy on some ROMs; a top-level
-         *  document has no framing restriction at all. */
+        /** v134/v8.42: 导航 box console 前强制走可信 origin 白名单。 */
         @JavascriptInterface
         public void openBoxConsole(String url) {
             try {
                 Uri u = Uri.parse(url);
+                String scheme = u.getScheme();
                 String host = u.getHost();
-                if (host == null) return;
+                if (host == null || (!"https".equals(scheme) && !"http".equals(scheme))) return;
+                if (!isLoopbackHost(host) && !host.equals(backendHost)) return;
                 int port = u.getPort();
-                if (port < 0) port = "https".equals(u.getScheme()) ? 443 : 80;
+                if (port < 0) port = "https".equals(scheme) ? 443 : 80;
                 boxOrigins.add(host + ":" + port);
                 final String target = url;
-                ui.post(() -> web.loadUrl(target));
+                ui.post(() -> {
+                    syncJsInterfaces(web, target);
+                    web.loadUrl(target);
+                });
             } catch (Exception ignored) {}
         }
 
@@ -3720,6 +3781,34 @@ public class WebConsoleActivity extends Activity {
                                 && !name.contains("compact"));
                         if (js != null) for (File f : js) { if (f.delete()) n++; }
                     }
+                } catch (Throwable ignored) {}
+                // v8.49 P1-1: 此前只清 backups 与 turn json，反馈包导出器读取的
+                // codexweb.log / flow_diag.log / lumetro_crash.log / lumetro_debug.log /
+                // ocr_diag.log / exports/debug-*.txt 全部残留，导致「调试日志清不干净」。
+                // 一并清空（失败记录仍由独立按钮控制，不随调试数据删除）。
+                try {
+                    File home = new File(getFilesDir(), "home");
+                    for (String fn : new String[]{"codexweb.log", "flow_diag.log"}) {
+                        File f = new File(home, fn);
+                        if (f.isFile() && f.delete()) n++;
+                    }
+                } catch (Throwable ignored) {}
+                try {
+                    File innerLogs = new File(getFilesDir(), "logs");
+                    File[] lfs = innerLogs.listFiles();
+                    if (lfs != null) for (File f : lfs) {
+                        if (f.isFile() && f.delete()) n++;
+                    }
+                } catch (Throwable ignored) {}
+                try {
+                    ru.queuejw.lumetro.components.freeform.util.ExternalLogger.clearAll(WebConsoleActivity.this);
+                    n++;
+                } catch (Throwable ignored) {}
+                try {
+                    File exports = new File(getFilesDir(), "exports");
+                    File[] dfs = exports.listFiles((d, name) -> name != null
+                            && name.startsWith("debug-") && name.endsWith(".txt"));
+                    if (dfs != null) for (File f : dfs) { if (f.delete()) n++; }
                 } catch (Throwable ignored) {}
                 try { ru.queuejw.lumetro.utils.FloatToast.show(WebConsoleActivity.this, "已清空调试数据（" + n + " 项）", Toast.LENGTH_SHORT); }
                 catch (Throwable ignored) {}
@@ -5777,6 +5866,26 @@ public class WebConsoleActivity extends Activity {
         try {
             ru.queuejw.lumetro.components.freeform.WorkbenchManager.restoreWorkbenchAfterActivity();
         } catch (Throwable ignored) {}
+        // v8.42 P1-1: 彻底销毁 3+ 个槽 WebView，避免 Chromium 渲染进程与 JS 堆泄漏。
+        ui.removeCallbacksAndMessages(null);
+        if (slotWebs != null) {
+            for (int i = 0; i < slotWebs.length; i++) {
+                WebView wv = slotWebs[i];
+                if (wv == null) continue;
+                try {
+                    wv.removeJavascriptInterface("CXNative");
+                    wv.removeJavascriptInterface("CXPhoneBridge");
+                    wv.stopLoading();
+                    wv.clearHistory();
+                    wv.destroy();
+                    android.view.ViewParent p = wv.getParent();
+                    if (p instanceof android.view.ViewGroup) ((android.view.ViewGroup) p).removeView(wv);
+                } catch (Throwable ignored) {}
+                slotWebs[i] = null;
+            }
+        }
+        web = null;
+        jsBridgeAttached.clear();
     }
 
     /**
@@ -5818,6 +5927,13 @@ public class WebConsoleActivity extends Activity {
             logD(TAG_AI_FLOAT, "summonFloat err=" + t);
             return false;
         }
+    }
+
+    /** v8.49: 横屏工作台显示时同步呼出左半屏 AI 窗（已显示则空操作）。 */
+    public static void ensureFloatShown() {
+        WebConsoleActivity a = sInstance.get();
+        if (a == null) return;
+        try { a.ensureAiFloatShown(); } catch (Throwable t) { logD(TAG_AI_FLOAT, "ensureFloatShown err=" + t); }
     }
 
     /** v6.97: Home 键收起浮层——只 removeView，不触碰任何 task / 前台应用。 */
@@ -6084,8 +6200,24 @@ public class WebConsoleActivity extends Activity {
         }
     }
 
+    // v8.42 P0-2: EXTRA_KIND 严格枚举白名单 + canonical path 校验，
+    // 杜绝 "../shared_prefs" / ".." 等目录穿越覆盖私有配置与凭据。
+    private static final java.util.Set<String> ALLOW_RECEIVE_KINDS =
+            new java.util.HashSet<>(java.util.Arrays.asList("put", "upload", "payload", "ocr"));
+
+    private File safePayloadDir(String kind) throws IOException {
+        String k = (kind == null || kind.isEmpty()) ? "put" : kind;
+        if (!ALLOW_RECEIVE_KINDS.contains(k)) throw new IOException("kind not allowed: " + k);
+        File base = getFilesDir().getCanonicalFile();
+        File dir = new File(base, "payload/" + k).getCanonicalFile();
+        if (!dir.getPath().startsWith(base.getPath() + File.separator)) {
+            throw new IOException("path escape: " + k);
+        }
+        return dir;
+    }
+
     // Trust boundary: a content:// URI is a handle granted by the system for
-    // one intent; the file is confined to filesDir/<kind>/<basename>.
+    // one intent; the file is confined to filesDir/payload/<kind>/<basename>.
     private void handleIntent(Intent intent) {
         if (intent == null) return;
         String kind = intent.getStringExtra(EXTRA_KIND);
@@ -6149,13 +6281,12 @@ public class WebConsoleActivity extends Activity {
     private void writeInline(String name, String b64) {
         new Thread(() -> {
             try {
-                File dst = new File(getFilesDir(), "payload/put/" + safeName(name));
+                File dst = new File(safePayloadDir("put"), safeName(name));
                 dst.getParentFile().mkdirs();
                 byte[] b = Base64.decode(b64, Base64.DEFAULT);
                 try (OutputStream o = new FileOutputStream(dst)) {
                     o.write(b);
                 }
-                dst.setExecutable(true, false);
                 appendLog("inline " + dst + " " + b.length + "B");
             } catch (Exception ex) {
                 appendLog("inline failed: " + ex);
@@ -6164,13 +6295,17 @@ public class WebConsoleActivity extends Activity {
     }
 
     private void receive(Uri uri, String kind) {
-        final String sub = kind == null || kind.isEmpty() ? "put" : kind;
+        final String reqKind = kind;
         new Thread(() -> {
             try {
                 String name = uri.getLastPathSegment();
                 if (uri.getQueryParameter("name") != null) name = uri.getQueryParameter("name");
-                File dst = new File(getFilesDir(), sub + "/" + safeName(name));
-                dst.getParentFile().mkdirs();
+                File dir = safePayloadDir(reqKind);
+                File dst = new File(dir, safeName(name));
+                if (!dst.getCanonicalFile().getPath().startsWith(dir.getPath() + File.separator)) {
+                    throw new IOException("destination escape");
+                }
+                dir.mkdirs();
                 File tmp = new File(dst.getPath() + ".part");
                 long total = 0;
                 try (InputStream in = getContentResolver().openInputStream(uri);
@@ -6184,7 +6319,6 @@ public class WebConsoleActivity extends Activity {
                     }
                 }
                 if (!tmp.renameTo(dst)) throw new IOException("rename failed");
-                dst.setExecutable(true, false);
                 appendLog("received " + dst + " " + total + "B");
                 if (dst.getName().endsWith(".b64")) decodeB64(dst);
             } catch (Exception ex) {
@@ -6209,14 +6343,15 @@ public class WebConsoleActivity extends Activity {
                 if (k > 0) os.write(Base64.decode(dec, 0, k, Base64.NO_WRAP));
             }
         }
-        out.setExecutable(true, false);
     }
 
     private static String safeName(String name) throws IOException {
         if (name == null) throw new IOException("no name");
         name = name.replace('\\', '/');
         name = name.substring(name.lastIndexOf('/') + 1);
-        if (name.isEmpty() || name.equals(".") || name.equals("..")) throw new IOException("bad name");
+        if (name.isEmpty() || name.length() > 128 || name.startsWith(".")
+                || !name.matches("[A-Za-z0-9._\\-]+")
+                || name.equals("..")) throw new IOException("bad name");
         return name;
     }
 }

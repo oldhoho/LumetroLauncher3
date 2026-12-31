@@ -1,5 +1,236 @@
 # 工作日志
 
+## 2026-12-31 14:13 · v8.51-default-browser（默认浏览器=系统自带浏览器，无流程应用搜索直达）
+
+**依据**（用户 14:10 澄清）：「浏览器是系统自带浏览器，凡没在流程应用内或没有指定应用的搜索你可以直接调用默认浏览器」。v8.50 把泛浏览器词绑到 `com.quark.browser`（夸克）属误判，夸克仅在用户明确点名时使用。
+
+**改动**：
+- `PhoneControl.kt` `openapp` 分支新增令牌 `default.browser` → `am start -a android.intent.action.VIEW -d https://www.baidu.com/`，由系统默认浏览器接管；不新增 action、`DEVICE_ACTIONS` / `AGENT_ACTIONS` / 五符号零改动；
+- `_APP_ALIAS_PKG` / `_STAGE_GOAL_ALIASES` / `_STAGE_APP_LABELS` / `_stage_goal_pkg` 中「浏览器/自带浏览器/默认浏览器/系统浏览器/vivo浏览器」统一映射 `default.browser`（label「系统浏览器」），明确点名「夸克/Chrome/百度浏览器」仍走真实包名；
+- 新增 `_need_default_browser_search(goal, stage_pkg)`：命中浏览器词或否定 B站，或「无流程应用（stage_pkg 为空）+ 搜索 + 未指定应用 + 非泛播放/导航」→ 默认浏览器；在 `_slot_local_prefix_picks`、`_form_app_guard`、`_new_task_turn`、`_slot_experience_pkg` 四处统一接入；
+- `_slot_local_prefix_picks` 回复文案改用 `_stage_label(pkg)`，不向用户暴露内部令牌。
+
+**验证**：`tools/verify_redline.py` 全过；场景回放——「用浏览器搜索儿童网」「搜儿童网（无流程应用）」「不是在b站，用浏览器搜」均编译 `openapp default.browser → tap_search_box → text 儿童网 → tap_submit`；「搜儿童网」在拼多多阶段沿用拼多多；「请打开夸克浏览器」仍打开 `com.quark.browser`；「拼多多搜3岁玩具」「导航到南宁」「搜个歌听」不受影响。
+
+**产物**：`/workspace/Lumetro-v8.51-default-browser.apk`，195M，versionCode 377，MD5 `5a3ec738b05335dff857cd8bfbdab2b9`，签名 SHA-256 `d1bb29c2`（可直接覆盖安装）；包内 `codexd.py` MD5 `dd05410d` 与源码一致。
+
+## 2026-12-31 14:05 · v8.50-browser-route（浏览器识别 + 暂停态独立新指令 + 经验库封堵）
+
+**依据**（反馈包 `FILE_1798696659429.json`，v8.49 / 375，13:43–13:57 六轮连续绕圈）：
+- 13:54「用浏览器搜索儿童网」→ `openapp tv.danmaku.bili`（B站），13:55「用浏览器搜，不是bn」「用浏览器搜，不是在b站」仍被拉回 B站，其中一条因 `[Errno 104] Connection reset by peer` 写失败记录；
+- 13:56「请打开夸克浏览器」模型已正确 `openapp com.quark.browser`，但随后槽位提示仍把它当搜索词「已按『请打开夸克浏览器』搜索，请告诉我具体要听/看哪一条」；
+- 13:57「搜儿童网」在夸克浏览器内被编排表 `app=tv.danmaku.bili` 拉回 B站，阶段归档写 `StageBegin #2 pkg=tv.danmaku.bili label=B站`。
+
+**根因**：
+1. `_APP_ALIAS_PKG` / `_TASK_APP_RE` / `_STAGE_GOAL_ALIASES` 全缺浏览器与夸克别名，`_PURE_OPEN_APP_RE` 不匹配「请打开」；
+2. `_slot_experience_pkg()` 搜索类也走经验库、无经验直接兜底 B站，成为一切未点名应用的默认拉回点；
+3. v8.49 `_emit_pending` 调 `_pending_set` 未透传 `mode="pause"`，被归一为 `slot`，暂停后回复全部拼成「原目标…用户第N次补充」的旧任务续跑行，旧 `openapp tv.danmaku.bili` 前缀反复污染编排器；
+4. 主编排仅对超时重试，连接重置直接写失败归档。
+
+**改动**（仅 `codexd.py` + `AiConsoleClient.kt` 文案，5 符号 / 2 HTML 零改动、缓存前缀零变化）：
+- 补浏览器/夸克别名（`com.quark.browser` 等），`_TASK_APP_RE` / `_STAGE_GOAL_ALIASES` / `_STAGE_APP_LABELS` / `_stage_goal_pkg` 同步；`_PURE_OPEN_APP_RE` 支持「请打开」；
+- 新增 `_BROWSER_WORDS_RE` / `_NEGATE_BILI_RE`（覆盖「不是在b站 / 不是bn / 别在B站」），在 `_new_task_turn`、`_slot_local_prefix_picks`、`_form_app_guard` 三处拦截否定与纠偏；
+- `_slot_experience_pkg(goal)` 收窄为仅影音泛播放沿用经验库，去掉 B站无条件兜底；
+- 新增 `_form_app_guard` 在 `parse_orch_form` 后本地纠偏 app（补浏览器包、清模型从旧续跑行抄来的 B站、对齐 search 模板）；
+- `_pending_set` 保留 `mode=pause`，`_emit_pending` 透传 mode，`_pending_resume_line` 对 pause 返回「【暂停后新指令】」独立执行行，清掉旧目标/旧步骤；
+- 主编排超时重试条件扩至 `Errno 104 / Connection reset by peer / 网络不可用`。
+
+**验证**：`tools/verify_redline.py` 全过；真实反馈场景回放——「用浏览器搜索儿童网」编译 `openapp com.quark.browser → tap_search_box → text 儿童网 → tap_submit` 4 步零 token；「不是在b站，用浏览器搜」「用浏览器搜，不是bn」均指向夸克；「请打开夸克浏览器」判 `pure_open`；pause 续跑行不含旧 B站前缀。
+
+**产物**：`/workspace/Lumetro-v8.50-browser-route.apk`，195M，versionCode 376，MD5 `f170ff7f6c8bab87014c9a3376b2f52a`，签名 SHA-256 `d1bb29c2`（可直接覆盖安装）；包内 `codexd.py` MD5 `d9bb914f` 与源码一致。
+
+## 2026-12-31 13:31 · v8.49-ui-sync-pause（横屏工作台/AI 窗同步显隐 + 调试日志全量清理 + 活动指示器改暂停询问/二次强制停止）
+
+**依据**（用户 13:20 四项诉求 + 反馈包 `FILE_1798694291113.json`，v8.48 / 374；该包失败记录为空，13:12「导航到内蒙古」最终已进入真实导航态，v8.48 消歧有效）：
+1. 横屏下工作台与 AI 窗未同步隐藏/显示；
+2. 「清空调试数据」只删 backups 与 turn json，反馈包导出器读取的多类日志仍残留；
+3. 底部活动实时日志覆盖层（AiLogOverlay）点击活动流程指示直接急停，用户希望改为暂停并进入询问窗口；
+4. 强制停止改为「询问窗口出现后再次点击活动指示器」。
+
+**改动（缓存红线：5 符号 + 2 HTML + append-only 逐字节不变；不改 system 前缀）**：
+1. **P0-1 暂停到询问态（后端）**：`Runner` 新增 `pause` 事件与 `pause()`，路由 `/api/chat/pause`（不清 pending、不设 stop、不写失败归档）；视觉闭环主循环每轮开头检查 `job["pause"]`，在安全点调用 `_emit_pending(_pause_q, mode="pause")` 保留原目标与阶段，用户回复补充指令即可续跑。
+2. **P0-2 原生暂停/二次强制停止**：`AiConsoleClient.pauseToAsk()` 发 `/api/chat/pause` 并置 `webPending`(mode=pause) 弹出内联询问窗口；`isPaused()` 区分 slot/followup；`pushWebLog` 识别 `mode=pause` 保持暂停态。`AiLogOverlay` 点击行为改为：运行中 → 暂停并进入询问窗口；暂停询问态 → 先收 PendingStickyBar 再走原有 `latchEmergencyStop + emergencyStop + stopJob` 强制停止；普通 slot/followup 询问仍保持「点此回复」。暂停态顶部询问窗口与贴底活动指示器并存（不重叠），底部显示「⏸ 已暂停 · 再点强制停止」，`PendingStickyBar` 增加 pause 模式抬头与提示。
+3. **P0-3 横屏同步显隐**：`WebConsoleActivity.collapseAiFloat()` / `ensureAiFloatShown()` / `setupAiFloat()` 在横屏时联动 `WorkbenchManager.hideWorkbench()` / `showWorkbench()`；`WorkbenchManager.showWorkbench()` / `hideWorkbench()` / `toggleWorkbench()` 反向联动 AI 窗（`collapseFloatIfShown()` / `ensureFloatShown()`），以 `aiFloatShown` 与 `isWorkbenchShowing()` 幂等防递归。
+4. **P1-1 调试日志全量清理**：`ExternalLogger.clearAll()` 清空私有 `logs/`（含 `lumetro_debug.log`、`ocr_diag.log`）、旧根目录同名文件与公共 Download/Lumetro 日志并重置 `publicBytes`；`clearDebugData()` 增清 `home/codexweb.log`、`home/flow_diag.log`、`files/logs/`（含 `lumetro_crash.log`）、`exports/debug-*.txt`。失败记录仍由独立按钮控制，不随调试数据删除。
+5. **CI 门禁与文档**：`tools/verify_redline.py` 增 v8.49 落点断言；README badge / `HANDOFF.md` 同步 8.49 / 375。
+
+**验证**：`tools/verify_redline.py` 全过（5 符号 `b015910e / b0b4608f / c1b117e9 / 00e19164 / add62c4f` + 两 HTML `5c02b901 / bf8834de` 不变）；`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 `debug.p12`，v2 签名 SHA-256 `d1bb29c2`，与 v8.41–v8.48 一致，可直接覆盖安装）；构建期修正 `AiConsoleClient.api()` 单参回调与 `ExternalLogger.clearAll` `@JvmStatic` 两处编译错误。
+
+**版本号**：374→375，versionName 8.49-ui-sync-pause。
+**缓存**：零归零（未动任何发给模型的字节、system 前缀与两 HTML）。
+**产物**：`/workspace/Lumetro-v8.49-ui-sync-pause.apk`，195M，MD5 `d9ed8a46be931488792a89756fe1d7fc`，包内 `codexd.py` MD5 `fe8b7b96` 与源码逐字节一致；旧 v8.48 包已归档。
+
+## 2026-12-31 12:20 · v8.48-nav-disambig（高德同名多候选消歧 + 模板先选地点 + 本地算子防竞争）
+
+**依据**（反馈包 `FILE_1798690145458.json`，v8.47 / 373，12:05:14「导航到御金香」+ 12:07:04「导航到丰县」）：用户怀疑「御金香在地图里显示好多重复导致选错」，属实且叠加 4 处机制缺陷。
+
+**根因（代码与日志实证）**：
+1. **同名/近名多候选**：12:05 T7 结果页 5 条「御金香」——金乡县住宅区、石家庄栾城区同名、金乡县「御金香·梧桐院营销中心」、金乡县「御金香超市(御金香店)」、遂平县住宅区；而 12:07「丰县」首条即行政区划精确项「丰县 / 区县 / 江苏省徐州市丰县」，因此顺畅。
+2. **nav_to 模板跳过候选选择**：`_match_flow_template` 的 `nav_to` 在 s4 提交后直接 s5 `tap_nav_cta 路线`，连续 3 次 `unresolved` → `FlowFail -> replan`（04:05:45→04:05:48，白耗 34s），无「先点选一条具体地点」步骤。
+3. **纯编辑页误判**：`_nav_on_route_edit_page` 只凭「起点/终点 + focused editable」判编辑页，高德结果页顶部常驻「终点，御金香」focused 输入框 + 下方 5 条候选，导致 `_nav_min_distance_pick` / `_nav_candidates` 全返回空，本地消歧完全失效，只能交模型自选。
+4. **本地算子竞争 + 陈旧决策残留**：replan 后 T1 同时出现 `local-relocate 845 1894`（按决策帧 OCR 直点「导航」）与 `nav-nearest 116 1840`（最小距离 1.0 公里的「你要去御金香(东门..」）；被中断决策的坐标沿用至 T3 `do_tap 845 1894` → 误入「郁金香超市相关问题在这问！」问答页，再 BACK → 详情页 → `nav-cta` → `nav-dest-fix` → 结果页重开，模型 T7 才自选「御金香·梧桐院营销中心」，全程 9 轮 / `input=42257` / 命中率 83.0%。
+
+**改动（缓存红线：5 符号 + 2 HTML + append-only 逐字节不变；不改 system 前缀）**：
+1. **P0-1 同名候选结构化消歧**：新增 `_nav_plain_label`（剥离 `<font color=&apos;...&apos;>` 与 HTML 实体）、`_nav_exact_rank`、`_NAV_ADDR_REGION_RE`、`_NAV_POI_NOISE_RE`；重构 `_nav_min_distance_pick` 为「精确名称 → 同屏地址行政区划多数派 → 卡片内最小距离」排序，距离只在同卡片内配对，排除异地同名与超市/营销中心等扩展词；`_nav_candidates` 同步剥标签与噪声过滤。
+2. **P0-2 编辑页判据收窄**：`_nav_on_route_edit_page` 仅在键盘展开或下方无行政区划地址行时才判纯编辑页，恢复结果页本地消歧能力。
+3. **P0-3 模板先选地点**：`FLOW_OPS` 与 `_resolve_flow_action` 新增 `tap_nav_dest` 算子（无候选时回退 CTA 不卡流程）；`nav_to` 插入 s5 `tap_nav_dest`，原 s5/s6 顺延 s6/s7。
+4. **P0-4 防算子竞争**：结果页多条同名候选时 `local-relocate-skip` 忽略按陈旧决策帧 OCR 直点「导航」；`nav-nearest` / `nav-cta` 本地自动点击后清理 `_batch_queue` 与未配对的 user 观察，杜绝陈旧坐标被下一轮沿用。
+5. **P1-1 终点纠偏节点优选**：`nav-dest-fix` 优先「终点，」+可编辑节点，避免误选语音对话等节点。
+6. **CI 门禁与文档**：`tools/verify_redline.py` 增 v8.48 落点断言；README badge / `HANDOFF.md` 同步 8.48 / 374。
+
+**验证**：`tools/verify_redline.py` 全过（5 符号 `b015910e / b0b4608f / c1b117e9 / 00e19164 / add62c4f` + 两 HTML `5c02b901 / bf8834de` 不变）；真实帧回放：御金香 T7 帧 `_nav_min_distance_pick` → `(96,379,'御金香')`（金乡县住宅区，排除超市/营销中心/石家庄/遂平），丰县 T4 帧 → `(96,379,'丰县')`（与旧行为一致），T8/T4 路线规划页 CTA 仍命中 `N22`/`N23`。
+
+**版本号**：373→374，versionName 8.48-nav-disambig。
+**缓存**：零归零（未动任何发给模型的字节、system 前缀与两 HTML）。
+**产物**：`/workspace/Lumetro-v8.48-nav-disambig.apk`，195M，MD5 `8bb8f3a06044dcc8d8e034728ecc9b46`，v2 签名 SHA-256 `d1bb29c2`（与 v8.41–v8.47 一致，可直接覆盖安装）；包内 `codexd.py` MD5 `78974292` 与源码逐字节一致；旧 v8.47 包已归档。
+
+## 2026-12-31 11:20 · v8.47-frame-sync（屏幕帧同源校验 + 导航真态严判 + 无障碍设置页反复弹出根治）
+
+**依据**（反馈包 `FILE_1798686495597.json`，v8.46 / 372，10:46:51「导航到张家界」+ 11:05:21「导航到御金香」）：
+1. **屏幕信息确实撕裂（用户判断正确）**：`[OcrSkip] rev=58 pkg=com.autonavi.minimap age=1813~4337ms` 贯穿 11:05:34–11:06:17；`PhoneControl.executeOcr()` 的 5s OCR 缓存复用分支每次 `lastOcrAt = now` 续命，并用 `appendOcrHints(cachedBody, svc)` 把**实时 a11y 节点清单**拼到**旧 OCR 正文**上。11:05 T4 决策帧实证 `【帧编码】sig=fadafce04991 page=detail`，正文 35 行是地点详情页，节点清单却已是路线规划页（`N12 终点，御金香(东门)`、`N23 开始导航，按钮 @802,2136`），模型视野中根本没有「开始导航」文字。
+2. **首页「继续导航」卡片触发假完成**：10:46「导航到张家界」`02:47:37 FlowStep i=6 verify=ok a=tap_node arg=N21 hits=nav_active=1` → `FlowDone tok=0`，但 `page=张家界 · 建始县 · 清江画廊旅 · 游度假区`；根因 `_NAV_ACTIVE_WORDS` 含「继续导航」，高德首页常驻上次行程卡片。
+3. **首页「查路线」误点**：11:05「导航到御金香」`03:05:48 s5 tap 964 971 hits=any_text:路线` 命中高德首页「查路线 @998,1032」，`s6` 连续 3 次 `verify_miss` → `FlowFail -> replan`，T1 模型看到 36 行底图 POI 与「继续导航」，绕行 4 轮 / `input=15731 cached=11264 output=139`（命中率 71.6%）。
+4. **阶段上下文 app 错位**：`03:05:21 StageBegin #44 pkg=com.tencent.workbuddy.app label=app goal=`，向模型注入「编排表 app 必须填 com.tencent.workbuddy.app，禁止重新打开其它应用」，与用户目标「导航到御金香」及前台高德冲突。
+5. **无障碍界面反复弹出**：`MainActivity.checkAllPermissions` 1500ms 定时器、`initApp` 1000ms 定时器、`onActivityResult` 300ms 递归复查三条路径各自 `startActivity(ACTION_ACCESSIBILITY_SETTINGS)`，无全局互斥与冷却；Shizuku 静默恢复写入 settings 期间也会叠加弹设置页。
+
+**改动（缓存红线：5 符号 + 2 HTML + append-only 逐字节不变；不改 system 前缀）**：
+1. **P0-1 OCR 帧同源（原生）**：`PhoneControl.kt` 将 `OCR_REV_TTL_MS` 5000→2500、去掉缓存复用分支的 `lastOcrAt = now` 续命；新增 `ocrFrameTorn(base, hints)` 在复用前用轻量 a11y 节点清单校验正文/节点页型同源，仅高德导航链路命中「开始导航/终点，/切换起终点/路线规划」与正文冲突时强制刷全屏 OCR（记 `OcrTorn`），其它应用缓存命中率零影响。
+2. **P0-2 切片同源兜底**：`_action_data_slice()` 在节点清单含导航 CTA 而 `ocr_lines[:36]` 被裁掉对应锚点时补发 `ocr_lines[:60]`（标记「导航页全量正文（正文与节点同源校验）」），杜绝「详情页正文 + 规划页节点」的撕裂视野。
+3. **P0-3 导航真态严判**：`_NAV_ACTIVE_WORDS` 移除「继续导航/导航设置/重新规划路线」，`_nav_active_state()` 对首页「继续导航」卡片显式返回 False（仅当同屏有 HUD/退出导航锚点才放行），`_NAV_HUD_WORDS` 补「手机卫星信号强」。
+4. **P0-4 首页 CTA 排除**：新增 `_nav_home_page()`，`_NAV_CTA_EXCLUDE` 补「查路线/继续导航」；`_nav_cta_pick()` 在高德首页地图直接返回 None，杜绝误点「查路线 @998,1032」把搜索页退回首页；联想页「路线 @970,550」与规划页「开始导航 @802,2136」保持命中。
+5. **P0-5 阶段归属修正**：`_stage_goal_pkg()` 对「导航/怎么走/前往/路线/地图/高德/百度」口语指令反推高德/百度地图包名，不再把导航任务归到前台 WorkBuddy 并注入错误编排约束。
+6. **P1-1 无障碍设置页统一节流（原生）**：`AccessibilityRecovery.openSettingsIfNeeded(context, tag, force)` 全局 `AtomicBoolean` 互斥 + 30s 冷却 + `isDeclaredEnabled` 短路 + Shizuku 静默恢复 5s 内不弹；`MainActivity.checkAllPermissions` 与 `initApp` 去掉独立设置页跳转、统一走该入口；`WorkbenchManager` 的两处设置入口也并入（手动点击 `force=true` 仍即时打开）。
+7. **CI 门禁与文档**：`tools/verify_redline.py` 增 v8.47 落点断言；README badge / `HANDOFF.md` 同步 8.47 / 373。
+
+**验证**：`tools/verify_redline.py` 与 `verify847.py` 全过（5 符号 `b015910e / b0b4608f / c1b117e9 / 00e19164 / add62c4f` + 两 HTML `5c02b901 / bf8834de` 不变；首页继续导航 False / 真实 HUD True / 规划页 False、首页查路线排除 / 联想页与规划页 CTA 命中、阶段归属、撕裂帧全量正文补发、原生节流落点全过）；历史回归 `verify838–846.py` 全过。
+
+**版本号**：372→373，versionName 8.47-frame-sync。
+**缓存**：零归零（未动任何发给模型的字节、system 前缀与两 HTML）。
+**产物**：`/workspace/Lumetro-v8.47-frame-sync.apk`，195M，MD5 `04be91bc74d864d86322a7c693840bc9`，v2 签名 SHA-256 `d1bb29c2`（与 v8.41–v8.46 一致，可直接覆盖安装）；包内 `codexd.py` MD5 `64970eb0` 与源码逐字节一致；旧 v8.46 包已归档。
+
+## 2026-12-31 10:35 · v8.46-nav-cta（真实截图逐帧对照：键盘 CTA 排除 + 输入框回显排除 + 终点一致性 + 驳回污染清除）
+
+**依据**（反馈包 `FILE_1798683541820.json`，v8.45 / 371，10:05:30「导航到长沙」+ 用户 10:08 三张真实截图对照）：
+1. 真实截图正确路径仅需 **2 步零 token**：图1 搜索「长沙」联想页首行「长沙市 导航过」右侧直接有「路线 @970,550」；图2 长沙市详情页底部有「导航 / 路线」；图3 路线规划页底部「开始导航 @802,2136」。
+2. 实际跑了 **12 轮、input=44796 cached=36480 output=344（命中率 81.4%）**，且导航到错误地点「鱼山中心酒家」，最后常驻条还显示 `❌ 未能确认完成`：
+   - `02:06:07 FlowStep i=5 verify_miss a=tap arg=842 2103` → `02:06:09/11 unresolved op=tap_nav_cta 路线 ×2` → `FlowFail -> replan`；`842,2103` 是键盘区输入法候选行，不是图1 的「路线 @970,550」。
+   - T1 wait / T2–T3 sense 空转 3 轮（前台 `com.vivo.systemuiplugin`），T4 帧退回高德首页地图 36 行，含底图 POI「鱼山中心酒家 @654,877」。
+   - T5 本地 `nav-nearest · 194 231` 把起终点编辑页终点输入框回显「长沙市 @194,231」当结果列表首项点击；与模型 T5 决策 `text 鱼山中心酒家` 并发竞争，T6 `tap_node N13 + text 鱼山中心酒家` 覆盖终点框，T8 `local-relocate` 又点输入框回显「鱼山中心酒家 @201,248」点空。
+   - T10 模型在路线规划页 `finish` 被 `finish-reject`；T11 `tap_node N22`「开始导航 @802,2136」进入真实导航 HUD（手机卫星信号强 / 无名道路 / 高德鹰眼守护）；T12 模型 `finish` 仍被 `policy-stop unverified_completion` 拦截。动态实证 `goal_achieved('导航到长沙', HUD)` 返回 `('achieved','屏幕确认进入真实导航态')`，根因是 `goal_reject_count[0] >= 1` 无条件触发 policy-stop 的历史驳回污染。
+
+**改动（缓存红线：5 符号 + 2 HTML + append-only 逐字节不变；不改 payload/messages/system 前缀）**：
+1. **P0-1 键盘区 CTA 排除**：新增 `_nav_keyboard_active()` / `_nav_keyboard_cutoff()`（`>=2` 个键帽特征词判键盘展开，cutoff = 0.65h）；`_nav_cta_pick()` 过滤节点与 OCR 行中 `y >= cutoff` 的键盘区，杜绝命中「路线 @842,2103」输入法候选行；真实截图1/2/3 的「路线 @970,550」「路线 @880,2320」「开始导航 @802,2136」均可命中。
+2. **P0-2 输入框回显排除**：新增 `_nav_input_box_y()` / `_nav_on_route_edit_page()`；`_nav_candidates()` 与 `_nav_min_distance_pick()` 在起终点编辑页直接返回空，`_nav_min_distance_pick()` 与 `_tap_text_frame_xy()` 跳过 focused/editable 输入框同 y±80 的回显行（保留提交/功能词），杜绝「长沙市 @194,231」「鱼山中心酒家 @201,248」被当结果项点击；结果页最小距离直选保持生效。
+3. **P0-3 目的地一致性硬校验**：新增 `_nav_dest_mismatch()` 与 `_nav_dest_fixed` 状态；视觉闭环 `_nav_ctx` 分支每轮核对高德「终点，X」节点是否包含 `_nav_parse(goal)` 目标词，偏离时本地 `tap_node` 终点框 + `text` 目标词纠偏一次（重置 `_nav_picked/_nav_auto_cta`），仍不一致则 `policy-stop nav_dest_mismatch` 主动止损，绝不点「开始导航」去错误地点。
+4. **P1-1 历史驳回污染清除**：`_verdict` 初始化为 `"unknown"`；`goal_achieved` 返回 `achieved` 时清零 `goal_unconfirmed[0]`，policy-stop 条件收紧为 `goal_unconfirmed[0] or (goal_reject_count[0] >= 1 and _verdict != "achieved")`，避免「曾驳回一次→此后真达成仍标 ❌」。
+5. **CI 门禁与文档**：`tools/verify_redline.py` 增 v8.46 四项落点断言；README badge / `HANDOFF.md` 同步 8.46 / 372。
+
+**验证**：`tools/verify_redline.py` 与 `verify846.py` 全过（5 符号 `b015910e / b0b4608f / c1b117e9 / 00e19164 / add62c4f` + 两 HTML `5c02b901 / bf8834de` 不变；反馈包真实键盘帧、三张真实截图 CTA、T5/T6/T8 编辑页与输入框回显、终点一致性、真实 HUD 判达成全过）；历史回归 `verify838–845.py` 全过。
+
+**验证与产物**：`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 `debug.p12`，v2 签名 SHA-256 `d1bb29c2`，与 v8.41–v8.45 一致，可直接覆盖安装）；`/workspace/Lumetro-v8.46-nav-cta.apk`，195M，MD5 `516e0cf50e543e2a9535ca7f56bc6dfc`，versionCode 372，包内 `codexd.py` MD5 `46a6db24` 与源码逐字节一致。旧 v8.45 APK 已归档。
+
+**版本号**：371→372，versionName 8.46-nav-cta。
+**签名**：debug key（SHA-256 `d1bb29c2`），可直接覆盖安装。
+**缓存**：零归零（未动任何发给模型的字节、system 前缀与两 HTML）。
+
+## 2026-12-31 09:30 · v8.45-nav-nearest（导航最小距离直选 + 路线/导航按钮优先 + 多余小动作清理）
+
+**依据**（反馈包 `FILE_1798679955815.json`，v8.44 / 370，09:14–09:19 共 3 个任务）：
+1. `[12-31 09:15] 导航到御金香` 失败 `已停止 / stale_screen_rev`：`nav_to` s1–s4 零 token 通过后 s5 `action_fail a=tap_text arg=路线` → `FlowFail -> replan`；收手视觉闭环后 T1 模型又 `tap 851 204`「先点搜索框，重新输入目的地」（点到 N26 无文字图标按钮，把结果页退回首页），T2 `nav-nearest · 351 337` 已命中首项「御金香」却紧接 T3 `wait 800` 空转；T4 用**陈旧决策帧 OCR 坐标** `tap_text 御金香 → 351,337` 误点进「相册/品色/写评价」评价弹窗；T5 `key BACK`；T6 决策帧 OCR 正文与实时节点清单严重错位（正文仍是评价弹窗 9 行，节点清单已是结果列表 `N4 御金香 @540,527 / N5 1.7公里 / N10 御金香15栋 / N11 1.6公里`），`tap_node N4` 派发后 `unknown-input` → `policy-stop stale_screen_rev step=6`。全轮 `in=20804 cached=18176 命中率=87.4% 全价=2628`，几乎全是多余小动作与空转。
+2. `[12-31 09:16] 拼多多搜玩具`：T2–T9 往返 `tap 492 157 → tap_node N5 → text 玩具 → tap_node N7(frame-refresh) → tap_node N8(987 189) → wait 800 → key ENTER → tap_text 玩具 @42,294`，最终 T10 在结果页 `finish` 被 `finish-reject ✗ 当前仍在搜索结果页，尚未进入具体内容` 驳回，多绕 1 轮；根因 `_SEARCH_GOAL_RE` 不含「搜玩具」这类「搜+名词」口语，`_is_search_goal=False` 触发了播放护栏。
+3. 正向验证：`B站听歌`（`FlowDone play_random` → `DiceRoll relax music->cards n=2` → `chosen=2:01`）正常。
+
+**改动（缓存红线：5 符号 + 2 HTML + append-only 逐字节不变；不改 payload/messages/system 前缀）**：
+1. **P0-1 导航目的地最小距离本地直选**：新增 `_nav_min_distance_pick(screen, dest, region)`——节点清单 + OCR 双源解析距离（`公里/千米/km/米/m`，米换算公里），名称与距离拆成相邻节点/行时按 y 就近配对，按距离数值升序选最小；无距离标注回退列表首项。视觉闭环 `nav-nearest` 由「默认首项」升级为「最小距离优先」，并检测点选后屏幕签名未变时立即停止本地连点，防 `stale_screen_rev`。
+2. **P0-2 「路线/导航」按钮优先**：新增 `_nav_cta_pick(screen, prefer, for_flow)`（节点清单 a11y 优先 → OCR 坐标兜底，按 `开始导航/路线/导航` 词序匹配，排除「导航过/导航到/深度搜索/路线规划」等非按钮词）；新增流程算子 `tap_nav_cta`，`nav_to s5/s6` 由固定 `tap_text 路线/开始导航` 改为按钮优先且 `s5 on_fail=wait max_retry=2`（不再一失败就 replan）；视觉闭环在 `nav-nearest` 后本地依序点「路线 → 开始导航」（上限 3 次、屏幕无变化即止损），`_nav_active_state` 为真即零 token 完成。
+3. **P1-1 多余小动作清理**：`_SEARCH_GOAL_RE` 补「搜+名词」口语（`搜玩具/搜手机壳`），消除纯搜索任务在结果页误 `finish-reject` 多绕 1 轮；本地导航闭环接管选点与 CTA，消除模型误点搜索框、重复 wait、陈旧决策帧坐标误点评价弹窗与 `FlowFail -> replan` 烧 token。
+4. **CI 门禁与文档**：`tools/verify_redline.py` 增 v8.45 落点断言；README badge / `HANDOFF.md` 同步 8.45 / 371。
+
+**验证**：`tools/verify_redline.py` 与 `verify845.py` 全过（5 符号 `b015910e / b0b4608f / c1b117e9 / 00e19164 / add62c4f` + 两 HTML `5c02b901 / bf8834de` 不变；反馈包 T6 真实节点清单实测最小距离选中 `御金香15栋 1.6km`、OCR 分行+米单位 `0.85km`、CTA 节点优先、`nav_to s5/s6` 算子解析、口语搜索识别全过）；历史回归 `verify833/838–844.py` 全过。
+
+**验证与产物**：`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 `debug.p12`，v2 签名 SHA-256 `d1bb29c2`，与 v8.41–v8.44 一致，可直接覆盖安装）；`/workspace/Lumetro-v8.45-nav-nearest.apk`，195M，MD5 `280607d77efa74fca281edbc269eef56`，versionCode 371，包内 `codexd.py` MD5 `52b0eee0` 与源码逐字节一致。旧 v8.44 APK 已归档。
+
+**版本号**：370→371，versionName 8.45-nav-nearest。
+**签名**：debug key（SHA-256 `d1bb29c2`），可直接覆盖安装。
+**缓存**：零归零（未动任何发给模型的字节、system 前缀与两 HTML）。
+
+## 2026-12-31 08:35 · v8.44-nav-hud（高德导航 HUD 真实态统一判定 + 主编排流式重试 + 失败文案去 ✅）
+
+**依据**（反馈包 `FILE_1798676457039.json`，v8.43 / 369，23:44–08:20 共 7 个任务，2 个失败）：
+1. `[12-30 23:47] 导航到吉林`：`已执行最多 16 步视觉操作，未能确认完成：点击路线并等待页面加载`；T7 点击「导航」后 observe 已是 `手机卫星信号弱 @679,164 / 无名道路 @526,225`（28 行真实导航 HUD），T9 起连续 9 轮无效 tap/wait、2 次本地消化保缓存轮，最终 `in=48192 cached=43776 命中率=90.8% 全价=4416` 全耗。
+2. `[12-30 23:48] 去B站听小说`：`模型服务响应中断（15s 未收到后续数据），请稍后重试`；该轮 `input=0 cached=0 output=0`，主编排填入式表请求阶段即失败（DeepSeek SSE 续读停顿 >15s，无自动重试）。
+3. `[12-31 08:17] 导航到鼎立亨通`：T7 点击「开始导航」后 observe 已是 `手机卫星信号弱 @682,172 / 无名道路 @532,224`（41 行），T12 模型 `finish` 被 `finish-reject ✗ 原因=目标似乎未完成：未进入真实导航态` 驳回，T14 `policy_stop job=... reason=unverified_completion step=14`，常驻条却仍显示 `✅ 未能确认完成（本地未验证到目标达成，禁止宣称完成）`，`in=70697 cached=64768 命中率=91.6% 全价=5929`。
+4. 正向验证保留：`08:07 淘宝搜索手机壳`（纯本地确定性前缀 661/512，零视觉轮）、`08:08 拼多多搜玩具`（85.9% 命中率，成功）、`08:16 B站听歌`（`FormCompile play_random` → `DiceRoll face=2 chosen=2026年度热歌热梗串烧` → `media_sense confirmed=playing`）、`08:16 随机播放`（`DiceRoll face=6 chosen=0耳騒…` → `media_sense confirmed=playing`）。
+
+**根因（代码实证）**：v8.43 P0-2 为杜绝「吉林市天气」假完成，在 5 处硬编码只认「导航中/正在导航/退出导航/结束导航」，且把「剩余」列为排除词。实测 vivo/Android 16 上高德导航 HUD 顶部显示的是「手机卫星信号弱 + 道路名」、底部「高德鹰眼守护 + km/h」，**并不出现上述 4 个词**；路线规划页反而显示「剩余 XX 公里」。于是真实导航态被 `goal_achieved` 判 `not_yet`、`nav_to s6` 判失败、模型 `finish` 被 `finish-reject` 驳回，进而 `policy_stop` / 16 步耗尽。这是 v8.43 修复假完成时引入的过严误伤。
+
+**改动（缓存红线：5 符号 + 2 HTML + append-only 逐字节不变；不改 payload/messages/system 前缀）**：
+1. **P0-1 导航真实态统一判定**：新增 `_nav_active_state(screen)`——强锚点（导航中/正在导航/退出导航/结束导航/正在前往/继续导航/导航设置/高德鹰眼守护/偏航/重新规划路线/已到达目的地）或 HUD 组合（`km/h` + `手机卫星信号弱` 同时出现）判真实导航态，保留排除「深度搜索/订票/路线规划」；统一接入 `goal_achieved()`、`nav_to s6`（新增流程谓词 `nav_active` 并移除过宽的 `not_text:剩余`）、`_boarding_done` 后、`_force_full` 强制全发 4 处。天气/搜索/路线规划页仍一律不算达成。
+2. **P1-1 主编排流式中断自动重试**：填入式编排 `direct_chat` 遇「15s 未收到后续数据 / 首字节超时 / 响应超时」且用户未取消时，以**同一 messages 逐字节重发一次**（缓存前缀完全不变、首轮已预热前缀），`ttfb_timeout` 放宽到 25s；非超时/取消不重试。
+3. **P1-2 失败文案去 ✅ 与阶段记忆隔离**：`_stage_on_task_done()` 增 `ok` 参数，失败/未确认完成绝不把失败文案写进 `done/goals`，只刷新当前页与 `last_fail`；常驻条按 `_done_failed` 显示 `❌ ` 而非 `✅ `。
+4. **CI 门禁与文档**：`tools/verify_redline.py` 增 v8.44 落点断言；README badge / `HANDOFF.md` 同步 8.44 / 370。
+
+**验证**：`tools/verify_redline.py` 与 `verify844.py` 全过（5 符号 `b015910e / b0b4608f / c1b117e9 / 00e19164 / add62c4f` + 两 HTML `5c02b901 / bf8834de` 不变；两组真实高德 HUD 与 4 组天气/搜索/路线规划/首页用例动态验证；`nav_active` 谓词与失败不写 `done/goals` 动态验证）；历史回归 `verify833/838–843.py` 全过。
+
+**验证与产物**：`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 `debug.p12`，v2 签名 SHA-256 `d1bb29c2`，与 v8.41–v8.43 一致，可直接覆盖安装）；`/workspace/Lumetro-v8.44-nav-hud.apk`，195M，MD5 `38326ba6f215930d7b2fe32096c5aeb5`，versionCode 370，包内 `codexd.py` MD5 `2f73741c` 与源码逐字节一致。旧 v8.43 APK 已归档。
+
+**版本号**：369→370，versionName 8.44-nav-hud。
+**签名**：debug key（SHA-256 `d1bb29c2`），可直接覆盖安装。
+**缓存**：零归零（未动任何发给模型的字节、system 前缀与两 HTML）。
+
+## 2026-12-30 23:35 · v8.43-abort-race（取消并发关闭竞态根治 + 导航真实态硬校验）
+
+**依据**（反馈包 `FILE_1798643909330.json`，v8.42 / 368，23:11–23:18 共 5 个任务）：
+1. `[12-30 23:15] B站听小说` 归档失败原因 `'NoneType' object has no attribute 'close'`；对应 `15:15:49 conn_ledger seq=124 reason=except hold=42.105s` → `seq=125 ev=abort` → `direct_chat diag ... ttfb=11.125s body=0.000s total=42.402s stage=ttfb err=`（错误字段为空）；`23:15:49.550 status=出错 bodyLen=56`。该问题 v8.41 已有同类记录（20:04/20:06 淘宝熊猫），此前只加 `.close()` None 守卫未治根因。
+2. `23:11 导航到吉林`：`15:11:45 FlowStep i=5 action_fail a=tap_text arg=路线` → `FlowFail ... -> replan` → `15:12:25 StageContinue #33 ... done=已查到吉林市天气：今天（12月30日）阴转小雪...`，把天气页当导航完成，旧 `goal_achieved` 对该屏返回 `unknown` 直接放行。
+3. 正向验证保留：`23:15:59「去B站听小说」` v8.42 泛播放修复实证成功——`FormPromote play_random` → `FlowDone steps=4 tok=0` → `DiceRoll face=3 hit=1 chosen=小说爽文一口气看完 candidates=3` → `StageContinue done=已完成：🎲 随机播放「小说爽文一口气看完」`。
+
+**根因（代码实证）**：CPython `http.client.HTTPResponse._close_conn()` 为 `fp = self.fp; self.fp = None; fp.close()` 非原子。v8.41 的 `_dc_abort_active()` 在用户停止时从取消线程调用 `conn.close()`，而 `direct_chat` 读线程仍在 `for _raw in resp:` / `with _resp as resp:` 中，异常退出时 `HTTPResponse.__exit__` 也调 `close()`；两线程并发命中 `fp is None` → `AttributeError: 'NoneType' object has no attribute 'close'`。该 `AttributeError` 穿透 `direct_chat` 的 `except (HTTPException, OSError, ValueError)`，被填入式编排 `except Exception` 原样作为 `msg` 发给用户与 `FailedTaskStore`，同时留下 `stage=ttfb err=`（空）的台账指纹。
+
+**改动（缓存红线：5 符号 + 2 HTML + append-only 逐字节不变；不改 payload/messages/system 前缀）**：
+1. **P0-1 取消竞态根治**：`_dc_abort_active()` 只 `sock.shutdown(SHUT_RDWR)` + `sock.close()`，不再调用 `conn.close()`；底层 socket 断开让读线程立即收到 OSError/EOF，由读线程独占关闭 `HTTPResponse`，消除并发 `_close_conn()` 竞态。取消即断语义不变、零 token。
+2. **P0-1 异常分类兜底**：`direct_chat` 的 `except` 扩为 `(HTTPException, OSError, ValueError, AttributeError)`，命中 `NoneType`/`has no attribute 'close'` 统一转中文「模型连接已中断（连接被取消或服务波动），请稍后重试」，台账记 `err=neterr`，绝不裸露底层异常文案。
+3. **P1-1 流式续读超时**：主编排 `ttfb_timeout=15` 此前仅保护首字节，首块到达后恢复 120s 导致 23:15:07 首块 11.125s 后续读又卡 31s。改为收齐首个完整 JSON 前保持 15s 分块读超时，收齐后恢复默认超时再 drain；已收到首块时超时文案改「模型服务响应中断（15s 未收到后续数据）」。仅传输层超时，不改请求字节与缓存。
+4. **P0-2 导航真实态硬校验**：`goal_achieved()` 增导航专项三态——目标含导航词且 `_nav_parse` 命中时，必须出现「导航中/正在导航/退出导航/结束导航」且不含「深度搜索/订票/路线规划/剩余」才判 `achieved`，否则 `not_yet` 并驳回「未进入真实导航态：需点『路线』→『开始导航』，天气/搜索/路线规划页均不算完成」；两次驳回后走 `policy-stop` 归档失败，杜绝天气页假完成。与 `nav_to s6` 同一锚点口径。
+5. **CI 门禁**：`tools/verify_redline.py` 新增 `check_stability()`（AST 校验 `_dc_abort_active` 无 `conn.close()` 调用、`AttributeError` 兜底、导航态硬校验），接入 `.github/workflows/build.yml` 既有门禁；README badge 与 `HANDOFF.md` 版本同步 8.43 / 369。
+
+**验证**：`tools/verify_redline.py` 与 `verify843.py` 全过（5 符号 `b015910e / b0b4608f / c1b117e9 / 00e19164 / add62c4f` + 两 HTML `5c02b901 / bf8834de` 不变；模拟取消只断 socket、`conn.close()` 0 次；注入 `AttributeError("'NoneType' object has no attribute 'close'")` 动态验证对外中文文案；`goal_achieved` 5 组导航/非导航用例全过）；历史回归 `verify838/839/840/841/842.py` 全过。
+
+**验证与产物**：`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 `debug.p12`，v2 签名 SHA-256 `d1bb29c2`，与 v8.41/v8.42 一致，可直接覆盖安装）；`/workspace/Lumetro-v8.43-abort-race.apk`，195M，MD5 `660a7cdc2b41b349c229c4244e4bd2a4`，versionCode 369，包内 `codexd.py` MD5 `de4aa8be` 与源码逐字节一致。旧 v8.42 APK 已归档。
+
+**版本号**：368→369，versionName 8.43-abort-race。
+**签名**：debug key（SHA-256 `d1bb29c2`），可直接覆盖安装。
+**缓存**：零归零（未动任何发给模型的字节、system 前缀与两 HTML）。
+
+## 2026-12-30 23:01 · v8.42-security-hardening（代码审查 P0/P1/P2 全量 + 测试日志四项功能修复）
+
+**依据**：① `LumetroLauncher3_代码审查报告.md`（HEAD `9f6a739`，5 项 P0 高危、8 项 P1 稳定性/性能、6 项 P2 工程化，缓存红线五符号与两 HTML 经实测未破，仅 `HANDOFF.md` 基线表过期）；② 反馈包 `FILE_1798641825299.json`（v8.41 / 367，22:26–22:27 两轮）：「B站听小说」被 `_task_slot_state` 判 `generic_play` 缺槽位，零 token 挂起追问「还没确定要听/看/搜什么」；回复「听小说」后 `FormParse intent=play slots=keyword,pick route=visual`，`FormCompile steps=0`，仍追问「具体要听哪一首歌或哪个歌单」；另 `14:25:58 DiceRoll skip too_few_music n=1 goal=B站听歌` → 12 步 `wait/sense` 空转至 `policy_stop passive_wait_stall`。
+
+**改动（缓存红线：5 符号 + 2 HTML 逐字节不变，append-only 稳定）**：
+
+**P0 安全五项**
+1. **P0-1 OCR 桥接**：移除公开固定 `TOKEN="cx-ocr-bridge-2026"`，改每安装随机 256-bit Token 存私有 SharedPreferences；新增 `OcrBridgePairActivity` 用户显式配对确认（展示调用方包名与签名指纹），`OcrBridgeReceiver` 同时校验调用方包名/签名（同签名自动信任）+ 动态 Token（常量时间比较），新增 `ACTION_PAIR`；Manifest 注册配对 Activity。
+2. **P0-2 目录穿越**：`WebConsoleActivity` 新增 `ALLOW_RECEIVE_KINDS` 与 `safePayloadDir()` canonical path 逃逸校验，`safeName` 收紧为 `[A-Za-z0-9._-]+` 且禁隐藏文件，移除对动态写入文件的 `setExecutable(true,false)`。
+3. **P0-3 JS Bridge 外溢**：`allowBoxOrigin`/`openBoxConsole` 仅放行 loopback 与用户配置 `backendHost`；新增 `isTrustedOrigin()` + `syncJsInterfaces()`，在 `onPageStarted`/`onPageFinished` 对非可信 origin 移除 `CXNative`/`CXPhoneBridge`，回到本地再注入。
+4. **P0-4 天气 API Key**：移除 `WeatherFetcher.kt` 两个硬编码和风天气 Key，改 `setApiKey()/apiKey()` 从用户私有配置读取，无 Key 优雅降级（主搜索天气本就走 Open-Meteo 免费无 Key）。**仍需用户在和风控制台吊销原两个 Key。**
+5. **P0-5 凭据脱敏**：`codexd.py` `SECRET_RE`/`EXPORT_SECRET_RE`、`BackendService.SECRET`、`ExternalLogger` 均补 `cxkey=`/`x-cx-key`/`cx_lan=`/`launch_key`/`pin=` 脱敏，公共 Download 日志落盘前二次脱敏。
+
+**测试日志四项功能修复**
+6. `_task_slot_state` 泛品类授权扩至「听小说/听书/有声书/播客」，不再零 token 挂起追问；`_match_flow_template` 泛 `play_random` 关键词映射「小说」「音乐」。
+7. `compile_form_to_flow` 新增本地泛播放提升：`intent=play` + `app` + `keyword` + `pick=any/none` 且 `route=visual` 时零 token 编译为 `play_random`（**不改 `ORCH_FILL_PROMPT` 一个字节**），slot_gate 追问文案泛化为「具体要听/看哪一条」。
+8. `_dice_candidates` 将「有声小说/有声书/完整榜单」改为仅排除 `len<=6` 短分类标签，保留「【有声小说】三体全集 第1集」等真实长标题；`_dice_pick` 音乐候选不足 2 时放宽到真实结果卡片并优先避开小说/评书，消除 `too_few_music` → 12 步被动空转。
+
+**P1 稳定性/性能**
+9. `WebConsoleActivity.onDestroy()` 遍历 `slotWebs` 逐一 removeJavascriptInterface → stopLoading → clearHistory → destroy → removeAllViews → 置 null，并 `ui.removeCallbacksAndMessages(null)`；`WorkbenchManager.loadAppsFromPackageManager()` 由 O(N) 次 Binder IPC 降为 2 次；`DevicePump.stop()` 中断旧线程并在 `execute` 前二次校验实例身份；guard 存活时每 4 轮才探一次端口（保活 WakeLock 不动）。
+10. `codexd.py` 新增 `BoundedServer`（32 并发信号量 + 60s 连接读超时），`EXEC_MAX_TIMEOUT` 900→300；`WorkbenchStyle.kt` 43 处 `prefs.getString(...)!!` 改 `?: default`；Room 三件套统一 2.6.1、去重 core 声明（Kotlin stdlib force 因离线缓存仅到 1.9.22 暂留）。
+
+**P2 工程化**
+11. 删除 Manifest 重复 `SYSTEM_ALERT_WINDOW`/非标准 `SYSTEM_OVERLAY_WINDOW` 与显式 `usesCleartextTraffic`；删除重复 `components/inspire/SmartSegmenter.kt` 并让 `OcrProcessor` 显式引用 `inspire.SmartSegmenter`；OCR 模型压缩 preset `9|EXTREME`→`6`；`tools/verify_redline.py` 入库并接入 CI 门禁（移除过期 sed）；刷新 README badge/权限/日志说明与 `HANDOFF.md` 红线基线表。
+
+**受红线约束保留 / 需外部操作**：`ui/index.html`、`ui/chat.html` 为两 HTML 红线，P1-6 前端可见性轮询与 P2-1 四份 HTML 合并未动；P2-2 巨型类拆分与 `backup_workbench/`、`github/` 归档保留；OCR 桥接调用方需先走一次 `ACTION_PAIR` 用户配对；天气 Key 需在服务商控制台吊销。
+
+**验证与产物**：`tools/verify_redline.py` 与 `verify842.py` 全过（5 符号 `b015910e / b0b4608f / c1b117e9 / 00e19164 / add62c4f` + 两 HTML `5c02b901 / bf8834de` 不变）；`verify841.py`、`verify840.py`、`verify839.py`、`verify838.py`、`verify833.py`（v8.20–v8.33 全回归与包内一致）全过；`assembleRelease --offline` BUILD SUCCESSFUL（同密钥 PKCS12 签名，SHA-256 `d1bb29c2` 与 v8.41 一致，可直接覆盖安装）；`/workspace/Lumetro-v8.42-security-hardening.apk`，195M，MD5 `c66ab6a65e4ab47b881dadc161022847`，versionCode 368；旧 v8.41 已归档。**分享卡**：23:08 推送成功。
+
 ## 2026-12-30 20:46 · v8.41-p0-p2（P0→P2 全量 + 语义同帧短消息：短屏全发 / 决策帧对齐 / TTFB 15s / batch 提交续跑 / 无变化不发全屏）
 
 **依据**（反馈包 `FILE_1798632458453.json`，v8.40 / 366，20:01–20:07 五轮，用户点名「拼多多 15 行只给 3 行」及「识屏有浪费嫌疑」）：① 20:03「拼多多搜熊猫」T7 `observe 已看屏 · 15 行`，决策轮 8 只收到 3 行（`可日 @810,138 / 打开「一键找同款」… / 去设置 @472,2088`），模型误判弹窗连按 3 次 BACK 到 `back-limit`，40,290 input / 命中 84.8%；② T5 模型按切片 OCR「搜索 @924,156」决策 `tap_text 搜索`，本地 `_relocate_tap` 却用完整帧节点 N7「搜索 @987,189」改写成 `tap 987 189`，落在拍照搜索图标，直接触发误入拍照搜索页；③ batch `[tap_node, text 熊猫, tap_node N7]` 中 text 走 `local_text_retry` 重输后队列里的提交键 N7 丢失，白多花 1~2 轮；④ 20:04/20:06 两次「淘宝搜索熊猫」卡主编排 `ttfb` 96.5s / 22.3s（`timeout=120`），停止后归档 `'NoneType' object has no attribute 'close'`；⑤ 20:01 拉萨 0 token 假完成（`FlowStep verify=ok` 无命中词日志，`task_completeness kind=nav complete=1 deterministic=1` 背书）；⑥ 20:06「B站听歌」`FlowHit abort console_self` 白烧 1 轮；⑦ 20:06「打开淘宝」阶段页串台仍显示拼多多；⑧ 逐轮核算 20:03 全价 token（每轮 403~715），确认缓存命中只覆盖历史前缀、每轮新 append 整屏观察段按全价计费，T8–T10 同屏重发可压 ~22%。

@@ -94,6 +94,17 @@ object ExternalLogger {
         "失败", "错误", "异常", "崩溃",
     )
 
+    // v8.42 P0-5: 公共 Download 日志可被其他 App 读取，落盘前二次脱敏 LAN PIN /
+    // launch_key / cxkey / 会话 Cookie，防止凭据随日志外泄。
+    private val secretRe = Regex(
+        "(?i)(cxkey=[A-Za-z0-9._-]{8,}|x-cx-key:\\s*[A-Za-z0-9._-]{8,}"
+            + "|cx_lan=[A-Za-z0-9._-]{8,}|launch_key[=:\\\" ]+[A-Za-z0-9._-]{8,}"
+            + "|pin[=:\\\" ]+[0-9]{4,6}|sk-[A-Za-z0-9_-]{16,}"
+            + "|bearer\\s+[A-Za-z0-9._-]{12,}|token[=:\\\" ]+[A-Za-z0-9_-]{12,})"
+    )
+
+    private fun redact(s: String): String = secretRe.replace(s, "***")
+
     private fun isCritical(tag: String, msg: String): Boolean {
         val t = tag.lowercase(Locale.ROOT)
         val m = msg.lowercase(Locale.ROOT)
@@ -104,7 +115,7 @@ object ExternalLogger {
 
     @JvmOverloads
     fun log(tag: String, msg: String, force: Boolean = false) {
-        val line = "[${fmt.format(Date())}][$tag] $msg"
+        val line = redact("[${fmt.format(Date())}][$tag] $msg")
         try { Log.i(TAG, line) } catch (_: Exception) {}
         if (!ENABLED || (!force && !isCritical(tag, msg))) return
         val ctx = appContext ?: return
@@ -252,4 +263,40 @@ object ExternalLogger {
 
     /** 供 UI 主动导出：返回日志文件绝对路径（保底路径），可能为 null。 */
     fun dumpPath(): String? = appContext?.let { primaryExternalFile(it).absolutePath }
+
+    /** v8.49 P1-1: 清空全部调试日志落盘（私有 logs 目录含 ocr_diag.log、
+     *  旧版根目录同名文件、公共 Download/Lumetro 日志），并重置 publicBytes
+     *  计数，避免清空后旧计数仍触发无谓轮转。 */
+    @JvmStatic
+    @Synchronized
+    fun clearAll(context: Context) {
+        val ctx = context.applicationContext
+        val dir = File(ctx.getExternalFilesDir(null), "logs")
+        if (dir.isDirectory) {
+            dir.listFiles()?.forEach { runCatching { if (it.isFile) it.delete() } }
+        }
+        runCatching { File(ctx.getExternalFilesDir(null), FILE_NAME).delete() }
+        synchronized(publicLock) {
+            publicBytes = 0L
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val uri = publicUri
+                        ?: queryDownloadUri(ctx, Uri.parse("content://media/external/downloads"))
+                    if (uri != null) {
+                        ctx.contentResolver.openOutputStream(uri, "wt")?.use { it.write(ByteArray(0)) }
+                        publicUri = uri
+                        return@synchronized
+                    }
+                }
+            } catch (_: Exception) {}
+            try {
+                @Suppress("DEPRECATION")
+                val pub = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    SUB_DIR
+                )
+                File(pub, FILE_NAME).writeText("")
+            } catch (_: Exception) {}
+        }
+    }
 }

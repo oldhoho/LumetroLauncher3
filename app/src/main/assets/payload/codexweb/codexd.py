@@ -10,6 +10,7 @@ pinned-IP connections so it cannot be abused to probe the intranet.
 import base64
 import collections
 import hashlib
+import html
 import hmac
 import http.client
 import ipaddress
@@ -45,7 +46,7 @@ PREVIEW = 2 * 1024 * 1024
 # Direct command execution (terminal tool). Overridable for local tests.
 SHELL_BIN = os.environ.get("CX_SHELL", "/bin/sh")
 EXEC_DEFAULT_TIMEOUT = 30
-EXEC_MAX_TIMEOUT = 900          # long installs (apktool pulls a JRE) need minutes
+EXEC_MAX_TIMEOUT = 300          # v8.42 P1-5: 同步 exec 上限由 900s 降至 300s，长任务引导 async
 EXEC_MAX_OUTPUT = 512 * 1024
 ASYNC_JOBS = {}                 # background exec jobs, pruned by TTL
 ASYNC_LOCK = threading.Lock()
@@ -285,9 +286,14 @@ REASONING_REPLAY_BUDGET = 8000   # review-page display cap, NOT sent to the API
 # the frozen summary (and thus the whole prefix) stays byte-stable for turns.
 REANCHOR_TARGET = 0.45
 SESSION_RE = re.compile(r"^s-\d{6}-\d{4}-[0-9a-z]{4}$")
+# v8.42 P0-5: 补齐 cxkey / X-CX-Key / cx_lan cookie / PIN / launch_key 脱敏，
+# 防止 LAN PIN、per-boot launch_key 与会话 Cookie 随 codexweb.log/反馈包外泄。
 SECRET_RE = re.compile(
     r"(?i)(sk-[A-Za-z0-9_\-]{6,}|bearer\s+[A-Za-z0-9._\-]{6,}"
-    r"|(?<=token[=:\" ])[A-Za-z0-9_\-]{12,}|(?<=\"token\":\")[A-Za-z0-9_\-]{12,})"
+    r"|(?<=token[=:\" ])[A-Za-z0-9_\-]{12,}|(?<=\"token\":\")[A-Za-z0-9_\-]{12,}"
+    r"|(?<=cxkey=)[A-Za-z0-9._\-]{8,}|x-cx-key:\s*[A-Za-z0-9._\-]{8,}"
+    r"|(?<=cx_lan=)[A-Za-z0-9._\-]{8,}|launch_key[=:\" ]+[A-Za-z0-9._\-]{8,}"
+    r"|(?<=\"pin\":\")[0-9]{4,6}|(?<=pin[=:])[0-9]{4,6})"
 )
 LOG_LOCK = threading.Lock()
 LOG_PATH = os.path.join(ROOT, "codexweb.log")
@@ -1212,6 +1218,40 @@ def _nav_parse(goal):
     return _nav_parse_detail(goal)[0]
 
 
+# v8.44 P0-1: 高德导航 HUD 真实态统一判定。反馈包 23:44「导航到吉林」与
+# 08:17「导航到鼎立亨通」实证：T7 已进入真实导航（手机卫星信号弱 / 无名道路 /
+# 高德鹰眼守护 / km/h / 滨河一路），但 v8.43 硬编码只认「导航中/正在导航/
+# 退出导航/结束导航」，导致 finish-reject、policy_stop、16 步耗尽与 ~10K 全价
+# token 浪费。以「强导航锚点 OR HUD 组合锚点」识别真实导航态，仍排除搜索/路线
+# 规划页，杜绝把天气/深度搜索误判完成。纯本地、零 token、不碰缓存前缀。
+# v8.47: 移除「继续导航 / 导航设置 / 重新规划路线」——高德首页常驻上一次行程的
+# 「继续导航」卡片（反馈包 10:46「导航到张家界」s6 命中它即假完成，page 仍停在
+# 「张家界 · 建始县 · 清江画廊旅 · 游度假区」）。真实导航态只认 HUD 与进行中播报。
+_NAV_ACTIVE_WORDS = (
+    "导航中", "正在导航", "退出导航", "结束导航", "正在前往",
+    "已到达目的地", "高德鹰眼守护",
+)
+_NAV_HUD_WORDS = ("km/h", "手机卫星信号弱", "手机卫星信号强")
+_NAV_NOT_ACTIVE_WORDS = ("深度搜索", "订票", "路线规划")
+
+
+def _nav_active_state(screen):
+    """返回当前屏是否处于真实导航态（高德 HUD / 导航中）。"""
+    s = str(screen or "")
+    if any(k in s for k in _NAV_NOT_ACTIVE_WORDS):
+        return False
+    # 首页「继续导航」卡片不是真实导航态；仅当同时有 HUD/退出导航锚点才放行。
+    if "继续导航" in s and not any(k in s for k in (
+            "退出导航", "结束导航", "高德鹰眼守护", "km/h")):
+        return False
+    if any(k in s for k in _NAV_ACTIVE_WORDS):
+        return True
+    # HUD 组合：测速单位 + 卫星信号/道路播报，均为导航中独有
+    if sum(1 for k in _NAV_HUD_WORDS if k in s) >= 2:
+        return True
+    return False
+
+
 # v8.14: 默认禁用所有 appsearch 深链快捷路径，搜索一律走「点输入框→输入→提交」基础路径。
 # 后续仅对逐个验证过深链稳定的应用补充白名单（别名或包名），其余永不跳深链。
 _APPSEARCH_SHORTCUT_ALLOWLIST = set()
@@ -1298,6 +1338,9 @@ def _nav_candidates(screen, dest, region=""):
     core = _nav_dest_core(dest, region)
     if len(core) < 2:
         return []
+    # v8.46 P0-2: 起终点编辑页不是结果列表页，禁止把输入框回显当候选点
+    if _nav_on_route_edit_page(screen):
+        return []
     txt = _ZERO_WIDTH_RE.sub("", str(screen or ""))
     out = []
     seen_labels = set()
@@ -1305,10 +1348,10 @@ def _nav_candidates(screen, dest, region=""):
         m = re.search(r"@(\d+),(\d+)\s*$", ln)
         if not m:
             continue
-        label = ln[:m.start()].strip()
+        label = _nav_plain_label(ln[:m.start()].strip())
         if not label or len(label) > 60 or core not in label:
             continue
-        if _NAV_BTN_ONLY_RE.match(label):
+        if _NAV_BTN_ONLY_RE.match(label) or _NAV_POI_NOISE_RE.search(label):
             continue
         if label in seen_labels:
             continue
@@ -1329,6 +1372,280 @@ def _nav_region_pick(screen, dest, region):
         return None
     hits = [c for c in _nav_candidates(screen, dest, region) if c[3]]
     return (hits[0][0], hits[0][1], hits[0][2]) if hits else None
+
+
+# v8.45 P0-1/P0-2: 导航结果列表「最小距离」与「路线/导航按钮」本地优先选择。
+# 反馈包 09:14「导航到御金香」实证：模型在已出现「御金香 1.7公里」结果页时
+# 仍多点一次搜索框、wait 空转、按陈旧决策帧坐标点进评价弹窗，最终
+# stale_screen_rev 止损、20804 in / 全价 2628 全耗；且 nav_to s5 反复
+# tap_text「路线」action_fail → replan。两函数均纯本地、零 token、不碰缓存。
+_NAV_DIST_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(公里|千米|km|米|m)", re.I)
+_NAV_CTA_WORDS = ("开始导航", "导航到这里", "去这里", "路线", "导航")
+_NAV_CTA_EXCLUDE = (
+    "导航过", "导航到", "深度搜索", "订票", "路线规划", "导航设置",
+    "退出导航", "结束导航", "导航中", "正在导航", "导航历史", "导航记录",
+    "查路线", "继续导航",
+)
+
+
+def _nav_home_page(screen):
+    """高德首页地图（底栏 首页/探索/长按说话/我的，且无搜索结果/起终点特征）。
+
+    v8.47: 反馈包 11:05「导航到御金香」s5 在首页误点「查路线 @998,1032」，
+    把搜索页退回首页并让模型看到 36 行底图 POI；首页任何 CTA 都不得点。
+    """
+    s = str(screen or "")
+    if not all(k in s for k in ("首页", "探索", "长按说话", "我的")):
+        return False
+    return not any(k in s for k in ("起点，", "终点，", "切换起终点",
+                                     "路线规划", "开始导航", "方案1"))
+
+
+def _nav_dist_km(text):
+    """从「1.7公里 / 850米 / 2.1km」中解析公里数，无标注返回 None。"""
+    m = _NAV_DIST_RE.search(str(text or ""))
+    if not m:
+        return None
+    try:
+        v = float(m.group(1))
+    except ValueError:
+        return None
+    return v / 1000.0 if m.group(2).lower() in ("米", "m") else v
+
+
+_NAV_HTML_TAG_RE = re.compile(r"<[^>]{1,80}>")
+_NAV_POI_NOISE_RE = re.compile(r"相关问|问答|评论|提问|我要提问|营业时间|停车费|公交地铁")
+_NAV_ADDR_REGION_RE = re.compile(
+    r"([\u4e00-\u9fa5]{2,8}省[\u4e00-\u9fa5]{2,10}市[\u4e00-\u9fa5]{1,10}[县区])")
+_NAV_EXACT_TAIL = ("", "东门", "西门", "南门", "北门", "大门", "正门", "入口",
+                   "（东门）", "(东门)", "（西门）", "(西门)")
+
+
+def _nav_plain_label(text):
+    """剥离高德 OCR 的 <font color=...> 富文本标签与 HTML 实体。"""
+    s = _NAV_HTML_TAG_RE.sub("", str(text or ""))
+    try:
+        s = html.unescape(s)
+    except Exception:
+        pass
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _nav_exact_rank(plain, core):
+    """名称精确匹配（含东/西门等门向）优先于扩展词（超市/营销中心/车站）。"""
+    p = re.sub(r"^你要去", "", str(plain or "").strip())
+    if p == core:
+        return 0
+    if p.startswith(core) and p[len(core):] in _NAV_EXACT_TAIL:
+        return 0
+    return 1
+
+
+def _nav_min_distance_pick(screen, dest, region=""):
+    """结果列表按「精确名称 → 主行政区划 → 最小距离」本地直选目的地。
+
+    v8.48: 反馈包 12:05「导航到御金香」实证——高德对模糊 POI 返回 5 条
+    同名/近名结果（金乡县住宅区、石家庄同名、金乡县营销中心、御金香超市、
+    遂平县住宅区），旧版把所有含 core 的 OCR 行混排并按跨行 y 就近配对距离，
+    既会把「1.0公里」错配给其它卡片，也会点进「御金香超市」问答页。
+    本版：①剥离 OCR 富文本标签；②按卡片（名称行 + 下方地址/距离邻近行）
+    分组，距离只在同卡片内配对；③同屏地址行政区划多数派作为主区域，
+    排除异地同名；④精确名称优先于扩展词，精确组内按最小距离。
+    返回 (x, y, label, dist_km) 或 None。纯本地、零 token、不碰缓存。
+    """
+    core = _nav_dest_core(dest, region)
+    if len(core) < 2 or _nav_on_route_edit_page(screen):
+        return None
+    lines = []
+    for ln in _flow_lines(screen):
+        plain = _nav_plain_label(ln.get("text"))
+        if plain:
+            lines.append((plain, int(ln["x"]), int(ln["y"])))
+    if not lines:
+        return None
+    kb_y = _nav_keyboard_cutoff(screen)
+    box_y = _nav_input_box_y(screen)
+    lines.sort(key=lambda z: z[2])
+
+    # 同屏地址行政区划多数派，排除石家庄/驻马店等异地同名
+    regions = collections.Counter()
+    for plain, _x, y in lines:
+        if y < 300 or (kb_y is not None and y >= kb_y):
+            continue
+        m = _NAV_ADDR_REGION_RE.search(plain)
+        if m:
+            regions[m.group(1)] += 1
+    major = regions.most_common(1)[0][0] if regions else ""
+
+    # 以含 core 且非噪声的行作为结果卡片锚，向下收集同卡片地址/距离
+    anchors = []
+    for idx, (plain, x, y) in enumerate(lines):
+        if core not in plain or _NAV_POI_NOISE_RE.search(plain):
+            continue
+        if _NAV_BTN_ONLY_RE.match(plain):
+            continue
+        if y < 300 or (kb_y is not None and y >= kb_y):
+            continue
+        if box_y is not None and abs(y - box_y) <= 80:
+            continue
+        anchors.append((idx, plain, x, y))
+    if not anchors:
+        return None
+
+    cands = []
+    for pos, (idx, plain, x, y) in enumerate(anchors):
+        end_y = anchors[pos + 1][3] if pos + 1 < len(anchors) else y + 200
+        card_lines = [plain]
+        for other, _ox, oy in lines[idx + 1:]:
+            if oy >= min(end_y, y + 160):
+                break
+            card_lines.append(other)
+        card = " ".join(card_lines)
+        d = None
+        for cl in card_lines[1:]:
+            d = _nav_dist_km(cl)
+            if d is not None:
+                break
+        if d is None:
+            d = _nav_dist_km(plain)
+        m = _NAV_ADDR_REGION_RE.search(card)
+        reg = m.group(1) if m else ""
+        exact = _nav_exact_rank(plain, core)
+        reg_rank = 0 if (major and reg == major) else (1 if not reg else 2)
+        cands.append((exact, reg_rank, d if d is not None else 1e9, y, x,
+                      plain[:60], d))
+
+    # 节点清单补充：a11y 自带距离/名称时更可靠，同坐标附近与 OCR 去重
+    for n in _flow_nodes(screen):
+        lab = _nav_plain_label(n.get("label"))
+        if not lab or core not in lab or _NAV_BTN_ONLY_RE.match(lab):
+            continue
+        if _NAV_POI_NOISE_RE.search(lab):
+            continue
+        nx, ny = int(n["x"]), int(n["y"])
+        if ny < 300 or (kb_y is not None and ny >= kb_y):
+            continue
+        if box_y is not None and abs(ny - box_y) <= 80:
+            continue
+        if any(abs(ny - c[3]) <= 60 and abs(nx - c[4]) <= 120 for c in cands):
+            continue
+        d = _nav_dist_km(lab)
+        m = _NAV_ADDR_REGION_RE.search(lab)
+        reg = m.group(1) if m else ""
+        exact = _nav_exact_rank(lab, core)
+        reg_rank = 0 if (major and reg == major) else (1 if not reg else 2)
+        cands.append((exact, reg_rank, d if d is not None else 1e9, ny, nx,
+                      lab[:60], d))
+
+    cands.sort(key=lambda c: c[:5])
+    _e, _r, _d, y, x, lab, dist = cands[0]
+    return (x, y, lab, dist)
+
+
+# v8.46 P0-1/P0-2: 键盘区与输入框回显过滤（纯本地、零 token、不碰缓存前缀）。
+# 反馈包 10:05「导航到长沙」实证：s5 在键盘展开的联想页把输入法候选行
+# 「路线 @842,2103」当 CTA 误点 → verify_miss → FlowFail → 视觉闭环；
+# 起终点编辑页「长沙市 @194,231」被 nav-nearest 当结果列表首项误点，
+# 与模型 text 决策并发竞争导致终点漂移成底图 POI「鱼山中心酒家」。
+_NAV_KEYBOARD_WORDS = ("PQRS", "WXYZ", "ABC", "DEF", "GHI", "JKL", "MNO",
+                       "换行", "符号", "中英", "@#", "123", "键盘")
+
+
+def _nav_keyboard_active(screen):
+    """当前帧是否展开输入法键盘（>=2 个键帽特征词，零 token）。"""
+    s = str(screen or "")
+    return sum(1 for k in _NAV_KEYBOARD_WORDS if k in s) >= 2
+
+
+def _nav_keyboard_cutoff(screen):
+    """键盘展开时返回键盘区起始 y；未展开返回 None。"""
+    if not _nav_keyboard_active(screen):
+        return None
+    _w, _h = _flow_screen_size(screen)
+    return int(_h * 0.65)
+
+
+def _nav_input_box_y(screen):
+    """返回 focused/editable 输入框节点 y；无则返回 None。"""
+    for n in _flow_nodes(screen):
+        if n.get("editable") or n.get("focused"):
+            return int(n["y"])
+    return None
+
+
+def _nav_on_route_edit_page(screen):
+    """是否处于高德「起点/终点」纯编辑页（而非带候选列表的结果页）。
+
+    v8.48 P0-3: 高德结果页顶部常驻「终点，御金香」focused 输入框 + 下方 5 条
+    候选结果，旧版只凭「起点/终点 + focused editable」就误判编辑页，导致
+    _nav_min_distance_pick / _nav_candidates 全部失效，只能让模型在多条同名
+    结果里自选（反馈包 12:05 实证）。仅当键盘展开、或下方无行政区划地址行
+    时才判纯编辑页。
+    """
+    s = str(screen or "")
+    if not ("切换起终点" in s or ("起点，" in s and "终点，" in s)):
+        return False
+    if _nav_input_box_y(s) is None:
+        return False
+    if _nav_keyboard_active(s):
+        return True
+    addr_lines = [ln for ln in _flow_lines(s)
+                  if int(ln["y"]) >= 300
+                  and _NAV_ADDR_REGION_RE.search(_nav_plain_label(ln.get("text")))]
+    return len(addr_lines) == 0
+
+
+def _nav_dest_mismatch(screen, dest, region=""):
+    """高德终点标签已偏离导航目标时返回 True（零 token）。
+
+    反馈包 10:05 T8 实证：节点 N7「终点，鱼山中心酒家」而用户目标是「长沙」，
+    此时必须本地纠偏/止损，禁止继续点「开始导航」去错误地点。
+    """
+    core = _nav_dest_core(dest, region)
+    if len(core) < 2:
+        return False
+    for n in _flow_nodes(screen):
+        lab = str(n.get("label") or "").strip()
+        if lab.startswith("终点"):
+            return core not in lab
+    return False
+
+
+def _nav_cta_pick(screen, prefer="路线", for_flow=False):
+    """优先从节点清单/OCR 找「开始导航 / 路线 / 导航」按钮，返回 (op, arg, label)。
+
+    节点清单优先（a11y 按钮比 OCR 可靠），按 prefer 顺序匹配，排除「导航过」
+    等非按钮词；v8.46 排除键盘区（y >= 0.65h 且键盘展开），杜绝命中输入法
+    候选行「路线 @842,2103」。找不到返回 None。流程算子用 tap_node，视觉闭环用 tap 坐标。
+    """
+    # v8.47: 首页地图的「查路线 / 继续导航」不是搜索结果/规划页 CTA，直接不点。
+    if _nav_home_page(screen):
+        return None
+    words = [w for w in (prefer, "开始导航", "导航到这里", "去这里", "路线", "导航")
+             if w] or list(_NAV_CTA_WORDS)
+    nodes = _flow_nodes(screen)
+    lines = _flow_lines(screen)
+    _kb_y = _nav_keyboard_cutoff(screen)
+    for w in words:
+        for n in nodes:
+            lab = str(n.get("label") or "").strip()
+            if not lab or any(k in lab for k in _NAV_CTA_EXCLUDE):
+                continue
+            if _kb_y is not None and int(n["y"]) >= _kb_y:
+                continue
+            if w in lab:
+                if for_flow:
+                    return "tap_node", "N%d" % int(n["id"]), lab
+                return "tap", "%d %d" % (int(n["x"]), int(n["y"])), lab
+        for ln in lines:
+            lab = str(ln.get("text") or "").strip()
+            if not lab or any(k in lab for k in _NAV_CTA_EXCLUDE):
+                continue
+            if _kb_y is not None and int(ln["y"]) >= _kb_y:
+                continue
+            if w == lab or w in lab:
+                return "tap", "%d %d" % (int(ln["x"]), int(ln["y"])), lab
+    return None
 
 
 def _screen_signature(screen):
@@ -1656,7 +1973,45 @@ _APP_ALIAS_PKG = {
     "蓝心小V": "com.vivo.ai.copilot", "小V": "com.vivo.ai.copilot",
     "元宝": "com.tencent.yuanbao", "豆包": "com.doubao.chat",
     "通义": "com.aliyun.tongyi", "文心一言": "com.baidu.wenxin",
+    # v8.50/v8.51: 浏览器类别名。系统自带浏览器用 default.browser 令牌，原生层
+    # openapp 把它翻译成 ACTION_VIEW https://www.baidu.com/，由系统默认浏览器接管；
+    # 明确点名夸克/Chrome 等第三方浏览器时仍走对应真实包名。
+    "夸克浏览器": "com.quark.browser", "夸克": "com.quark.browser",
+    "浏览器": "default.browser", "网页浏览器": "default.browser",
+    "自带浏览器": "default.browser", "系统浏览器": "default.browser",
+    "默认浏览器": "default.browser", "vivo浏览器": "default.browser",
+    "Chrome": "com.android.chrome", "百度浏览器": "com.baidu.browser.apps",
 }
+DEFAULT_BROWSER_TOKEN = "default.browser"
+# v8.50: 浏览器意图词 / 明确排除 B站 的否定约束（纯本地零 token，不进提示词）
+_BROWSER_WORDS_RE = re.compile(
+    r"夸克浏览器|夸克|浏览器|网页浏览器|Chrome|chrome|百度浏览器|上网搜|网页搜索", re.I)
+_NEGATE_BILI_RE = re.compile(
+    r"不是(?:在|用|去)?\s*(?:b站|B站|bilibili|哔哩哔哩|bn|bili)"
+    r"|不在\s*(?:b站|B站|bilibili|哔哩哔哩)"
+    r"|别(?:在|用|去)\s*(?:b站|B站|bilibili|哔哩哔哩)"
+    r"|不要(?:在|用|去)\s*(?:b站|B站|bilibili|哔哩哔哩)|非\s*b站", re.I)
+
+
+def _need_default_browser_search(goal, stage_pkg=""):
+    """v8.51: 是否应直接调用系统默认浏览器（纯本地零 token，不进提示词）。
+
+    规则（用户 14:10 明确）：浏览器=系统自带浏览器；
+    - 明确说「用浏览器 / 网页搜索 / 上网搜」，或否定「不是在b站」→ 默认浏览器；
+    - 没有在流程应用内（stage_pkg 为空）且是搜索、未指定具体应用、非泛播放/导航
+      → 默认浏览器；
+    - 已处于流程应用内（如拼多多/淘宝阶段）或明确点名其它应用 → 不切换。
+    """
+    s = str(goal or "")
+    if _NEGATE_BILI_RE.search(s):
+        return True
+    if _BROWSER_WORDS_RE.search(s) and not re.search(r"夸克|Chrome|百度浏览器", s, re.I):
+        return True
+    if (not stage_pkg and _SEARCH_GOAL_RE.search(s)
+            and not _TASK_APP_RE.search(s) and not _PLAY_GOAL_RE.search(s)
+            and not _nav_parse(s)):
+        return True
+    return False
 
 
 def register_local_helper(action):
@@ -1706,6 +2061,10 @@ def _new_task_turn(supp, orig_goal):
     s = str(supp or "").strip()
     if not s:
         return False
+    # v8.50: 用户明确纠正/排除 B站（「不是在b站」「不是bn」）或点名浏览器，
+    # 属于切换目标的新指令，不得作为旧任务的槽位补充续跑。
+    if _NEGATE_BILI_RE.search(s) or _BROWSER_WORDS_RE.search(s) or _need_default_browser_search(s):
+        return True
     sp = _mentioned_app_pkg(s)
     op = _mentioned_app_pkg(orig_goal)
     # 先判「明确提到另一个应用」：像「去B站听歌」会被导航正则误拆成目的地，
@@ -2563,6 +2922,15 @@ def goal_achieved(goal, screen, media_playing=False, confirm_seen=False, did_tex
         _is_send_text = False
     if _is_send_text and not did_text:
         return "not_yet", "目标是把文字发送/输入出去，但本轮还没有输入过任何文字（只打开应用或点开输入框不算完成）；请先 tap_text 点输入框，再用 text 输入要发送的内容"
+    # v8.43 P0-2: 导航目标真实态硬校验。反馈包 23:11「导航到吉林」实证：
+    # nav_to s5 点「路线」失败后 replan，模型把「吉林市天气」页当完成并 finish，
+    # 旧 goal_achieved 对该屏返回 unknown 直接放行 -> 假完成。
+    # 导航必须以真实导航态锚点为准，天气/深度搜索/路线规划一律不算达成。
+    if re.search(r"导航|怎么走|前往", str(goal or "")) and _nav_parse(goal):
+        # v8.44 P0-1: 统一用 _nav_active_state 识别高德导航 HUD，避免真实导航被判未达成
+        if _nav_active_state(s):
+            return "achieved", "屏幕确认进入真实导航态"
+        return "not_yet", "未进入真实导航态：需点『路线』→『开始导航』，天气/搜索/路线规划页均不算完成"
     transient = [h for h in _GOAL_TRANSIENT_HINT if h in s]
     # v8.24: 筛选/排序/开关类控制目标在结果页即终点，不适用「未进入目标内容」驳回
     if transient and not _CONTROL_TERMINAL_RE.search(_strip_quoted(goal)):
@@ -2653,7 +3021,11 @@ _DELETE_INTENT_RE = re.compile(r"删除|移除|删掉|取消.{0,6}(闹钟|提醒
 # 却被 finish-reject 的 looks_search("综合")误驳回，多绕 4 轮；纯搜索任务结果列表出现即终点。
 # 判定用任务意图(goal)而非页面文本，避免"综合"二字误伤；播放/听/看类仍保留详情页护栏。
 _PLAY_GOAL_RE = re.compile(r"播放|听|看.{0,4}(视频|剧|电影|番|直播|小说)|听歌|看视频|看剧|看电影|刷.{0,2}视频")
-_SEARCH_GOAL_RE = re.compile(r"搜索|搜一下|查找|找一下|搜搜|搜个|搜.*(商品|宝贝|东西)|打开.{0,12}搜索")
+# v8.45 P1-1: 补「搜玩具 / 搜手机壳」这类「搜+名词」口语，消除结果页误 finish-reject
+# （反馈包 09:16「拼多多搜玩具」实证：结果页已出仍被驳回多绕 1 轮）。
+_SEARCH_GOAL_RE = re.compile(
+    r"搜索|搜一下|查找|找一下|搜搜|搜个|搜[\u4e00-\u9fffA-Za-z0-9]{1,12}"
+    r"|搜.*(商品|宝贝|东西)|打开.{0,12}搜索")
 # v8.24: 筛选/排序/开关类控制目标——结果页即终点，不能套用播放/内容类的
 # 「仍在搜索结果页，请点进一条详情」护栏。反馈包 08:12「筛选山东地区」在
 # T12 已点「查看741件商品」生效、T13 正确 finish，却被 looks_search("综合")
@@ -2711,7 +3083,7 @@ _ORDINAL_PAGE_RE = re.compile(r"第\s*([0-9]{1,2}|[一二两三四五六七八�
 _TASK_APP_RE = re.compile(
     r"B站|b站|哔哩哔哩|bilibili|网易云音乐|网易云|QQ音乐|q音乐|酷狗|"
     r"高德地图|高德|微信|QQ|抖音|快手|淘宝|拼多多|pdd|闲鱼|知乎|微博|小红书|"
-    r"爱奇艺|腾讯视频|优酷|芒果TV", re.I)
+    r"爱奇艺|腾讯视频|优酷|芒果TV|夸克浏览器|夸克|浏览器|Chrome|百度浏览器", re.I)
 _SCREEN_NOISE_RE = re.compile(
     r"^(?:共\s*\d+|第\s*\d+[集期]|[\d.]+[万kK]?·|\d+[:：]\d+|\d+月\d+日|"
     r"\d+年\d+月|最近看过|热门歌曲|全部|综合|番剧|直播|用户|影视|图文|"
@@ -2790,8 +3162,9 @@ _SINGLE_STEP_LINE = ("【单步模式·零token】本条指令只完成用户明
                      "禁止继续之前的目标或复用旧搜索词、禁止只回报 wait/sense。")
 
 # v7.80: 容忍句末标点（「打开淘宝。」），并允许应用名后带空格/语气词
+# v8.50: 补礼貌前缀「请」（「请打开夸克浏览器」此前落回槽位补充，把整句当搜索词）。
 _PURE_OPEN_APP_RE = re.compile(
-    r"^\s*(?:打开|去|进入|启动|回到|切到)\s*([^\s，,。！？!?、；;]{1,12})\s*[。！？!?~～]?\s*$")
+    r"^\s*(?:请\s*)?(?:打开|去|进入|启动|回到|切到)\s*([^\s，,。！？!?、；;]{1,12})\s*[。！？!?~～]?\s*$")
 # v7.80: 会话保持态的明确结束指令——必须整句匹配，避免误伤「不要结束播放」等正向指令
 _END_SESSION_RE = re.compile(
     r"^\s*(?:不需要(?:了)?|不用(?:了)?|不用了谢谢|不必了|退下(?:吧|了)?|"
@@ -2838,7 +3211,10 @@ def _task_slot_state(goal, followup=False):
     # v8.37: 明确「听歌 / 放歌 / 随机播放歌单」且未指定具体曲目时，用户已授权
     # 随机选，不再零 token 挂起追问「要听什么」，直接进视觉闭环搜索+延迟掷骰子。
     app_m = _TASK_APP_RE.search(s)
-    if (app_m and re.search(r"听歌|听音乐|放歌|播放音乐|随机播放", s)
+    # v8.42: 泛品类授权扩展至「听小说/听书/有声书/播客」——用户已给出内容类型，
+    # 只需本地搜索该品类并掷骰子随机选一条，不应零 token 挂起追问（反馈包 22:26 实证）。
+    if (app_m and re.search(r"听歌|听音乐|放歌|播放音乐|随机播放|听小说|听书|有声书"
+                            r"|听有声书|听相声|听广播|听播客", s)
             and not re.search(r"《|》|\"|「」", s)):
         return False, "", ""
     for m in _QUOTED_OBJ_RE.finditer(s):
@@ -2871,10 +3247,12 @@ def _pending_signal_clear():
 
 
 def _pending_set(question, prefix, goal, sid, mode="slot", stage=""):
-    """写入挂起/会话等待态。mode=slot 缺槽位补充；mode=followup 任务完成后等下一步指令。"""
+    """写入挂起/会话等待态。mode=slot 缺槽位补充；mode=followup 任务完成后等下一步指令；
+    mode=pause 用户点击活动指示器主动暂停并询问（v8.50: 此前被归一成 slot，导致
+    暂停后回复被当旧任务补充词，反复拉回旧应用绕圈）。"""
     import json as _json
     import time as _t
-    _m = "followup" if mode == "followup" else "slot"
+    _m = mode if mode in ("followup", "pause") else "slot"
     _PENDING_USER.clear()
     _PENDING_USER.update({"question": str(question)[:300], "prefix": str(prefix)[:500],
                           "goal": str(goal)[:300], "sid": str(sid or ""),
@@ -2931,6 +3309,9 @@ _STAGE_APP_LABELS = {
     "com.netease.cloudmusic": "网易云音乐", "com.tencent.qqmusic": "QQ音乐",
     "com.baidu.BaiduMap": "百度地图", "com.dianping.v1": "大众点评",
     "com.google.android.apps.maps": "Google地图",
+    "default.browser": "系统浏览器", "com.quark.browser": "夸克浏览器",
+    "com.android.browser": "系统浏览器", "com.vivo.browser": "系统浏览器",
+    "com.android.chrome": "Chrome",
 }
 # v8.20: 从指令文本反推目标应用（零 token），用于前台落在系统 UI 时的阶段归属兜底
 _STAGE_GOAL_ALIASES = {
@@ -2943,6 +3324,9 @@ _STAGE_GOAL_ALIASES = {
     "微博": "com.sina.weibo", "网易云音乐": "com.netease.cloudmusic",
     "QQ音乐": "com.tencent.qqmusic", "百度地图": "com.baidu.BaiduMap",
     "大众点评": "com.dianping.v1", "腾讯QQ": "com.tencent.mobileqq",
+    "夸克浏览器": "com.quark.browser", "夸克": "com.quark.browser",
+    "浏览器": "default.browser", "自带浏览器": "default.browser",
+    "默认浏览器": "default.browser", "Chrome": "com.android.chrome",
 }
 _STAGE_STATE = {"idx": 0, "pkg": "", "label": "", "page": "", "goals": [], "done": [],
                 "started": 0, "archive": []}
@@ -3079,6 +3463,17 @@ def _stage_goal_pkg(goal):
     for pkg in _STAGE_APP_LABELS:
         if pkg in s:
             return pkg
+    # v8.47: 导航/地图类口语指令（「导航到御金香」）此前归到前台 WorkBuddy，
+    # 向模型注入「编排表 app 必须填 com.tencent.workbuddy.app，禁止重新打开其它应用」
+    # 的错误上下文（反馈包 11:05 StageBegin #44 实证）。与 _nav_parse 同口径兜底。
+    if re.search(r"导航|怎么走|前往|路线|地图|高德|百度", s):
+        return "com.baidu.BaiduMap" if "百度" in s else "com.autonavi.minimap"
+    # v8.50/v8.51: 浏览器指令不得继承当前阶段应用；默认走系统自带浏览器。
+    if _BROWSER_WORDS_RE.search(s):
+        _m = _TASK_APP_RE.search(s)
+        if _m and re.search(r"夸克|Chrome|百度浏览器", _m.group(0), re.I):
+            return _alias_to_pkg(_m.group(0))
+        return DEFAULT_BROWSER_TOKEN
     return ""
 
 
@@ -3194,8 +3589,12 @@ def _stage_resume_note(goal):
     return "；".join(parts)
 
 
-def _stage_on_task_done(goal, done_short, fg_pkg, usage=None, page=""):
-    """任务成功后按前台应用归档/续阶段；返回 (常驻条抬头, 本地备注行)。"""
+def _stage_on_task_done(goal, done_short, fg_pkg, usage=None, page="", ok=True):
+    """任务成功后按前台应用归档/续阶段；返回 (常驻条抬头, 本地备注行)。
+
+    v8.44 P1-2: ok=False（policy_stop / 未确认完成 / 失败）绝不把失败文案写进
+    done/goals，也不套 ✅，只刷新当前页与 last_fail，避免污染阶段记忆。
+    """
     with _STAGE_LOCK:
         _stage_load()
         pkg = _stage_norm_pkg(fg_pkg) or _stage_goal_pkg(goal)
@@ -3205,18 +3604,22 @@ def _stage_on_task_done(goal, done_short, fg_pkg, usage=None, page=""):
         header_note = ""
         switched = False
         if pkg and _STAGE_STATE.get("pkg") == pkg:
-            _STAGE_STATE["goals"].append(g)
-            _STAGE_STATE["done"].append(d)
-            _STAGE_STATE["goals"] = _STAGE_STATE["goals"][-12:]
-            _STAGE_STATE["done"] = _STAGE_STATE["done"][-12:]
-            _STAGE_STATE["last_fail"] = ""
+            if ok:
+                _STAGE_STATE["goals"].append(g)
+                _STAGE_STATE["done"].append(d)
+                _STAGE_STATE["goals"] = _STAGE_STATE["goals"][-12:]
+                _STAGE_STATE["done"] = _STAGE_STATE["done"][-12:]
+                _STAGE_STATE["last_fail"] = ""
+            else:
+                _STAGE_STATE["last_fail"] = re.sub(r"^[\s✅❌]+", "", d)
             # v8.25: 无新屏摘要时清空旧页，杜绝 B站「简介 · 评论」残留到后续所有阶段。
             _STAGE_STATE["page"] = p
-            log("StageContinue #%d pkg=%s goal=%s done=%s page=%s" % (
-                _STAGE_STATE["idx"], pkg, g[:40], d[:40], p[:40]))
-            header_note = "【阶段内·本地备注·零token】本阶段 #%d（%s）已做：%s；勿重复打开/搜索同一内容。" % (
-                _STAGE_STATE["idx"], _STAGE_STATE.get("label") or _stage_label(pkg), d)
-        elif pkg:
+            log("StageContinue #%d pkg=%s goal=%s done=%s page=%s ok=%d" % (
+                _STAGE_STATE["idx"], pkg, g[:40], d[:40], p[:40], 1 if ok else 0))
+            if ok:
+                header_note = "【阶段内·本地备注·零token】本阶段 #%d（%s）已做：%s；勿重复打开/搜索同一内容。" % (
+                    _STAGE_STATE["idx"], _STAGE_STATE.get("label") or _stage_label(pkg), d)
+        elif pkg and ok:
             header_note = _stage_switch_to(pkg, g, d, now)
             _STAGE_STATE["page"] = p
             switched = True
@@ -3302,9 +3705,13 @@ _DICE_UI_WORDS = (
     # 18:15 抽中「编排收发详情」，两次都点到自己界面白跑一轮）。
     "编排收发", "点选这条任务", "任务日志", "工作台", "本控制槽", "阶段内继续",
     "当前页面", "手机控制", "快捷", "全局", "文件", "新闻",
-    # v8.38: B站搜索发现页顶部分类/热搜标签不得进随机候选池
-    # （16:37 抽中「完整榜单」@864,287 后锁死任务 6 步空转）。
-    "完整榜单", "bilibili热搜", "热搜", "有声小说", "有声书",
+    # v8.38/v8.42: 分类/热搜短标签不得进随机候选池；「有声小说/有声书」只按短标签
+    # 排除（见 _DICE_SHORT_UI_WORDS），长标题「【有声小说】三体全集」必须保留，
+    # 否则「B站听小说」结果页候选归零、掷骰子永不触发（反馈包 22:26 实证）。
+)
+
+_DICE_SHORT_UI_WORDS = (
+    "完整榜单", "bilibili热搜", "热搜", "有声小说", "有声书", "小说", "音乐合集",
 )
 _DICE_SELF_RE = re.compile(r"编排收发|点选这条任务|任务日志|工作台|本控制槽|阶段内继续|当前页面")
 
@@ -3345,6 +3752,10 @@ def _dice_candidates(screen):
         if len(t) < 4 or len(t) > 48 or y < 220 or y > 2100:
             continue
         if any(w in t for w in _DICE_UI_WORDS):
+            continue
+        # v8.42: 仅排除短分类标签（「有声小说」「完整榜单」等），
+        # 不误伤含同类词的真实结果长标题。
+        if len(t) <= 6 and any(w in t for w in _DICE_SHORT_UI_WORDS):
             continue
         alnum = sum(1 for ch in t if "\u4e00" <= ch <= "\u9fff" or ch.isalnum())
         if alnum / float(len(t)) < 0.6:
@@ -3397,10 +3808,24 @@ def _dice_pick(screen, goal="", extra_goal=""):
         # v8.36: 音乐候选不足 2 条说明还没到真正的搜索结果页（如 B站首页只有
         # 顶栏「音乐合集经典」），此时绝不掷骰子，交视觉闭环先搜索再延迟掷。
         if len(music) < 2:
-            log("DiceRoll skip too_few_music n=%d goal=%s" % (
-                len(music), _stage_short(_orig_goal, 40)))
-            return None
-        cands = music[:6]
+            # v8.42: 音乐关键词过滤过严（反馈包 14:25:58 too_few_music n=1 →
+            # 视觉闭环 12 步 wait/sense 空转到 passive_wait_stall）。放宽到真实
+            # 结果卡片（长标题 / 【】 / 共N集 / 时长），仍不足才判定未到结果页。
+            _is_card = lambda c: len(c) >= 16 or re.search(r"【|共\d+集|\d+:\d+|万?播放", c)
+            relaxed = [c for c in cands if _is_card(c)
+                       and not re.search(r"有声书|小说|评书|广播剧", c)]
+            if len(relaxed) < 2:
+                relaxed = [c for c in cands if _is_card(c)]
+            if len(relaxed) >= 2:
+                log("DiceRoll relax music->cards n=%d goal=%s" % (
+                    len(relaxed), _stage_short(_orig_goal, 40)))
+                cands = relaxed[:6]
+            else:
+                log("DiceRoll skip too_few_music n=%d goal=%s" % (
+                    len(music), _stage_short(_orig_goal, 40)))
+                return None
+        else:
+            cands = music[:6]
     # v8.36: 1 个候选掷 1 面骰没有随机意义，且会把首页标签/单条历史锁死为
     # 后续 dice-reject 的「唯一合法选择」（反馈包 15:45 实证）。
     if len(cands) < 2:
@@ -3452,6 +3877,14 @@ def _pending_resume_line(goal, sid):
             line = _stage_resume_note(q)
         _pending_clear()
         return line
+    if _mode == "pause":
+        # v8.50: 用户点击活动指示器暂停并在询问窗输入的新内容，是独立新指令/纠正，
+        # 不得拼成「原目标…用户第N次补充」把旧应用（如 B站）与旧步骤强行续跑。
+        _PENDING_RESUME_N[0] = 0
+        _pending_clear()
+        return ("【暂停后新指令·零token】%s。\n"
+                "只执行本句新指令；禁止沿用上一任务的旧应用、旧搜索词与已执行步骤。"
+                % _stage_short(q, 120))
     _PENDING_RESUME_N[0] += 1
     _n = _PENDING_RESUME_N[0]
     # 续跑行只注入当前这一次 user 段，不回改历史，缓存前缀 append-only 不变。
@@ -3466,8 +3899,21 @@ def _pending_resume_line(goal, sid):
     return line
 
 
-def _slot_experience_pkg():
-    """缺应用名时按本地经验库挑最近成功的应用包名；无经验则 B站。零 token。"""
+def _slot_experience_pkg(goal=""):
+    """缺应用名时按本地经验库挑最近成功的应用包名；零 token。
+
+    v8.50: 此前无经验直接兜底 B站、且搜索类也走经验库，导致「用浏览器搜索儿童网」
+    「搜儿童网」被无条件拉回 tv.danmaku.bili（反馈包 13:54–13:57 六轮绕圈实证）。
+    现在仅影音/娱乐泛播放且未点名浏览器、未否定 B站时才沿用经验库；
+    搜索、纯打开、浏览器类一律返回 ''，绝不凭经验代选应用。
+    """
+    s = str(goal or "")
+    if (_BROWSER_WORDS_RE.search(s) or _NEGATE_BILI_RE.search(s)
+            or _need_default_browser_search(s)):
+        return ""
+    # 仅影音泛播放沿用经验库；「搜个歌听」仍保留原默认，「搜儿童网」等纯搜索不代选应用。
+    if not (_PLAY_GOAL_RE.search(s) or re.search(r"听歌|听小说|播放|刷视频", s)):
+        return ""
     try:
         apps = (_exp_load().get("apps") or {})
         ranked = []
@@ -3483,7 +3929,7 @@ def _slot_experience_pkg():
             return ranked[0][2]
     except Exception:
         pass
-    return "tv.danmaku.bili"
+    return ""
 
 
 def _slot_local_prefix_picks(goal, by_id, keyword="", stage_pkg=""):
@@ -3495,15 +3941,24 @@ def _slot_local_prefix_picks(goal, by_id, keyword="", stage_pkg=""):
     挑别的应用（修复「打开拼多多 → 搜玩具」被经验库强行拉回 B站）。
     """
     s = str(goal or "")
-    m = _TASK_APP_RE.search(s)
-    alias = m.group(0) if m else ""
-    pkg = _alias_to_pkg(alias) if alias else ""
+    forbid_bili = bool(_NEGATE_BILI_RE.search(s))
     inherited = False
-    if not pkg and stage_pkg and _stage_inherit_allowed(s, stage_pkg):
-        pkg = stage_pkg
-        inherited = True
-    if not pkg:
-        pkg = _slot_experience_pkg()
+    # v8.51: 无流程应用/未指定应用的搜索直接走系统默认浏览器（用户 14:10 明确）。
+    if _need_default_browser_search(s, stage_pkg):
+        pkg = DEFAULT_BROWSER_TOKEN
+    else:
+        m = _TASK_APP_RE.search(s)
+        alias = m.group(0) if m else ""
+        pkg = _alias_to_pkg(alias) if alias else ""
+        if forbid_bili and pkg == "tv.danmaku.bili":
+            pkg = ""
+        if not pkg and stage_pkg and _stage_inherit_allowed(s, stage_pkg):
+            _sp = "" if (forbid_bili and stage_pkg == "tv.danmaku.bili") else stage_pkg
+            if _sp:
+                pkg = _sp
+                inherited = True
+        if not pkg:
+            pkg = _slot_experience_pkg(s)
     kw = str(keyword or "").strip()[:80]
     picks = []
     # v8.15: 深链白名单全禁时绝不组装 appsearch 空壳（禁深链后 wait+ocr 照跑、
@@ -3522,9 +3977,9 @@ def _slot_local_prefix_picks(goal, by_id, keyword="", stage_pkg=""):
             return picks, ("已按用户补充「%s」本地组装应用内搜索并识屏；"
                            "未代猜具体曲目，到需点选前会继续询问用户。" % kw)
         return picks, ("已打开 %s，接下来按基础路径搜索「%s」；"
-                       "未代猜具体曲目，到需点选前会继续询问用户。" % (alias or pkg, kw))
+                       "未代猜具体曲目，到需点选前会继续询问用户。" % (_stage_label(pkg), kw))
     return picks, ("已按本地确定前缀打开 %s 并识屏；未代猜搜索关键词，"
-                   "到需填词前会询问用户补充。" % pkg)
+                   "到需填词前会询问用户补充。" % _stage_label(pkg))
 
 
 # ============================================================================
@@ -3534,9 +3989,9 @@ def _slot_local_prefix_picks(goal, by_id, keyword="", stage_pkg=""):
 # 白名单设备动作，模型输出绝不进 shell。
 # ============================================================================
 FLOW_PRED_KEYS = ("pkg", "any_text", "all_text", "not_text", "node",
-                  "rev_changed", "screen_stable", "media", "page")
-FLOW_OPS = ("openapp", "tap_search_box", "tap_submit", "tap_result", "tap_text",
-            "tap_node", "tap", "text", "key", "wait", "swipe", "sense", "none")
+                  "rev_changed", "screen_stable", "media", "page", "nav_active")
+FLOW_OPS = ("openapp", "tap_search_box", "tap_submit", "tap_result", "tap_nav_dest", "tap_nav_cta",
+            "tap_text", "tap_node", "tap", "text", "key", "wait", "swipe", "sense", "none")
 _FLOW_NODE_RE = re.compile(r"-\s*N(\d{1,3})\s+(.+?)\s+@(-?\d+),(-?\d+)\s+\(([^)]*)\)")
 _FLOW_LINE_RE = re.compile(r"^(.+?)\s+@(-?\d+),(-?\d+)$")
 
@@ -4198,6 +4653,14 @@ def _action_data_slice(screen, action, arg="", goal="", pkg=""):
             _slice_tag = "全量正文·%d 行（短屏/未知页不裁中段）" % len(keep_ocr)
         else:
             _slice_tag = "分发结果页正文（保留中段·完整 OCR 已缓存本地备用）"
+        # v8.47: 节点清单已进入路线规划/开始导航，而正文被裁掉对应锚点时补发全量正文，
+        # 避免模型只看到「详情页正文 + 路线规划节点」的撕裂帧（反馈包 11:05 T4 实证）。
+        _nav_nodes = any(k in ln for ln in nodes_lines
+                         for k in ("开始导航", "终点，", "切换起终点"))
+        if _nav_nodes and not any(k in ln for ln in keep_ocr
+                                  for k in ("开始导航", "终点，", "方案1", "路线规划")):
+            keep_ocr = ocr_lines[:60]
+            _slice_tag = "导航页全量正文（正文与节点同源校验）"
     elif act in ("openapp", "appsearch"):
         keep_ocr = [ln for ln in ocr_lines if _top_bottom(ln) or _relevant(ln)][:16]
         _slice_tag = "仅分发必需数据（完整 OCR 已缓存本地备用）"
@@ -4239,13 +4702,22 @@ def _tap_text_frame_xy(target, frame):
     if len(t) < 2:
         return None
     rows = []
+    # v8.46 P0-2: 输入框回显行（与 focused/editable 节点同 y 附近）不是结果项，
+    # 禁止 tap_text 直点——反馈包 10:05 T8 误点「鱼山中心酒家 @201,248」
+    # （输入框文字）而非结果卡片的同类错位。提交/功能词仍保留。
+    _box_y = _nav_input_box_y(frame)
+    _box_allow = ("搜索", "发送", "确定", "提交", "完成", "返回", "路线", "导航",
+                  "清空", "更多", "取消", "开始导航", "跨城")
     for raw in str(frame or "").splitlines():
         ln = raw.strip()
         if not ln or ln.startswith("- N") or ln.startswith("【") or ln.startswith("屏幕尺寸"):
             continue
         mm = _FLOW_LINE_RE.match(ln)
         if mm:
-            rows.append((mm.group(1).strip(), int(mm.group(2)), int(mm.group(3))))
+            _txt, _x, _y = mm.group(1).strip(), int(mm.group(2)), int(mm.group(3))
+            if _box_y is not None and abs(_y - _box_y) <= 80 and _txt not in _box_allow:
+                continue
+            rows.append((_txt, _x, _y))
     # v8.41 P0-2: 精确匹配优先于包含匹配；此前「搜索」先命中「最近搜索 @294,1768」
     # 而非真正的「搜索 @924,156」（拼多多 T5 错位同类风险）。
     for txt, x, y in rows:
@@ -4476,6 +4948,12 @@ def check_flow_predicate(pred, ctx):
                 return False
             if v:
                 hits.append("page=%s" % v)
+        elif k == "nav_active" and v:
+            # v8.44 P0-1: 真实导航态（含高德 HUD）本地谓词
+            if not _nav_active_state(screen):
+                ctx["verify_hits"] = hits
+                return False
+            hits.append("nav_active=1")
     ctx["verify_hits"] = hits
     return True
 
@@ -4577,6 +5055,28 @@ def _resolve_flow_action(action, ctx):
             return "tap_text", body[min(idx - 1, len(body) - 1)]["text"]
         return None, ""
 
+    if op == "tap_nav_dest":
+        # v8.48 P0-1: 搜索结果页先本地消歧点选一条精确/主区域/最近地点，
+        # 再点「路线/开始导航」；杜绝 nav_to 模板在多条同名结果页直接
+        # tap_nav_cta 3 次 unresolved → FlowFail → replan（反馈包 12:05 实证）。
+        _dest = arg or str(ctx.get("dest") or "")
+        _pick = _nav_min_distance_pick(screen, _dest, "")
+        if _pick:
+            return "tap", "%d %d" % (_pick[0], _pick[1])
+        # 已无候选（已在详情/路线页或单条结果）则直接交给 CTA，不卡流程
+        _cta = _nav_cta_pick(screen, "路线", for_flow=True)
+        if _cta:
+            return _cta[0], _cta[1]
+        return None, ""
+
+    if op == "tap_nav_cta":
+        # v8.45 P0-2: 「导航/路线/开始导航」按钮节点优先，杜绝死磕 tap_text「路线」
+        # action_fail → replan（反馈包 09:14 / 08:17 / 08:08 三次实证）。
+        _pick = _nav_cta_pick(screen, arg, for_flow=True)
+        if _pick:
+            return _pick[0], _pick[1]
+        return None, ""
+
     if op in ("openapp", "tap_text", "tap_node", "tap", "text", "key", "wait", "swipe", "none"):
         return op, arg
     if op == "sense":
@@ -4600,22 +5100,29 @@ def _match_flow_template(goal, screen=""):
     # 含「随便/都行」，旧版在拦截处直接 return None，导致 v8.39 P0-2 的 play_random
     # 永不可达（反馈包 19:39 FormParse tpl=visual 实证）。仅放行明确「听歌/放歌」
     # 且点了具体应用的指令；「随便看看/随便点一个」等仍走开放型拦截。
-    if pkg and re.search(r"听歌|听音乐|放歌|来首歌|来点音乐|播放音乐", s) \
-            and not re.search(r"搜索|搜一下|搜个|搜", s):
-        kw = "音乐"
-        steps = [
-            _flow_step("s1", {}, "openapp", pkg, {"pkg": pkg}, "replan", 1),
-            _flow_step("s2", {"pkg": pkg}, "tap_search_box", "",
-                       {"node": {"editable": True}, "not_text": ["正在加载"]}, "wait", 2),
-            _flow_step("s3", {"node": {"editable": True}}, "text", kw,
-                       {"any_text": [kw]}, "replan", 1),
-            _flow_step("s4", {"any_text": [kw]}, "tap_submit", "",
-                       {"any_text": [kw]}, "wait", 2),
-        ]
-        return {"template": "play_random", "params": {"pkg": pkg, "kw": kw},
-                "play_random": True, "handoff": True,
-                "handoff_note": "【本地流程·听歌】已到达音乐搜索结果页，下一轮由本地掷骰子随机点一条播放。",
-                "steps": steps}
+    # v8.42: 泛品类随机播放扩展至「听小说/听书/有声书/播客」，关键词取「小说」。
+    if pkg and not re.search(r"搜索|搜一下|搜个|搜", s):
+        if re.search(r"听小说|听书|有声书|听有声书|听相声|听广播|听播客", s):
+            kw, _genre = "小说", "小说/有声书"
+        elif re.search(r"听歌|听音乐|放歌|来首歌|来点音乐|播放音乐", s):
+            kw, _genre = "音乐", "音乐"
+        else:
+            kw, _genre = "", ""
+        if kw:
+            steps = [
+                _flow_step("s1", {}, "openapp", pkg, {"pkg": pkg}, "replan", 1),
+                _flow_step("s2", {"pkg": pkg}, "tap_search_box", "",
+                           {"node": {"editable": True}, "not_text": ["正在加载"]}, "wait", 2),
+                _flow_step("s3", {"node": {"editable": True}}, "text", kw,
+                           {"any_text": [kw]}, "replan", 1),
+                _flow_step("s4", {"any_text": [kw]}, "tap_submit", "",
+                           {"any_text": [kw]}, "wait", 2),
+            ]
+            return {"template": "play_random", "params": {"pkg": pkg, "kw": kw},
+                    "play_random": True, "handoff": True,
+                    "handoff_note": "【本地流程·听歌】已到达%s搜索结果页，下一轮由本地掷骰子随机点一条播放。"
+                                    % _genre,
+                    "steps": steps}
     # 开放型 / 追问 / 纠正 / 纯对话不套模板
     if re.search(r"随便|随机|都行|任意|当前这个|刚才|换一个|再来|不是|改成|继续|要不要|是什么|\?|？", s):
         return None
@@ -4635,17 +5142,25 @@ def _match_flow_template(goal, screen=""):
                     # （反馈包 19:00「导航到天安门」实证）。目的地已落地即算提交成功。
                     _flow_step("s4", {"any_text": [dest]}, "tap_submit", "",
                                {"any_text": [dest]}, "wait", 2),
-                    _flow_step("s5", {"any_text": [dest]}, "tap_text", "路线",
-                               {"any_text": ["路线", "导航"]}, "replan", 1),
-                    # v8.36: s6 期待不得把「路线」当导航成功证据——反馈包 12:05
+                    # v8.48 P0-1: 结果页先按「精确名称 → 主行政区划 → 最小距离」
+                    # 本地点选一条具体地点，杜绝在多条同名结果页直接点 CTA 撞大运
+                    # （反馈包 12:05「导航到御金香」5 条同名 → 误入超市问答页）。
+                    _flow_step("s5", {"any_text": [dest]}, "tap_nav_dest", dest,
+                               {"any_text": [dest]}, "wait", 1),
+                    # v8.45 P0-2: 「路线/导航」按钮节点优先（tap_nav_cta），
+                    # 不再固定 tap_text「路线」反复 action_fail → replan 烧 token。
+                    _flow_step("s6", {"any_text": [dest]}, "tap_nav_cta", "路线",
+                               {"any_text": ["路线", "导航", "开始导航"]}, "wait", 2),
+                    # v8.36: s7 期待不得把「路线」当导航成功证据——反馈包 12:05
                     # 「导航到天安门」停在「天安门·深度搜索/订票」页即本地报完成。
                     # 必须出现真实导航态锚点，并排除深度搜索/订票页。
                     # v8.40 P1-5: 去掉过宽的「剩余」锚点——高德路线规划页常显示
-                    # 「剩余 XX 公里/分钟」，旧版 s6 未进真实导航态即报假完成
+                    # 「剩余 XX 公里/分钟」，旧版 s7 未进真实导航态即报假完成
                     # （反馈包 19:35「导航到天安门」0 token 完成却停在路线页）。
-                    _flow_step("s6", {"any_text": ["路线", "导航"]}, "tap_text", "开始导航",
-                               {"any_text": ["导航中", "正在导航", "退出导航", "结束导航"],
-                                "not_text": ["深度搜索", "订票", "路线规划", "剩余"]}, "wait", 2),
+                    _flow_step("s7", {"any_text": ["路线", "导航", "开始导航"]},
+                               "tap_nav_cta", "开始导航",
+                               {"nav_active": True,
+                                "not_text": ["深度搜索", "订票", "路线规划"]}, "wait", 2),
                 ]}
     # 打开 X 搜索 Y（关键词须明确，不代猜）
     m_search = re.search(r"(?:搜索|搜一下|搜个|搜)\s*([^\s，,。！!]+)", s)
@@ -4859,11 +5374,59 @@ def parse_orch_form(text, allow_apps=""):
     return form
 
 
+def _form_app_guard(form, goal, stage_pkg=""):
+    """把编排表 app 与用户明确点名/排除的应用对齐（纯本地零 token，不碰提示词）。
+
+    v8.50: 反馈包 13:54–13:57「用浏览器搜索儿童网」六轮绕圈——
+    ① 别名表缺浏览器且 allow_apps 校验丢包，app 为空导致 open_search 无法编译；
+    ② 续跑行带「已执行 openapp tv.danmaku.bili」，模型把 B站抄进 app；
+    ③ 用户明确「不是在b站」仍被经验库/旧阶段拉回 B站。
+    本函数只在本地纠偏 app 与 search 模板联动，不修改缓存前缀任何字节。
+    """
+    if not isinstance(form, dict):
+        return form
+    f = dict(form)
+    s = str(goal or "")
+    slots = dict(f.get("slots") or {})
+    kw = str(slots.get("keyword") or "").strip()
+    forbid_bili = bool(_NEGATE_BILI_RE.search(s))
+    # v8.51: 没在流程应用内或没指定应用的搜索，直接调用系统默认浏览器。
+    if _need_default_browser_search(s, stage_pkg):
+        f["app"] = DEFAULT_BROWSER_TOKEN
+        if (f.get("intent") == "search" and kw
+                and f.get("template") in ("visual", "open_search")):
+            f["template"] = "open_search"
+            f["route"] = "template"
+        return f
+    m = _TASK_APP_RE.search(s)
+    explicit = _alias_to_pkg(m.group(0)) if m else ""
+    if forbid_bili and explicit == "tv.danmaku.bili":
+        explicit = DEFAULT_BROWSER_TOKEN if _BROWSER_WORDS_RE.search(s) else ""
+    app = str(f.get("app") or "")
+    if forbid_bili and app == "tv.danmaku.bili":
+        app = ""
+    if explicit:
+        app = explicit
+    elif _BROWSER_WORDS_RE.search(s) and not app:
+        app = _alias_to_pkg("浏览器")
+    elif (not explicit and app and stage_pkg and app != stage_pkg
+          and not forbid_bili and f.get("intent") != "navigate"):
+        # 模型从旧续跑行抄来旧应用，与当前阶段不符 -> 清空交阶段继承
+        app = ""
+    f["app"] = app
+    if (f.get("intent") == "search" and app and kw
+            and f.get("template") in ("visual", "open_search")):
+        f["template"] = "open_search"
+        f["route"] = "template"
+    return f
+
+
 # v8.31 目标守恒：每个模板实际消费的表单槽位（其余槽位必须 handoff，不得静默丢弃）
 _FLOW_CONSUMED_SLOTS = {
     "nav_to": ("target",),
     "open_search": ("keyword",),
     "play_on": ("keyword", "pick"),
+    "play_random": ("keyword", "pick"),
     "pure_open": (),
 }
 _FLOW_GOAL_SLOTS = ("keyword", "target", "pick", "recipient", "content")
@@ -4876,13 +5439,27 @@ def compile_form_to_flow(form):
     open_search + pick，即「搜索音乐并打开第一个结果」）标记 handoff 交视觉闭环
     继续执行，禁止 FlowDone 直接报全流程完成导致后半目标静默消失。
     """
-    if not isinstance(form, dict) or form.get("route") != "template":
+    if not isinstance(form, dict):
         return None
     tpl = str(form.get("template") or "")
     app = str(form.get("app") or "")
     slots = form.get("slots") if isinstance(form.get("slots"), dict) else {}
     kw = str(slots.get("keyword") or "").strip()
     dest = str(slots.get("target") or "").strip()
+    # v8.42: 本地泛播放提升（零 token，不改 ORCH_FILL_PROMPT 任何字节）。
+    # 表单已给出 app + keyword 且 pick=any/none/空，意味着内容品类明确、只需随机
+    # 选一条；编译成 play_random 直达结果页掷骰子，不再挂起追问「听哪一首歌/歌单」
+    # （反馈包 22:27「听小说」实证）。
+    if (form.get("intent") == "play" and app and kw
+            and str(slots.get("pick") or "") in ("", "any", "none")
+            and form.get("route") == "visual"
+            and tpl in ("visual", "play_on")):
+        tpl = "play_random"
+        form = dict(form)
+        form["route"] = "template"
+        log("FormPromote play_random app=%s kw=%s" % (app, kw[:20]))
+    if form.get("route") != "template":
+        return None
     flow = None
     if tpl == "nav_to" and dest:
         _cand = _match_flow_template("导航到" + dest, "")
@@ -4914,6 +5491,21 @@ def compile_form_to_flow(form):
                        {"not_text": ["正在加载"]}, "wait", 1),
         ]
         flow = {"template": "play_on", "params": {"pkg": app, "kw": kw}, "steps": steps}
+    elif tpl == "play_random" and app and kw:
+        steps = [
+            _flow_step("s1", {}, "openapp", app, {"pkg": app}, "replan", 1),
+            _flow_step("s2", {"pkg": app}, "tap_search_box", "",
+                       {"node": {"editable": True}, "not_text": ["正在加载"]}, "wait", 2),
+            _flow_step("s3", {"node": {"editable": True}}, "text", kw,
+                       {"any_text": [kw]}, "replan", 1),
+            _flow_step("s4", {"any_text": [kw]}, "tap_submit", "",
+                       {"any_text": [kw]}, "wait", 2),
+        ]
+        flow = {"template": "play_random", "params": {"pkg": app, "kw": kw},
+                "play_random": True, "handoff": True,
+                "handoff_note": "【本地流程·随机播放】已到达「%s」搜索结果页，下一轮由本地掷骰子随机点一条播放。"
+                                % kw,
+                "steps": steps}
     elif tpl == "pure_open" and app:
         flow = {"template": "pure_open", "params": {"pkg": app},
                 "steps": [_flow_step("s1", {}, "openapp", app, {"pkg": app}, "replan", 1)]}
@@ -5419,7 +6011,7 @@ def _task_completeness(goal, by_id, resume_n=0, supplement="", followup=False, s
         picks, reply = _slot_local_prefix_picks(s, by_id, keyword=_kw, stage_pkg=stage_pkg)
         _kind = "generic_search" if _SEARCH_GOAL_RE.search(s) else "generic_play"
         if _kw:
-            _question = ("已按「%s」搜索，请告诉我具体要听哪一首歌或哪个歌单，"
+            _question = ("已按「%s」搜索，请告诉我具体要听/看哪一条，"
                          "或回复「随便/都可以」由我掷骰子随机选。" % _kw)
         elif _app:
             _question = "已打开 %s，但还没确定要听/看/搜什么。请告诉我具体内容，或回复「随便/都可以」由我掷骰子随机选。" % _app
@@ -7916,10 +8508,13 @@ def _dc_abort_active():
                 sock.close()
             except OSError:
                 pass
-        try:
-            conn.close()
-        except Exception:
-            pass
+        # v8.43 P0-1: 取消线程绝不调用 conn.close()。
+        # CPython http.client.HTTPResponse._close_conn() 为
+        #   fp = self.fp; self.fp = None; fp.close()
+        # 非原子；读线程异常退出时 with _resp 的 __exit__ 也调 close()，
+        # 两线程并发即命中 AttributeError: 'NoneType' object has no attribute 'close'
+        # （反馈包 23:15「B站听小说」实证：seq=124 reason=except / seq=125 abort）。
+        # 只关底层 socket 即可让读线程立即收到 OSError/EOF，由它自己独占关闭 response。
         n += 1
         _conn_ledger("decide", "abort", dst=dst,
                      hold="%.3fs" % (time.monotonic() - t0))
@@ -8297,12 +8892,17 @@ def direct_chat(messages, timeout=120, think=False, json_mode=False, max_tokens=
                 for _raw in resp:
                     if not _ttfb:
                         _ttfb = time.monotonic() - _t_read
-                        if _ttfb_sock is not None and _ttfb_old_to is not None:
-                            try:
-                                _ttfb_sock.settimeout(_ttfb_old_to)
-                            except Exception:
-                                pass
-                            _ttfb_sock = None
+                        # v8.43 P1-1: 仅首字节超时不够——反馈包 23:15:07 首块
+                        # 11.125s 到达后 SSE 续读又卡 31s 直到用户手动停止。
+                        # 主编排(ttfb_timeout>0)在收齐首个完整 JSON 前保持
+                        # 每块 15s 读超时；收齐后恢复默认超时再 drain。
+                        if not (ttfb_timeout and ttfb_timeout > 0):
+                            if _ttfb_sock is not None and _ttfb_old_to is not None:
+                                try:
+                                    _ttfb_sock.settimeout(_ttfb_old_to)
+                                except Exception:
+                                    pass
+                                _ttfb_sock = None
                     _line = _raw.decode("utf-8", "replace").strip()
                     if not _line.startswith("data:"):
                         continue
@@ -8332,6 +8932,13 @@ def direct_chat(messages, timeout=120, think=False, json_mode=False, max_tokens=
                                 _first_json = _joined[_a:_a + _e]
                         except ValueError:
                             pass   # JSON 尚未收全，继续读下一块
+                # v8.43 P1-1: JSON 收全后恢复默认超时，避免影响响应体 drain
+                if _ttfb_sock is not None and _ttfb_old_to is not None:
+                    try:
+                        _ttfb_sock.settimeout(_ttfb_old_to)
+                    except Exception:
+                        pass
+                    _ttfb_sock = None
                 _stage = "body"
                 _body = time.monotonic() - _t_read - _ttfb
                 # v7.69 ②：SSE [DONE] 不等于 HTTP 响应体真正结束；短超时读尽
@@ -8378,13 +8985,23 @@ def direct_chat(messages, timeout=120, think=False, json_mode=False, max_tokens=
                                   _ledger_sock_closed(getattr(_conn, "sock", None))),
                      recycled=_recycled, reused=_reused, retry=_retry)
         _close_logged = True
-    except (http.client.HTTPException, OSError, ValueError) as nex:
+    except (http.client.HTTPException, OSError, ValueError, AttributeError) as nex:
         # v7.68: 异常/超时一律不复用；死连接重建重发只在上方发送段执行且仅一次。
         _why = str(getattr(nex, "reason", nex)).lower()
+        # v8.43 P0-1: 兜底 CPython HTTPResponse 并发关闭竞态，绝不把
+        # "'NoneType' object has no attribute 'close'" 原样抛给用户/失败记录。
+        if (isinstance(nex, AttributeError)
+                or "has no attribute 'close'" in _why
+                or "nonetype" in _why):
+            _err = "neterr"
+            raise RuntimeError("模型连接已中断（连接被取消或服务波动），请稍后重试") from nex
         _err = "timeout" if ("timed out" in _why or "timeout" in _why
                              or isinstance(nex, TimeoutError)) else "neterr"
         if _err == "timeout":
             if _stage == "ttfb" and ttfb_timeout and ttfb_timeout > 0:
+                if _ttfb > 0:
+                    raise RuntimeError("模型服务响应中断（%gs 未收到后续数据），请稍后重试"
+                                       % float(ttfb_timeout)) from nex
                 raise RuntimeError("模型服务首字节超时（%gs），请稍后重试"
                                    % float(ttfb_timeout)) from nex
             raise RuntimeError("模型服务响应超时，请稍后重试") from nex
@@ -8572,6 +9189,9 @@ class Runner:
                 "q": queue.Queue(),
                 "proc": None,
                 "stop": threading.Event(),
+                # v8.49: 「暂停任务并进入询问窗口」独立闸门——不置 stop、不取消设备
+                # 队列、不写失败归档，视觉闭环在下一安全点挂起并保留原目标供续跑。
+                "pause": threading.Event(),
                 "done": False,
                 "result": None,
                 "events": [],
@@ -8635,6 +9255,22 @@ class Runner:
         if res and res.get("id") == job_id:
             return None, res
         return None, None
+
+    def pause(self, job_id=None):
+        """v8.49: 请求在当前视觉闭环的安全点暂停并进入询问窗口。
+
+        与 stop 不同：不置 stop、不杀进程/设备队列、不写失败归档；视觉闭环
+        下一轮调用 _emit_pending 保留原目标，用户回复即可续跑。
+        """
+        with self._lock:
+            job = self.job
+        if job is None or (job_id and job["id"] != job_id):
+            return False
+        if job.get("pause") is None:
+            job["pause"] = threading.Event()
+        job["pause"].set()
+        log("pause requested job=%s" % job["id"])
+        return True
 
     def stop(self, job_id=None):
         with self._lock:
@@ -9352,11 +9988,30 @@ class Runner:
             log("task_completeness kind=%s complete=%s deterministic=0 goal=%s resume_n=%d" % (
                 _comp["kind"], _comp["complete"], _goal_for_slot[:80], _resume_n))
             try:
-                text, usage = direct_chat([
+                _orch_msgs = [
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": user_prompt},
-                ], timeout=120, net_check=True, json_mode=True, max_tokens=400,
-                   ttfb_timeout=15)
+                ]
+                try:
+                    text, usage = direct_chat(
+                        _orch_msgs, timeout=120, net_check=True, json_mode=True,
+                        max_tokens=400, ttfb_timeout=15)
+                except Exception as _ex1:
+                    # v8.44 P1-1: 反馈包 23:48「去B站听小说」在主编排 SSE 续读
+                    # 停顿 >15s 即整任务失败（本轮 token=0）。同一 messages 逐字节
+                    # 重发一次（缓存前缀完全不变、且首轮已预热前缀），仅放宽续读
+                    # 超时到 25s；取消/非超时错误不重试。
+                    _e1 = str(_ex1)
+                    if (job["stop"].is_set()
+                            or not any(k in _e1 for k in ("未收到后续数据", "首字节超时",
+                                                          "响应超时", "Errno 104",
+                                                          "Connection reset by peer",
+                                                          "网络不可用"))):
+                        raise
+                    log("plan_stream_retry reason=%s ttfb_timeout=25" % _e1[:80])
+                    text, usage = direct_chat(
+                        _orch_msgs, timeout=120, net_check=True, json_mode=True,
+                        max_tokens=400, ttfb_timeout=25)
             except Exception as ex:
                 msg = scrub(str(ex))
                 log("plan_abort stage=decide_request reason=%s stop=%s retry=%s resume_n=%d" % (
@@ -9406,6 +10061,7 @@ class Runner:
                                  "stderr": (text or "")[-2000:], "time": int(time.time())}
                     self._finish(job, 1, msg)
                     return
+            form = _form_app_guard(form, _goal_for_slot, _stage_current()[0])
             _compiled_flow = compile_form_to_flow(form) if form else None
             log("FormCompile template=%s steps=%d" % (
                 (_compiled_flow or {}).get("template") or "-",
@@ -9864,25 +10520,31 @@ class Runner:
             # 下一轮续跑备注与主编排都能基于当前页面继续。
             _page_now = _stage_page_summary(
                 getattr(self, "_va_last_screen", "") or locals().get("screen", ""))
+            _done_failed = bool(failed or _goal_unconfirmed or re.search(
+                r"未能确认完成|未完成|失败|无法|策略闸门|已执行最多", _done_short))
             _stage_header, _stage_note, _stage_switched = _stage_on_task_done(
                 job.get("prompt") or "", _done_short, _fg_pkg, [_in, _cached, _out],
-                page=_page_now)
+                page=_page_now, ok=not _done_failed)
             _st_pkg, _st_label, _st_page, _ = _stage_current()
             _page_hint = ("当前页面：%s · %s。" % (_st_label, _st_page)
                           if _st_page and _st_label else "")
             # v8.29: _comp["question"] 以「？」结尾时再拼「。」会出现「？。」
             # （反馈包 19:49:29「✅ 已打开 B站。还需要做什么？。下一步？」实证）。
             _done_tail = "" if _done_short.endswith(("？", "?")) else "。"
+            # v8.44 P1-2: 失败/未确认完成文案绝不套 ✅（反馈包 08:17「导航到鼎立亨通」
+            # 实证 policy_stop 后常驻条仍显示「✅ 未能确认完成」）。
+            _done_icon = "❌ " if _done_failed else "✅ "
             # v8.28: 单步模式常驻条只报「已完成 + 下一步」，不再塞阶段号/归档数/当前页面/掷骰子提示。
             if _SINGLE_STEP_MODE:
-                _await_q = "✅ %s%s下一步？回复「不需要/结束/退下」关闭会话。" % (
-                    _done_short, _done_tail)
+                _await_q = "%s%s%s下一步？回复「不需要/结束/退下」关闭会话。" % (
+                    _done_icon, _done_short, _done_tail)
                 _stage_header = ""
             else:
-                _await_q = ("%s｜%s✅ %s%s阶段内继续下指令（未点名其它应用即在此页面继续），"
+                _await_q = ("%s｜%s%s%s%s阶段内继续下指令（未点名其它应用即在此页面继续），"
                             "切到别的 App 会自动归档本阶段；"
                             "回复「不需要/结束/退下」关闭会话。" % (
-                                _stage_header, _page_hint, _done_short, _done_tail))
+                                _stage_header, _page_hint, _done_icon,
+                                _done_short, _done_tail))
             # v8.34: 常驻条/工作台结束文案附本轮 token 账目（纯本地 UI 文案，
             # 不进 _done_short/done/goals，零 token、缓存前缀逐字节不变）。
             _tok_line = ("【本轮 token】in=%d cached=%d out=%d 命中率=%.1f%% 全价=%d"
@@ -9999,7 +10661,9 @@ class Runner:
                 _rm = _NAV_REGION_RE.search(str(goal or ""))
                 if _rm:
                     _nav_ctx["region"] = _rm.group(1)
-        _nav_picked = [False]          # v8.37: 已本地点选「最近距离首项」防重复点
+        _nav_picked = [False]          # v8.37/v8.45: 已本地点选「最小距离目的地」防重复点
+        _nav_auto_cta = [0]            # v8.45: 本地「路线→开始导航」连点次数上限 3
+        _nav_dest_fixed = [False]      # v8.46 P0-3: 终点偏离目标时本地纠偏仅一次
         # v7.84: 用户/模型已完成消歧时不再重复询问（本地零 token）。
         _raw_prompt = str(job.get("prompt") or "").strip()
         _user_confirmed_place = bool(
@@ -10018,7 +10682,7 @@ class Runner:
         if _followup or _resume_n >= 1 and (re.search(r"随便|随机|任意|都行|来点", goal) or _resume_n >= 2):
             _need_keyword = False
         elif _resume_n == 1 and _need_keyword:
-            _slot_question = ("已按「%s」搜索，请告诉我具体要听哪一首歌或哪个歌单，"
+            _slot_question = ("已按「%s」搜索，请告诉我具体要听/看哪一条，"
                               "或回复「随便/都可以」由我掷骰子随机选。" % goal.strip()[:40])
         _slot_line = ""
         if _need_keyword:
@@ -10453,19 +11117,20 @@ class Runner:
         # 观察消息为准；短路期间不 append、不发请求，system 前缀与缓存字节零变化。
         _goal_injected = [False]
         # v7.74: 挂起发射器提到循环外，供决策出口、就地播放检测与触顶兜底共用。
-        def _emit_pending(_q):
+        def _emit_pending(_q, mode="slot"):
             _qq = str(_q or _slot_question or "请告诉我要搜什么具体内容，或回复「随便/都可以」由我掷骰子随机选。").strip()[:300]
             _prefix = " → ".join(str(x)[:40] for x in list(prior_lines or [])[-3:])
             # v7.79: 续跑再次挂起时保留原目标（「听歌」），不让补充词覆盖槽位语义。
-            _pending_set(_qq, _prefix, _goal_for_slot, job.get("sid"))
+            # v8.50: 透传 mode（pause/followup/slot），避免主动暂停退化为槽位补充。
+            _pending_set(_qq, _prefix, _goal_for_slot, job.get("sid"), mode=mode)
             self._va_pending = True
             vstep_no[0] += 1
             self.emit(job, "step", {
                 "i": vstep_no[0], "total": MAX_STEPS,
                 "label": "⏓ 等待你的下一步指令", "turn": _cur_turn[0],
                 "action": "agent_pending_user", "arg": _qq[:80], "ok": True,
-                "out": _qq, "pending": True})
-            log("pending_user emitted q=" + _qq[:80])
+                "out": _qq, "pending": True, "mode": mode})
+            log("pending_user emitted mode=%s q=%s" % (mode, _qq[:80]))
             # v7.75: 挂起与"任务已完成"在对话里必须一眼可分——带独特前缀，
             # 同时作为原生 pushWebLog 在 step 事件之外的兜底识别锚点（零 token）。
             return "⏓ 等你补充 · 任务已暂停（直接回复关键词即可继续，无需重发原指令）\n" + _qq
@@ -10477,6 +11142,15 @@ class Runner:
         _batch_say = ""
         for step_no in range(1, MAX_STEPS + 1):
             _cur_turn[0] = step_no   # v6.30: 本轮 step 打轮次号，供反馈包时间线交织
+            # v8.49 P0-1: 点击底部活动指示器「暂停并询问」——在下一安全点挂起，
+            # 保留原目标与阶段、不写失败归档；用户回复补充指令即可续跑，
+            # 若再次点击活动指示器则走 stop 强制停止。
+            if job.get("pause") is not None and job["pause"].is_set():
+                job["pause"].clear()
+                _pause_q = ("⏸ 任务已暂停（%s）｜可直接输入新指令继续，"
+                            "或再次点击底部活动指示器强制停止" % str(goal or "")[:40])
+                log("pause_user emitted step=%d goal=%s" % (step_no, str(goal or "")[:40]))
+                return _emit_pending(_pause_q, mode="pause")
             if job["stop"].is_set():
                 emit_vstep("stop", "", True, "用户已停止")
                 break
@@ -10526,9 +11200,8 @@ class Runner:
                             screen = _bf
                     except Exception:
                         pass
-                    # v8.40 P1-5: 与 nav_to s6 同步去掉过宽的「剩余」，避免路线规划页假完成
-                    if any(k in screen for k in ("导航中", "正在导航", "退出导航", "结束导航")) \
-                            and "路线规划" not in screen:
+                    # v8.44 P0-1: 与 nav_to s6 / goal_achieved 统一走 _nav_active_state
+                    if _nav_active_state(screen):
                         emit_vstep("finish", "", True, "已进入真实导航态")
                         return "已完成：已进入真实导航态。"
             _batch_hit = False
@@ -10869,6 +11542,7 @@ class Runner:
                     or _forced_wait
                     or screen_has_playback(screen)
                     or any(k in screen for k in ("导航中", "正在导航", "退出导航", "结束导航",
+                                                 "正在前往", "高德鹰眼守护", "km/h",
                                                  "开始导航", "我已上车", "立即购买", "发起拼单",
                                                  "提交", "发送"))
                     or any(k and k in screen for k in _goal_keywords(goal))
@@ -11303,6 +11977,17 @@ class Runner:
                         return ("未能确认完成（连续 3 次点击前二次重定位未命中目标，"
                                 "已主动中止不盲点）：" + str(say or "请查看上面的执行日志。"))
                     continue
+                # v8.48 P0-2: 结果页多条同名候选时，禁止按陈旧决策帧 OCR 直点
+                # 「导航」覆盖本地最小距离/精确消歧选择（反馈包 12:05 御金香
+                # T1 local-relocate 845,1894 与 nav-nearest 116,1840 竞争实证）。
+                if (_nav_ctx and _rnote and "按决策帧 OCR 坐标直点" in _rnote
+                        and not _nav_picked[0]
+                        and _nav_candidates(screen, _nav_ctx["dest"], _nav_ctx["region"])):
+                    emit_vstep("local-relocate-skip", arg[:40], False,
+                               "结果页多条同名候选，交由本地消歧直选，忽略陈旧决策帧坐标")
+                    _batch_queue.clear()
+                    _batch_sig = ""
+                    continue
                 if _rnote:
                     action, arg = _ra, _rarg
                     emit_vstep("local-relocate", arg, True, _rnote)
@@ -11585,6 +12270,7 @@ class Runner:
                 # 防 token 失控；用尽仍 not_yet 则标记未确认、如实归档失败。
                 # 本轮若已被搜索页/停滞护栏驳回过则跳过，避免一次 finish 连驳多次。
                 _already_rejected = (finish_rejected[0] + stall_rejected[0]) > 0
+                _verdict = "unknown"
                 if not _SINGLE_STEP_MODE and not _already_rejected and goal_reject_count[0] < 2:
                     _verdict, _why = goal_achieved(goal, screen, media_playing[0], confirm_seen=delete_confirm_seen[0], did_text=did_text[0])
                     if _verdict == "not_yet":
@@ -11602,11 +12288,16 @@ class Runner:
                 if goal_reject_count[0] >= 2:
                     # 两次驳回都用尽仍未达成：如实标记未确认。
                     goal_unconfirmed[0] = True
+                # v8.46 P1-1: 终态已由本地校验确认 achieved 时清除历史驳回污染，
+                # 不再因 goal_reject_count>=1 无条件 policy-stop（反馈包 10:05 T12
+                # 实证：T10 驳回过一次，T11 已进真实导航 HUD 却仍被标 ❌ 未确认完成）。
+                if _verdict == "achieved":
+                    goal_unconfirmed[0] = False
                 self._va_goal_unconfirmed = goal_unconfirmed[0]
                 # v7.71 FinoTV ExecutionPolicy「finalResponse 对未验证变更禁止宣称完成」：
                 # 仅在本地达成校验已驳回过、仍无终态证据时改写最终文案，不误伤首次
                 # unknown 的正常任务。纯本地文案兜底，零 token、不改请求字节与缓存。
-                if goal_unconfirmed[0] or goal_reject_count[0] >= 1:
+                if goal_unconfirmed[0] or (goal_reject_count[0] >= 1 and _verdict != "achieved"):
                     emit_vstep("policy-stop", "unverified_completion", False,
                                "未验证不得宣称完成：" + (say[:120] or "无完成依据"))
                     log("policy_stop job=%s reason=unverified_completion step=%d rejects=%d"
@@ -11621,6 +12312,52 @@ class Runner:
                 continue
             # v7.83: 导航同名多候选消歧（纯本地零 token，防 420 公里错导航）
             if _nav_ctx:
+                # v8.46 P0-3: 终点一致性硬校验——终点已被改成别的地点时本地纠偏一次，
+                # 仍不一致则主动止损，绝不点「开始导航」去错误目的地（零 token）。
+                if _nav_dest_mismatch(screen, _nav_ctx["dest"], _nav_ctx["region"]):
+                    _box = None
+                    _dnodes = _flow_nodes(screen)
+                    # v8.48 P1-1: 优先「终点，」+可编辑节点，避免误点语音对话等
+                    for _n in _dnodes:
+                        _lb = str(_n.get("label") or "").strip()
+                        if _lb.startswith("终点，") and (_n.get("editable") or _n.get("focused")):
+                            _box = _n
+                            break
+                    if not _box:
+                        for _n in _dnodes:
+                            _lb = str(_n.get("label") or "").strip()
+                            if _lb.startswith("终点") or (_n.get("editable") and _n.get("focused")):
+                                _box = _n
+                                break
+                    if not _nav_dest_fixed[0] and _box:
+                        _nav_dest_fixed[0] = True
+                        emit_vstep("nav-dest-fix", "tap_node N%d" % int(_box["id"]), True,
+                                   "终点偏离目标「%s」，本地改回" % _nav_ctx["dest"][:20])
+                        log("nav_dest_fix dest=%s box=%s" % (
+                            _nav_ctx["dest"], str(_box.get("label") or "")[:30]))
+                        _ok_fix = False
+                        try:
+                            _tid = device_submit("tap_node", "N%d" % int(_box["id"]))
+                            _r = wait_result(_tid)
+                            if _r and _r.get("ok"):
+                                _tid = device_submit("text", _nav_ctx["dest"])
+                                _r = wait_result(_tid)
+                                _ok_fix = bool(_r and _r.get("ok"))
+                        except Exception as _ex:
+                            log("nav_dest_fix err=%s" % scrub(str(_ex))[:80])
+                        if _ok_fix:
+                            _nav_picked[0] = False
+                            _nav_auto_cta[0] = 0
+                            screen = observe()
+                            continue
+                    emit_vstep("policy-stop", "nav_dest_mismatch", False,
+                               "终点已偏离目标「%s」，已停止避免导航到错误地点"
+                               % _nav_ctx["dest"][:20])
+                    log("policy_stop job=%s reason=nav_dest_mismatch dest=%s"
+                        % (job.get("id"), _nav_ctx["dest"][:30]))
+                    self._va_goal_unconfirmed = True
+                    return ("未能导航到「%s」：终点被改为其他地点，已主动止损。"
+                            % _nav_ctx["dest"][:20])
                 _cands = _nav_candidates(screen, _nav_ctx["dest"], _nav_ctx["region"])
                 if _nav_ctx["region"] and len(_cands) >= 2:
                     _pick = _nav_region_pick(screen, _nav_ctx["dest"], _nav_ctx["region"])
@@ -11635,24 +12372,73 @@ class Runner:
                         if _r and _r.get("ok"):
                             screen = observe()
                         continue
-                # v8.37: 导航搜索默认「最近距离优先」= 结果列表第一条（高德按距离排序），
-                # 不再因多个同名地点挂起追问；仅当用户显式给了行政区划才走上面的
-                # _nav_region_pick。用 _nav_picked 防重复点同一条。
+                # v8.45 P0-1: 导航目的地按「最小距离」本地直选（节点清单+OCR 双源），
+                # 不再让模型在多个同名结果里费劲判断或误点搜索框/评价弹窗。
+                # 仍排除搜索框回显(y<220)与按钮词；用 _nav_picked 防重复点同一条。
                 if (not _nav_ctx["region"] and _cands and not _nav_picked[0]
                         and not _nav_disambig_done(history_lines)
                         and not _nav_on_detail_page(screen, history_lines)):
-                    _first = _cands[0]
+                    _min = _nav_min_distance_pick(screen, _nav_ctx["dest"], _nav_ctx["region"])
+                    if not _min:
+                        _min = (_cands[0][0], _cands[0][1], _cands[0][2], None)
                     _nav_picked[0] = True
-                    emit_vstep("nav-nearest", "%d %d" % (_first[0], _first[1]), True,
-                               "最近距离优先：选择结果列表首项「%s」"
-                               % _first[2][:40])
-                    log("nav_nearest dest=%s pick=%s count=%d" % (
-                        _nav_ctx["dest"], _first[2][:40], len(_cands)))
-                    tid = device_submit("tap", "%d %d" % (_first[0], _first[1]))
+                    _dist_txt = ("%.1f公里" % _min[3]) if _min[3] is not None else "精确/主区域优先"
+                    emit_vstep("nav-nearest", "%d %d" % (_min[0], _min[1]), True,
+                               "最小距离优先（%s）：选择「%s」"
+                               % (_dist_txt, _min[2][:40]))
+                    log("nav_nearest dest=%s pick=%s dist=%s count=%d" % (
+                        _nav_ctx["dest"], _min[2][:40], _dist_txt, len(_cands)))
+                    tid = device_submit("tap", "%d %d" % (_min[0], _min[1]))
                     _r = wait_result(tid)
                     if _r and _r.get("ok"):
+                        _prev_sig = _frame_sig(screen, _fg_pkg)
                         screen = observe()
+                        # 屏幕无变化则不继续本地连点，交模型避免 stale_screen_rev
+                        if _frame_sig(screen, _fg_pkg) == _prev_sig:
+                            _nav_auto_cta[0] = 3
+                    # v8.48 P0-2: 作废上一帧被中断的 local-relocate 残留决策，
+                    # 防止下一轮沿用陈旧坐标误点进「御金香超市」问答页。
+                    if not _batch_hit:
+                        try:
+                            if agent_messages and agent_messages[-1].get("role") == "user":
+                                agent_messages.pop()
+                        except Exception:
+                            pass
+                    _batch_queue.clear()
+                    _batch_sig = ""
                     continue
+                # v8.45 P0-2: 本地导航闭环——「路线 / 开始导航」按钮节点优先，
+                # 不等待、不交模型猜坐标；最多 3 次、屏幕无变化即止损。
+                if (_nav_picked[0] and _nav_auto_cta[0] < 3
+                        and not _nav_active_state(screen)):
+                    _cta = _nav_cta_pick(screen, "开始导航" if _nav_auto_cta[0] >= 1 else "路线")
+                    if _cta:
+                        _prev_sig = _frame_sig(screen, _fg_pkg)
+                        _nav_auto_cta[0] += 1
+                        _cta_op, _cta_arg, _cta_lab = _cta
+                        emit_vstep("nav-cta", "%s %s" % (_cta_op, _cta_arg), True,
+                                   "按钮优先：本地点「%s」" % _cta_lab[:30])
+                        log("nav_cta step=%d op=%s arg=%s label=%s" % (
+                            _nav_auto_cta[0], _cta_op, _cta_arg, _cta_lab[:40]))
+                        tid = device_submit(_cta_op, _cta_arg)
+                        _r = wait_result(tid)
+                        if _r and _r.get("ok"):
+                            screen = observe()
+                            if _nav_active_state(screen):
+                                emit_vstep("finish", "", True, "已进入真实导航态")
+                                return "已完成：已进入真实导航态。"
+                            if _frame_sig(screen, _fg_pkg) == _prev_sig:
+                                _nav_auto_cta[0] = 3
+                        # v8.48 P0-2: 同上，清理陈旧决策批次，避免坐标错位
+                        if not _batch_hit:
+                            try:
+                                if agent_messages and agent_messages[-1].get("role") == "user":
+                                    agent_messages.pop()
+                            except Exception:
+                                pass
+                        _batch_queue.clear()
+                        _batch_sig = ""
+                        continue
             # 执行动作
             _last_action[0] = action
             _last_arg[0] = str(arg or "")[:80]
@@ -15868,7 +16654,10 @@ EXPORT_SECRET_KEYS = re.compile(
 # "***". Real DeepSeek keys are much longer; keep the narrow export rule.
 EXPORT_SECRET_RE = re.compile(
     r"(?i)(sk-[A-Za-z0-9_\-]{20,}|bearer\s+[A-Za-z0-9._\-]{16,}"
-    r"|(?<=token[=:\" ])[A-Za-z0-9_\-]{12,}|(?<=\"token\":\")[A-Za-z0-9_\-]{12,})")
+    r"|(?<=token[=:\" ])[A-Za-z0-9_\-]{12,}|(?<=\"token\":\")[A-Za-z0-9_\-]{12,}"
+    r"|(?<=cxkey=)[A-Za-z0-9._\-]{8,}|x-cx-key:\s*[A-Za-z0-9._\-]{8,}"
+    r"|(?<=cx_lan=)[A-Za-z0-9._\-]{8,}|launch_key[=:\" ]+[A-Za-z0-9._\-]{8,}"
+    r"|(?<=\"pin\":\")[0-9]{4,6}|(?<=pin[=:])[0-9]{4,6})")
 
 
 def _export_clip(value, limit=1500):
@@ -16098,9 +16887,46 @@ def export_bundle(lite=False):
 STATIC = {"/": "index.html", "/index.html": "index.html"}
 
 
+class BoundedServer(ThreadingHTTPServer):
+    """v8.42 P1-5: 限制并发 HTTP 工作线程数（32），防 LAN 下长命令占满线程。"""
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._slot = threading.BoundedSemaphore(32)
+
+    def process_request(self, request, client_address):
+        if not self._slot.acquire(timeout=3.0):
+            try:
+                request.close()
+            except Exception:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slot.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slot.release()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "codexweb"
     protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        # v8.42 P1-5: 给连接设读超时，防 LAN 客户端慢速大 body 长期占住线程。
+        super().setup()
+        try:
+            self.connection.settimeout(60)
+        except Exception:
+            pass
 
     def log_message(self, fmt, *args):
         line = fmt % args
@@ -16992,6 +17818,9 @@ class Handler(BaseHTTPRequestHandler):
             if job:
                 return self.send_json({"busy": True, "job": job["id"], "session": job["sid"]})
             return self.send_json({"busy": False, "result": res})
+        if path == "/api/chat/pause" and method == "POST":
+            # v8.49: 暂停到询问窗口——不清 pending、不设 stop、不写失败归档。
+            return self.send_json({"paused": RUNNER.pause(self.json_body().get("job"))})
         if path == "/api/chat/stop" and method == "POST":
             _pending_clear()
             return self.send_json({"stopped": RUNNER.stop(self.json_body().get("job"))})
@@ -17706,7 +18535,7 @@ def main():
     last_ex = None
     for attempt in range(20):
         try:
-            srv = ThreadingHTTPServer((BIND, PORT), Handler)
+            srv = BoundedServer((BIND, PORT), Handler)
             break
         except OSError as ex:
             last_ex = ex

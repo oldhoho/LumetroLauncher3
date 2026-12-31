@@ -45,7 +45,9 @@ object PhoneControl {
     @Volatile private var lastOcrText: String? = null
     @Volatile private var lastOcrRev = -1L
     @Volatile private var lastOcrPkg = ""
-    private val OCR_REV_TTL_MS = 5000L
+    // v8.47: 从 5000ms 收紧到 2500ms，且缓存复用不再续命 lastOcrAt，
+    // 避免 vivo 上 uiChangeRev 不递增时一直复用 4s+ 的旧 OCR 正文。
+    private val OCR_REV_TTL_MS = 2500L
 
     // v8.13 A 档：a11y 优先 + OCR 按需。记录最近一次真实 OCR 的信息量作同包基线，
     // 若 a11y 文本量明显低于基线（自绘/图片页）就回退 OCR，避免识别质量倒退；
@@ -983,7 +985,9 @@ object PhoneControl {
         // SET_TIMER 等标准 intent。那层在 vivo 上不生效，且违背「相信 AI、不改写意图」。
         // openapp 就是如实拉起指定包名，交给上层视觉闭环/看+点去完成后续操作。
         "openapp" ->
-            if (Regex("^[A-Za-z0-9_.]+$").matches(a))
+            if (a == "default.browser")
+                "am start -a android.intent.action.VIEW -d ${q("https://www.baidu.com/")}"
+            else if (Regex("^[A-Za-z0-9_.]+$").matches(a))
                 "monkey -p ${q(a)} -c android.intent.category.LAUNCHER 1" else null
         // v6.46: 对话输入 chat 的 native 兜底——正常由本地 chat helper 全流程接管，
         // 这里只在主编排 deterministic 阶段被 submit 时兜底为"拉起应用"（解析第一段
@@ -1102,20 +1106,30 @@ object PhoneControl {
         val cachedAt = lastOcrAt
         // v8.09 A1+A2: 界面事件版本与前台包均未变时复用 OCR 正文，省掉 1.3~3.8s
         // 全屏 PaddleOCR 识别；节点清单与软键盘提示仍实时刷新，信息量不降。
+        // v8.47: vivo 上 rev 在页面跳转后可能长时间不递增，旧 OCR 正文拼实时节点
+        // 会造成「正文=详情页 / 节点=路线规划页」撕裂帧（反馈包 11:05 T4 实证），
+        // 故复用前先做轻量 a11y 同源校验；仅高德导航链路启用，不影响其它应用缓存命中。
         if (withCoord && !cachedBody.isNullOrEmpty() && now - cachedAt <= OCR_REV_TTL_MS &&
             rev == lastOcrRev && pkg == lastOcrPkg) {
-            val text = if (withHints) appendOcrHints(cachedBody, svc) else cachedBody
-            lastOcrAt = now
-            o.put("ok", true)
-            o.put("cmd", "ocr_xy")
-            o.put("exit", 0)
-            o.put("out", text)
-            o.put("cached", true)
+            val hintsNow = if (withHints) runCatching { collectClickableHints(svc) }.getOrDefault("") else ""
+            val torn = withHints && ocrFrameTorn(cachedBody, hintsNow)
+            if (!torn) {
+                val text = if (withHints) appendOcrHints(cachedBody, svc, hintsNow) else cachedBody
+                o.put("ok", true)
+                o.put("cmd", "ocr_xy")
+                o.put("exit", 0)
+                o.put("out", text)
+                o.put("cached", true)
+                runCatching {
+                    ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                        "OcrSkip", "rev=$rev pkg=$pkg age=${now - cachedAt}ms", force = true)
+                }
+                return o
+            }
             runCatching {
                 ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
-                    "OcrSkip", "rev=$rev pkg=$pkg age=${now - cachedAt}ms", force = true)
+                    "OcrTorn", "rev=$rev pkg=$pkg age=${now - cachedAt}ms -> full refresh", force = true)
             }
-            return o
         }
         // v8.30 机制2（早期 termux-ai-agent UI 树优先回灌）：a11y 文本足够丰富时
         // 跳过截图 + PaddleOCR（反馈包单次 OCR 1.3~8.3s）。仅非首屏、严格阈值、
@@ -1321,6 +1335,24 @@ object PhoneControl {
     }
 
     /** v8.09 A1: 把实时节点清单与软键盘事实拼到 OCR 正文后，缓存命中与实时识别共用。 */
+    /**
+     * v8.47: 检测「OCR 缓存正文」与「实时 a11y 节点清单」是否为不同页面。
+     * 仅在高德导航链路命中明显页型特征时返回 true，其它应用/普通帧一律 false，
+     * 保证 v8.09 的 OCR 缓存命中率不受影响。
+     */
+    private fun ocrFrameTorn(base: String, hints: String): Boolean {
+        if (hints.isEmpty() || base.isEmpty()) return false
+        val navNode = hints.contains("开始导航") || hints.contains("终点，") ||
+            hints.contains("切换起终点") || hints.contains("路线规划")
+        val navBody = base.contains("开始导航") || base.contains("终点，") ||
+            base.contains("路线规划") || base.contains("我的位置") ||
+            base.contains("方案1") || base.contains("切换起终点")
+        if (navNode && !navBody) return true
+        if (navBody && !navNode && !base.contains("首页") && !base.contains("探索")) return true
+        val homeBody = base.contains("高德扫街榜") && base.contains("长按说话")
+        return homeBody && navNode
+    }
+
     private suspend fun appendOcrHints(
         base: String,
         svc: SidebarAccessibilityService,

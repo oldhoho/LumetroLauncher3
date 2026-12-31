@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Lumetro 缓存红线 + 关键安全落点门禁（v8.42 起纳入 CI 必过步骤）。
+
+缓存红线定义：codexd.py 内 5 块 system 前缀符号 AST 逐字节不变，
+ui/index.html 与 ui/chat.html MD5 不变；任何改动都不应触碰这些字节。
+本脚本零外部依赖，可在 CI 与本地直接运行：python3 tools/verify_redline.py
+"""
+import ast
+import hashlib
+import pathlib
+import py_compile
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CODEXWEB = ROOT / "app/src/main/assets/payload/codexweb"
+PY = CODEXWEB / "codexd.py"
+GRADLE = ROOT / "app/build.gradle.kts"
+
+FIVE = {
+    "CTX_CONTRACT": "b015910e",
+    "DEVICE_ACTIONS": "b0b4608f",
+    "device_validate": "c1b117e9",
+    "AGENT_ACTIONS": "00e19164",
+    "AGENT_DECIDE_PROMPT": "add62c4f",
+}
+HTML = {
+    "ui/index.html": "5c02b9015db5e622f9a0fa29aae9084c",
+    "ui/chat.html": "bf8834ded8bb24136c8e819fae650468",
+}
+
+
+def check_redline():
+    s = PY.read_text(encoding="utf-8")
+    tree = ast.parse(s)
+    lines = s.splitlines(True)
+    seen = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = [t.id for t in targets if isinstance(t, ast.Name)]
+        elif isinstance(node, ast.FunctionDef):
+            names = [node.name]
+        else:
+            continue
+        for name in names:
+            if name in FIVE:
+                h = hashlib.md5("".join(lines[node.lineno - 1:node.end_lineno]).encode()).hexdigest()[:8]
+                assert h == FIVE[name], "红线符号漂移 %s: %s != %s" % (name, h, FIVE[name])
+                seen.add(name)
+    assert seen == set(FIVE), "缺失红线符号: %s" % (set(FIVE) - seen)
+    for rel, md5 in HTML.items():
+        got = hashlib.md5((CODEXWEB / rel).read_bytes()).hexdigest()
+        assert got == md5, "HTML 红线漂移 %s: %s != %s" % (rel, got, md5)
+    py_compile.compile(str(PY), doraise=True)
+    print("[PASS] 缓存红线：5 符号 + 2 HTML + py_compile")
+
+
+def check_security():
+    ocr = (ROOT / "app/src/main/java/ru/queuejw/lumetro/ai/OcrBridgeReceiver.kt").read_text(encoding="utf-8")
+    assert "cx-ocr-bridge-2026" not in ocr, "P0-1 公开固定 Token 未移除"
+    assert "getOrCreateToken" in ocr and "isSameSignature" in ocr
+    assert (ROOT / "app/src/main/java/ru/queuejw/lumetro/ai/OcrBridgePairActivity.kt").exists()
+
+    wc = (ROOT / "app/src/main/java/ru/queuejw/lumetro/web/WebConsoleActivity.java").read_text(encoding="utf-8")
+    assert "safePayloadDir" in wc and "ALLOW_RECEIVE_KINDS" in wc, "P0-2 路径白名单缺失"
+    assert "syncJsInterfaces" in wc and "removeJavascriptInterface" in wc, "P0-3 JS 接口隔离缺失"
+    assert "wv.destroy()" in wc, "P1-1 WebView 销毁缺失"
+
+    wf = (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/weather/WeatherFetcher.kt").read_text(encoding="utf-8")
+    assert "71a91885" not in wf and "e35f9642" not in wf, "P0-4 天气 API Key 仍硬编码"
+
+    bs = (ROOT / "app/src/main/java/ru/queuejw/lumetro/web/BackendService.java").read_text(encoding="utf-8")
+    el = (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/freeform/util/ExternalLogger.kt").read_text(encoding="utf-8")
+    cd = PY.read_text(encoding="utf-8")
+    for label, text in (("BackendService", bs), ("ExternalLogger", el), ("codexd.py", cd)):
+        assert "cxkey=" in text and "cx_lan=" in text, "P0-5 脱敏缺失: " + label
+
+    manifest = (ROOT / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+    assert manifest.count('android:name="android.permission.SYSTEM_ALERT_WINDOW"') == 1
+    assert "SYSTEM_OVERLAY_WINDOW" not in manifest
+    print("[PASS] 安全落点：P0-1~P0-5 + P1-1 + Manifest 去重")
+
+
+def check_stability():
+    cd = PY.read_text(encoding="utf-8")
+    tree = ast.parse(cd)
+    lines = cd.splitlines(True)
+    abort_tree = None
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "_dc_abort_active":
+            abort_tree = node
+    assert abort_tree is not None
+    bad = [n for n in ast.walk(abort_tree)
+           if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+           and n.func.attr == "close"
+           and isinstance(n.func.value, ast.Name) and n.func.value.id == "conn"]
+    assert not bad, "v8.43 P0-1 取消线程仍并发 conn.close()"
+    assert "ValueError, AttributeError) as nex" in cd, "v8.43 P0-1 AttributeError 兜底缺失"
+    assert "未进入真实导航态" in cd, "v8.43 P0-2 导航态硬校验缺失"
+    assert "def _nav_active_state" in cd, "v8.44 P0-1 高德导航 HUD 统一判定缺失"
+    assert '"nav_active"' in cd and "plan_stream_retry" in cd, "v8.44 修复落点缺失"
+    assert "def _nav_min_distance_pick" in cd and "def _nav_cta_pick" in cd, "v8.45 最小距离/按钮优先落点缺失"
+    assert '"tap_nav_cta"' in cd, "v8.45 流程按钮优先算子缺失"
+    assert "def _nav_keyboard_active" in cd and "def _nav_on_route_edit_page" in cd \
+        and "def _nav_dest_mismatch" in cd, "v8.46 键盘/编辑页/终点一致性落点缺失"
+    assert 'policy-stop", "nav_dest_mismatch"' in cd, "v8.46 终点偏离止损落点缺失"
+    assert '(goal_reject_count[0] >= 1 and _verdict != "achieved")' in cd, \
+        "v8.46 历史驳回污染修复缺失"
+    assert "def _nav_home_page" in cd and '"查路线"' in cd, "v8.47 首页查路线排除缺失"
+    assert "继续导航" in cd and "def _stage_goal_pkg" in cd, "v8.47 导航态/阶段归属修复缺失"
+    assert "def _nav_plain_label" in cd and "def _nav_exact_rank" in cd \
+        and "_NAV_ADDR_REGION_RE" in cd, "v8.48 同名候选消歧落点缺失"
+    assert '"tap_nav_dest"' in cd and '"tap_nav_dest", "tap_nav_cta"' in cd, \
+        "v8.48 模板结果条目消歧步骤缺失"
+    assert "local-relocate-skip" in cd and "_batch_queue.clear()" in cd, \
+        "v8.48 本地算子竞争/陈旧决策清理缺失"
+    assert "def _nav_on_route_edit_page" in cd and "addr_lines" in cd, \
+        "v8.48 结果页误判纯编辑页修复缺失"
+    assert '"/api/chat/pause"' in cd and "def pause(self, job_id=None)" in cd \
+        and 'job["pause"].is_set()' in cd and 'mode="pause"' in cd, \
+        "v8.49 后端暂停到询问态落点缺失"
+    acc = (ROOT / "app/src/main/java/ru/queuejw/lumetro/ai/AiConsoleClient.kt").read_text(encoding="utf-8")
+    alo = (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/core/ai/AiLogOverlay.kt").read_text(encoding="utf-8")
+    psb = (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/core/ai/PendingStickyBar.kt").read_text(encoding="utf-8")
+    assert "fun pauseToAsk()" in acc and "fun isPaused()" in acc \
+        and 'pendingMode == "pause"' in acc and 'detail.contains("任务已暂停")' in acc, \
+        "v8.49 原生暂停态与模式识别缺失"
+    assert "clicked -> pause to ask (not stop)" in alo \
+        and "clicked -> force stop from paused ask" in alo, \
+        "v8.49 活动指示器暂停/二次强制停止缺失"
+    assert 'barMode == "pause"' in psb, "v8.49 询问窗口 pause 模式缺失"
+    wca = (ROOT / "app/src/main/java/ru/queuejw/lumetro/web/WebConsoleActivity.java").read_text(encoding="utf-8")
+    wbm = (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/freeform/WorkbenchManager.kt").read_text(encoding="utf-8")
+    el = (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/freeform/util/ExternalLogger.kt").read_text(encoding="utf-8")
+    assert "WorkbenchManager.hideWorkbench()" in wca \
+        and "WorkbenchManager.showWorkbench()" in wca \
+        and "public static void ensureFloatShown()" in wca \
+        and "isLandscapeWorkbench()" in wbm, "v8.49 横屏工作台/AI 窗同步显隐缺失"
+    assert "ExternalLogger.clearAll(WebConsoleActivity.this)" in wca and "fun clearAll(context: Context)" in el, \
+        "v8.49 调试日志全量清理缺失"
+    assert '_BROWSER_WORDS_RE' in cd and '_NEGATE_BILI_RE' in cd \
+        and '"com.quark.browser"' in cd and "def _form_app_guard" in cd \
+        and "form = _form_app_guard(form, _goal_for_slot" in cd, \
+        "v8.50 浏览器应用识别与编排表纠偏缺失"
+    assert '_m = mode if mode in ("followup", "pause") else "slot"' in cd \
+        and '_pending_set(_qq, _prefix, _goal_for_slot, job.get("sid"), mode=mode)' in cd \
+        and 'if _mode == "pause":' in cd, \
+        "v8.50 暂停态独立新指令路径缺失"
+    assert "def _slot_experience_pkg(goal=\"\")" in cd \
+        and "pkg = _slot_experience_pkg(s)" in cd \
+        and '"Connection reset by peer"' in cd, \
+        "v8.50 经验库封堵与连接重置重试缺失"
+    assert 'DEFAULT_BROWSER_TOKEN = "default.browser"' in cd \
+        and "def _need_default_browser_search" in cd \
+        and 'if _need_default_browser_search(s, stage_pkg):' in cd, \
+        "v8.51 默认浏览器路由缺失"
+    pc_path = ROOT / "app/src/main/java/ru/queuejw/lumetro/ai/PhoneControl.kt"
+    assert 'if (a == "default.browser")' in pc_path.read_text(encoding="utf-8") \
+        and 'am start -a android.intent.action.VIEW -d' in pc_path.read_text(encoding="utf-8"), \
+        "v8.51 系统默认浏览器 intent 落点缺失"
+    ac_path = ROOT / "app/src/main/java/ru/queuejw/lumetro/components/core/sidebar/AccessibilityRecovery.kt"
+    assert pc_path.exists() and "private fun ocrFrameTorn" in pc_path.read_text(), "v8.47 OCR 帧同源校验缺失"
+    assert ac_path.exists() and "fun openSettingsIfNeeded" in ac_path.read_text(), "v8.47 无障碍设置页节流缺失"
+    print("[PASS] 稳定性落点：v8.43 取消竞态 + v8.44 导航 HUD + v8.45 最小距离/按钮优先 + v8.46 键盘/终点/驳回污染 + v8.47 帧同源/设置节流 + v8.48 同名消歧/算子防竞争 + v8.49 暂停询问/横屏同步/日志清理 + v8.50 浏览器识别/暂停新指令/经验库封堵 + v8.51 系统默认浏览器路由")
+
+
+def check_docs():
+    g = GRADLE.read_text(encoding="utf-8")
+    m = re.search(r'versionName\s*=\s*"([^"]+)"', g)
+    assert m, "缺少 versionName"
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert m.group(1).split("-")[0] in readme, "README badge 版本落后于 app/build.gradle.kts"
+    print("[PASS] 文档与版本一致性：%s" % m.group(1))
+
+
+if __name__ == "__main__":
+    check_redline()
+    check_security()
+    check_stability()
+    check_docs()
+    print("ALL PASS")

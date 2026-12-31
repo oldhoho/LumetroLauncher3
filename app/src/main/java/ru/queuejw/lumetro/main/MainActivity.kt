@@ -175,13 +175,11 @@ private fun checkAndReloadApps() {
         // 4. 无障碍服务
         if (!SidebarAccessibilityService.isServiceEnabled(this)) {
             // v6.59: 设置里彻底没声明 → 先试 Shizuku 静默恢复；失败再引导手动开。
+            // v8.47: 去掉独立 1500ms 定时器，统一走 AccessibilityRecovery 节流入口，
+            // 避免与 initApp 的 1000ms 分支 / onActivityResult 递归复查反复弹设置页。
             AccessibilityRecovery.scheduleIfNeeded(this, "check-permission")
             ru.queuejw.lumetro.utils.FloatToast.show(this, "正在尝试自动恢复无障碍权限，若未恢复请手动开启", Toast.LENGTH_LONG)
-            Handler(Looper.getMainLooper()).postDelayed({
-                if (!SidebarAccessibilityService.isServiceEnabled(this)) {
-                    try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (e: Exception) {}
-                }
-            }, 1500)
+            AccessibilityRecovery.openSettingsIfNeeded(this, "check-permission")
             return
         }
         // v8.35: 设置里已声明启用时不再因「实例暂未连上」触发自动恢复跳转，
@@ -215,7 +213,7 @@ private fun checkAndReloadApps() {
         Handler(Looper.getMainLooper()).postDelayed({
             if (!SidebarAccessibilityService.isServiceEnabled(this)) {
                 ru.queuejw.lumetro.utils.FloatToast.show(this, "请开启无障碍服务", Toast.LENGTH_LONG)
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                AccessibilityRecovery.openSettingsIfNeeded(this, "init-app")
             }
         }, 1000)
 

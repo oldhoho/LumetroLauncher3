@@ -1,6 +1,7 @@
 package ru.queuejw.lumetro.components.core.sidebar
 
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
@@ -39,8 +40,13 @@ object AccessibilityRecovery {
     private const val PREFS = "a11y_recovery"
     private const val K_LAST_AT = "last_attempt_at"
     private const val K_FAIL_STREAK = "fail_streak"
+    // v8.47: 无障碍设置页统一引导冷却，杜绝 MainActivity 双定时器 +
+    // onActivityResult 递归 checkAllPermissions 造成的「设置页反复弹出」。
+    private const val SETTINGS_COOLDOWN_MS = 30_000L
+    private const val K_LAST_SETTINGS_AT = "last_settings_at"
 
     private val lastAttempt = AtomicLong(0L)
+    private val settingsOpen = java.util.concurrent.atomic.AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private fun log(msg: String) {
@@ -67,6 +73,52 @@ object AccessibilityRecovery {
     /** 仅判断设置层面是否声明启用（不含实例连接）。 */
     fun isDeclaredEnabled(context: Context): Boolean =
         SidebarAccessibilityService.isServiceEnabled(context)
+
+    /**
+     * v8.47: 无障碍系统设置页的唯一入口（互斥 + 30s 冷却 + 已声明启用短路）。
+     *
+     * 旧版 MainActivity.checkAllPermissions 的 1500ms 定时器、initApp 的 1000ms
+     * 定时器、onActivityResult 递归复查三条路径各自 startActivity，从设置页返回
+     * 若 vivo 尚未完成绑定就会再次弹出，形成「无障碍界面反复弹出」。
+     * 静默恢复刚触发（lastAttempt 5s 内）时也不再弹设置页，给 Shizuku 重绑留时间。
+     */
+    fun openSettingsIfNeeded(context: Context, tag: String, force: Boolean = false): Boolean {
+        val app = context.applicationContext
+        if (!force) {
+            if (isDeclaredEnabled(app)) {
+                log("openSettingsIfNeeded[$tag] declared enabled, skip")
+                return false
+            }
+            if (shizukuGranted() && System.currentTimeMillis() - lastAttempt.get() < 5_000L) {
+                log("openSettingsIfNeeded[$tag] silent restore in progress, skip")
+                return false
+            }
+        }
+        val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        if (!force && now - prefs.getLong(K_LAST_SETTINGS_AT, 0L) < SETTINGS_COOLDOWN_MS) {
+            log("openSettingsIfNeeded[$tag] cooldown dt=${now - prefs.getLong(K_LAST_SETTINGS_AT, 0L)}ms")
+            return false
+        }
+        if (!settingsOpen.compareAndSet(false, true)) {
+            log("openSettingsIfNeeded[$tag] already launching")
+            return false
+        }
+        prefs.edit().putLong(K_LAST_SETTINGS_AT, now).apply()
+        val launch = {
+            try {
+                app.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                log("openSettingsIfNeeded[$tag] launched settings")
+            } catch (t: Throwable) {
+                log("openSettingsIfNeeded[$tag] failed ${t.javaClass.simpleName}: ${t.message}")
+            } finally {
+                settingsOpen.set(false)
+            }
+        }
+        if (force) launch() else mainHandler.postDelayed(launch, 150)
+        return true
+    }
 
     private fun shizukuGranted(): Boolean = try {
         Shizuku.pingBinder() &&

@@ -93,7 +93,11 @@ class AiLogOverlay(private val service: AccessibilityService) {
                 // v7.78: 顶层挂起常驻条（PendingStickyBar，TYPE_APPLICATION_OVERLAY）已接管时，
                 // 无障碍层让位并收起运行层，避免贴底出现两条重叠；若顶层条因权限失败未挂上，
                 // 仍走下方原有常驻兜底，保证至少有一条入口可见。
-                if (ru.queuejw.lumetro.components.core.ai.PendingStickyBar.isShown()) {
+                // v8.49: 顶部询问窗口与贴底活动指示器不重叠；「暂停并询问」态下
+                // 必须保留底部指示器，供用户再次点击执行强制停止。普通 slot/followup
+                // 询问仍按 v7.78 委派收起，避免双条。
+                if (ru.queuejw.lumetro.components.core.ai.PendingStickyBar.isShown()
+                        && !AiConsoleClient.isPaused()) {
                     ExternalLogger.log(TAG, "pending delegated to PendingStickyBar", force = true)
                     hide()
                     return@post
@@ -213,7 +217,8 @@ class AiLogOverlay(private val service: AccessibilityService) {
         val body = bodyView ?: return
 
         if (pendingPrompt.isNotBlank()) {
-            head.text = "❓ 等你补充\n↳ 点此回复"
+            head.text = if (AiConsoleClient.isPaused()) "⏸ 已暂停\n↳ 再点强制停止"
+                        else "❓ 等你补充\n↳ 点此回复"
         } else if (finishing) {
             // v6.6.1: 结束边沿不再直接 removeView。给出明确终态：成败在结束边沿锁定，
             // 后续帧只刷新正文不改图标。正文保留最近几行（通常含最终"回复 › …"或错误原因）。
@@ -333,8 +338,17 @@ class AiLogOverlay(private val service: AccessibilityService) {
             // WebView 静态引用直接 evaluateJavascript("doStop()")，走前端已验证链路；
             // native stopWebJob/stopJob 作兜底（万一 WebView 已销毁）。
             setOnClickListener {
-                // v7.79: 等待补充态点击=唤起内联问答条直接回复，不跳转 AI 窗、不打断进程。
-                if (pendingPrompt.isNotBlank()) {
+                // v8.49: 运行中点击活动流程指示器=暂停任务并进入询问窗口（不再直接结束）。
+                if (AiConsoleClient.isPaused()) {
+                    // v8.49: 询问窗口出现后再次点击活动指示器=强制停止。
+                    ExternalLogger.log(TAG, "clicked -> force stop from paused ask", force = true)
+                    try {
+                        ru.queuejw.lumetro.components.core.ai.PendingStickyBar.hide(service.applicationContext)
+                    } catch (e: Exception) {
+                        ExternalLogger.log(TAG, "hide pending bar FAILED: ${e.message}", force = true)
+                    }
+                } else if (pendingPrompt.isNotBlank()) {
+                    // v7.79: 普通等待补充态点击=唤起内联问答条直接回复，不跳转 AI 窗、不打断进程。
                     ExternalLogger.log(TAG, "clicked -> pending_user reply: inline bar", force = true)
                     hide()
                     try {
@@ -347,6 +361,12 @@ class AiLogOverlay(private val service: AccessibilityService) {
                         }
                     } catch (e: Exception) {
                         ExternalLogger.log(TAG, "pending reply inline FAILED: ${e.message}", force = true)
+                    }
+                    return@setOnClickListener
+                } else {
+                    ExternalLogger.log(TAG, "clicked -> pause to ask (not stop)", force = true)
+                    try { AiConsoleClient.pauseToAsk() } catch (e: Exception) {
+                        ExternalLogger.log(TAG, "pauseToAsk FAILED: ${e.message}", force = true)
                     }
                     return@setOnClickListener
                 }

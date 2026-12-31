@@ -2874,7 +2874,13 @@ object AiConsoleClient {
                         detail.contains("agent_await_next") ||
                         detail.contains("⏓ 等你补充"))
             if (pendHit) {
-                val _mode = if (detail.contains("agent_await_next") ||
+                // v8.49: 活动指示器「暂停任务」发出的 agent_pending_user(mode=pause)
+                // 必须保持 pause 态——底部指示器继续显示「⏸ 已暂停 · 再点强制停止」，
+                // 询问窗口保留暂停标题，用户回复补充指令后按原目标续跑。
+                val _mode = if (detail.contains("\"mode\":\"pause\"") ||
+                                detail.contains("\"mode\": \"pause\"") ||
+                                detail.contains("任务已暂停")) "pause"
+                            else if (detail.contains("agent_await_next") ||
                                 detail.contains("\"mode\":\"followup\"") ||
                                 detail.contains("还需要做什么")) "followup" else "slot"
                 if (webPending.isBlank()) {
@@ -2974,6 +2980,7 @@ object AiConsoleClient {
             webStopLatch = true
             webRunning = false
             webPending = ""
+            pendingMode = "slot"
             webStep = "用户已停止"
             webLog.append("⛔ 用户急停 · 任务判失败\n")
             if (webLog.length > 4000) webLog.delete(0, webLog.length - 4000)
@@ -3021,6 +3028,44 @@ object AiConsoleClient {
 
     /** v7.75: 供日志浮层瞬态收起入口判断——挂起态下常驻入口不得被误杀。 */
     fun isPending(): Boolean = synchronized(webLogLock) { webPending.isNotBlank() }
+
+    /** v8.49: 当前是否处于「活动指示器暂停并询问」态（与 slot/followup 区分）。 */
+    fun isPaused(): Boolean = synchronized(webLogLock) {
+        pendingMode == "pause" && webPending.isNotBlank()
+    }
+
+    /**
+     * v8.49: 点击底部活动流程指示器时暂停任务并进入询问窗口，而非直接结束任务。
+     * 发 /api/chat/pause 让视觉闭环在下一安全点挂起并保留原目标；原生立即置
+     * pending(pause) 弹出内联问答条，用户可在条内回复补充指令续跑，或再次点击
+     * 活动指示器触发强制停止。不杀进程、不取消设备队列、不写失败归档。
+     */
+    fun pauseToAsk() {
+        val q = "⏸ 任务已暂停｜可直接输入新指令继续，或再次点击底部活动指示器强制停止"
+        synchronized(webLogLock) {
+            webPending = q
+            pendingMode = "pause"
+            webStep = "等待你的下一步指令"
+        }
+        try {
+            val jid = synchronized(webLogLock) { webJobId }
+            val body = JSONObject().apply { if (jid.isNotBlank()) put("job", jid) }.toString()
+            api("POST", "/api/chat/pause", body) { resp ->
+                try {
+                    ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                        "AiConsoleClient", "pauseToAsk http ok=${resp?.optBoolean("paused") == true}",
+                        force = true)
+                } catch (_: Throwable) {}
+            }
+        } catch (e: Exception) {
+            try {
+                ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                    "AiConsoleClient", "pauseToAsk FAILED: ${e.message}", force = true)
+            } catch (_: Throwable) {}
+        }
+        persistPending(q, "pause")
+        notifyListeners()
+    }
 
     /** v7.78: 供顶层挂起常驻条看门狗读取当前提问。 */
     fun pendingQuestion(): String = synchronized(webLogLock) { webPending }

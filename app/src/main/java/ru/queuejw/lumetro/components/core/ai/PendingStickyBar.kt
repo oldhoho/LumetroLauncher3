@@ -83,7 +83,7 @@ object PendingStickyBar {
     @JvmStatic
     fun show(ctx: Context, question: String, mode: String = "slot") {
         requested = true
-        barMode = if (mode == "followup") "followup" else "slot"
+        barMode = if (mode == "followup") "followup" else if (mode == "pause") "pause" else "slot"
         // v8.23: 原始文案统一交 attach 里 splitStage（此前 show 先剥掉「阶段 N」抬头，
         // attach 再 splitStage 一次会把 barHead 清空，导致阶段抬头永远显示不出来）。
         main.post { attach(ctx.applicationContext, question) }
@@ -91,7 +91,14 @@ object PendingStickyBar {
 
     private fun headText(): String =
         if (barHead.isNotBlank()) barHead
+        else if (barMode == "pause") "⏸ 任务已暂停 · 再点活动指示器强制停止"
         else if (barMode == "followup") "✅ 已完成 · 下一步？" else "❓ 等你补充 · 直接在此回答"
+
+    private fun hintText(): String = when (barMode) {
+        "pause" -> "输入补充指令继续，或再点活动指示器强制停止"
+        "followup" -> "阶段内继续下指令，或点结束"
+        else -> "输入关键词后发送"
+    }
 
     @JvmStatic
     fun hide(ctx: Context? = null) {
@@ -140,7 +147,7 @@ object PendingStickyBar {
             lastQuestion = question
             headView?.text = headText()
             questionView?.text = question.take(110)
-            editView?.hint = if (barMode == "followup") "阶段内继续下指令，或点结束" else "输入关键词后发送"
+            editView?.hint = hintText()
             // 只有新询问才对焦弹键盘；1s 看门狗的同问题重检不反复抢焦点。
             if (fresh) focusAndShowKeyboard(ctx, c)
             scheduleWatch(ctx)
@@ -210,7 +217,7 @@ object PendingStickyBar {
         questionView = q
 
         val edit = EditText(ctx).apply {
-            hint = if (barMode == "followup") "阶段内继续下指令，或点结束" else "输入关键词后发送"
+            hint = hintText()
             textSize = 13f
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#FF9A9A9A"))

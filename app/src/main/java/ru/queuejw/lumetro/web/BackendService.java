@@ -104,8 +104,12 @@ public class BackendService extends Service {
         try { ExternalLogger.INSTANCE.log("CodexWeb", line); } catch (Throwable ignored) {}
     }
 
+    // v8.42 P0-5: 补齐 cxkey / X-CX-Key / cx_lan cookie / launch_key / PIN 脱敏。
     private static final java.util.regex.Pattern SECRET = java.util.regex.Pattern.compile(
-            "(?i)(sk-[A-Za-z0-9_\\-]{6,}|bearer\\s+[A-Za-z0-9._\\-]{6,}|token[=:\\\" ]+[A-Za-z0-9_\\-]{12,})");
+            "(?i)(sk-[A-Za-z0-9_\\-]{6,}|bearer\\s+[A-Za-z0-9._\\-]{6,}"
+            + "|token[=:\\\" ]+[A-Za-z0-9_\\-]{12,}|cxkey=[A-Za-z0-9._\\-]{8,}"
+            + "|x-cx-key:\\s*[A-Za-z0-9._\\-]{8,}|cx_lan=[A-Za-z0-9._\\-]{8,}"
+            + "|launch_key[=:\\\" ]+[A-Za-z0-9._\\-]{8,}|pin[=:\\\" ]+[0-9]{4,6})");
 
     static String redact(String s) {
         return SECRET.matcher(s).replaceAll("***");
@@ -294,6 +298,7 @@ public class BackendService extends Service {
         if (g != null && g.isAlive()) return;
         guard = new Thread(() -> {
             long nextWake = System.currentTimeMillis() + 60000;
+            int guardTick = 0;
             while (!Thread.currentThread().isInterrupted()) {
                 try {
                     Thread.sleep(3000);
@@ -316,7 +321,9 @@ public class BackendService extends Service {
                 }
                 Process p = proc;
                 boolean alive = p != null && p.isAlive();
-                boolean serving = alive && awaitPort(8123, 700);
+                // v8.42 P1-4: 进程存活时不再每轮新建 TCP 探测，改为每 4 轮（20s）
+                // 保底探一次端口，把空闲 TCP 探测从 ~20 次/分降到 ~3 次/分。
+                boolean serving = alive && (++guardTick % 4 != 0 || awaitPort(8123, 700));
                 if (!starting && !serving) {
                     // Give an in-flight boot enough time before declaring it dead.
                     if (System.currentTimeMillis() - lastBootStart < 8000) continue;
@@ -800,6 +807,10 @@ public class BackendService extends Service {
             if (p == null) return;
             p.running = false;
             devicePump = null;
+            // v8.42 P1-3: 中断 sleep/post 中的旧 pump，防止后端自愈重启时双 pump
+            // 争抢同一 /api/device/poll 任务导致重复执行设备动作。
+            Thread t = p.thread;
+            if (t != null) t.interrupt();
         }
 
         private void loop() {
@@ -830,6 +841,9 @@ public class BackendService extends Service {
                             String action = task.optString("action", "");
                             String arg = task.optString("arg", "");
                             if (!id.isEmpty()) {
+                                // v8.42 P1-3: 执行前二次校验仍为当前 pump 实例，
+                                // 旧 pump 被 stop() 后绝不执行/回传旧任务。
+                                if (!running || devicePump != this) break;
                                 String resultJson = DeviceBridge.execute(ctx, action, arg);
                                 org.json.JSONObject result;
                                 try {

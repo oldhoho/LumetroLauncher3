@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-7.55-blue" alt="version"/>
+  <img src="https://img.shields.io/badge/version-8.51-blue" alt="version"/>
   <img src="https://img.shields.io/badge/minSdk-24%20%28Android%207%29-green" alt="minsdk"/>
   <img src="https://img.shields.io/badge/targetSdk-34-green" alt="targetsdk"/>
   <img src="https://img.shields.io/badge/license-GPL--3.0-orange" alt="license"/>
@@ -74,7 +74,8 @@
 - 应用冻结 / 隐藏（Shizuku，❄ 角标）· OLED 省电暗幕（框选挖洞）· 手势导航
 - 系统壁纸背景 · 图标包适配（ADW / GO / Nova）· 面板背景自定义
 - 屏幕取字 / 剪贴板取字 / OCR / 分词气泡 / 链接雷达 / Pin 池 / 多搜索引擎
-- 外部日志仅落崩溃与错误：`Download/Lumetro/lumetro_debug.log`
+- 外部日志仅落崩溃与错误：`Download/Lumetro/lumetro_debug.log`，落盘前二次脱敏 `cxkey`/`X-CX-Key`/`cx_lan`/PIN/`launch_key`
+- 屏幕识屏 IPC 桥接采用每安装随机 Token + 调用方签名/包名校验 + 用户显式配对，开源仓库不含固定共享密钥
 
 ---
 
@@ -111,6 +112,8 @@
 | 通知权限 (POST_NOTIFICATIONS) | Pin 池定时提醒、图片通知 | ⚠️ 提醒功能需要 |
 | 精确闹钟 (SCHEDULE_EXACT_ALARM) | Pin 池提醒准时触发 | ⚠️ 可选 |
 | 管理所有文件 (MANAGE_EXTERNAL_STORAGE) | 壁纸/图标包读写、外部日志 | ⚠️ Android 11+ 需要 |
+| 电话状态 (READ_PHONE_STATE) / 联系人 (READ_CONTACTS) / 日历 (READ_CALENDAR) | 快捷搜索本机联系人与日历事件 | ⚠️ 对应功能需要 |
+| 修改系统设置 (WRITE_SETTINGS) / 重排任务 (REORDER_TASKS) | 系统设置快捷开关与任务栈管理 | ⚠️ 对应功能需要 |
 | Shizuku | 应用冻结、手机控制、手势录制 | ⚠️ 对应功能需要 |
 
 ## 📦 安装

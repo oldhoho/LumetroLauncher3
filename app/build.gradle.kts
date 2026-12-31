@@ -16,7 +16,7 @@ configurations.all {
         force("org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.9.0")
         force("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3")
         force("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
-        force("androidx.room:room-common:2.6.1")
+        // v8.42 P1-8: Room 三件套已在 libs.versions.toml 统一为 2.6.1，删除单件 force。
         force("com.squareup.okio:okio:3.6.0")
     }
 }
@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 367
-        versionName = "8.41-p0-p2"
+        versionCode = 377
+        versionName = "8.51-default-browser"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -155,7 +155,6 @@ dependencies {
     implementation("dev.rikka.shizuku:provider:13.1.5")
     implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
     implementation("androidx.core:core-ktx:1.12.0")
-    implementation("androidx.core:core:1.12.0")
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
@@ -170,7 +169,6 @@ dependencies {
     implementation(libs.androidx.viewpager2)
     implementation(libs.androidx.recyclerview)
 
-    implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
 
     implementation(libs.androidx.activity)

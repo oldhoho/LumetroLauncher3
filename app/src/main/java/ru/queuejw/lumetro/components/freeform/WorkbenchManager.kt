@@ -27,6 +27,7 @@ import android.util.Log
 import kotlinx.coroutines.*
 import ru.queuejw.lumetro.components.core.AppManager
 import ru.queuejw.lumetro.components.core.icons.IconLoader
+import ru.queuejw.lumetro.components.core.sidebar.AccessibilityRecovery
 import ru.queuejw.lumetro.components.core.sidebar.SidebarAccessibilityService
 import ru.queuejw.lumetro.components.freeze.FreezeManager
 import ru.queuejw.lumetro.components.freeze.ShizukuHelper
@@ -76,16 +77,35 @@ class WorkbenchManager(
             return instance?.isShowing() ?: false
         }
 
+        /** v8.49 P0-2: 横屏下工作台与左半屏 AI 窗同属一个工作区，同步显隐。 */
+        private fun isLandscapeWorkbench(): Boolean = try {
+            val d = instance?.context?.resources?.displayMetrics
+            d != null && d.widthPixels > d.heightPixels
+        } catch (_: Throwable) { false }
+
+        @JvmStatic
         fun toggleWorkbench() {
-            instance?.toggle()
+            if (isLandscapeWorkbench()) {
+                if (isWorkbenchShowing()) hideWorkbench() else showWorkbench()
+            } else {
+                instance?.toggle()
+            }
         }
 
+        @JvmStatic
         fun showWorkbench() {
             instance?.show()
+            if (isLandscapeWorkbench() && !ru.queuejw.lumetro.web.WebConsoleActivity.isFloatShown()) {
+                try { ru.queuejw.lumetro.web.WebConsoleActivity.ensureFloatShown() } catch (_: Throwable) {}
+            }
         }
 
+        @JvmStatic
         fun hideWorkbench() {
             instance?.hide()
+            if (isLandscapeWorkbench() && ru.queuejw.lumetro.web.WebConsoleActivity.isFloatShown()) {
+                try { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloatIfShown() } catch (_: Throwable) {}
+            }
         }
 
         /**
@@ -485,18 +505,19 @@ while (isLoadingApps && retryCount < 10) {
         }
     }
     
+    // v8.42 P1-2: 由 O(N) 次 Binder IPC 降为 2 次（一次 queryIntentActivities +
+    // 一次 getInstalledApplications），避免无障碍服务冷启动/重绑时主线程 ANR。
     private fun loadAppsFromPackageManager(): List<App> {
         val pm = context.packageManager
+        val launcherPkgs = pm.queryIntentActivities(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),
+            PackageManager.GET_DISABLED_COMPONENTS
+        ).map { it.activityInfo.packageName }.toSet()
         val all = pm.getInstalledApplications(PackageManager.GET_META_DATA)
         val list = ArrayList<App>()
         for (info in all) {
             if (info.packageName == context.packageName) continue
-            val activities = pm.queryIntentActivities(
-                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                    .setPackage(info.packageName),
-                PackageManager.GET_DISABLED_COMPONENTS
-            )
-            if (activities.isEmpty()) continue
+            if (!launcherPkgs.contains(info.packageName)) continue
             list.add(App(info.loadLabel(pm).toString(), info.packageName, 0))
         }
         return list
@@ -1077,13 +1098,10 @@ while (isLoadingApps && retryCount < 10) {
     }
 
     fun openAccessibilitySettings() {
-        try {
-            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-        } catch (e: Exception) {
-            Log.e(TAG, "openAccessibilitySettings error", e)
-            ru.queuejw.lumetro.utils.FloatToast.show(context, "无法打开无障碍设置", Toast.LENGTH_SHORT)
+        // v8.47: 用户手动点击仍立即打开（force=true），但与其它入口共用互斥锁，
+        // 防止同帧重复拉起多个无障碍设置页。
+        if (!AccessibilityRecovery.openSettingsIfNeeded(context, "workbench-open", force = true)) {
+            ru.queuejw.lumetro.utils.FloatToast.show(context, "正在打开无障碍设置", Toast.LENGTH_SHORT)
         }
     }
 
@@ -1166,7 +1184,7 @@ while (isLoadingApps && retryCount < 10) {
 
     fun checkAndRequestAccessibilityPermission() {
         if (!isAccessibilityServiceEnabled()) {
-            openAccessibilitySettings()
+            AccessibilityRecovery.openSettingsIfNeeded(context, "workbench-request")
         }
     }
 

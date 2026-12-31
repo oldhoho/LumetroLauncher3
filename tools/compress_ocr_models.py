@@ -61,7 +61,8 @@ def write_archive(source_dir: Path, archive_path: Path, files: list[Path]) -> No
         "wb",
         format=lzma.FORMAT_XZ,
         check=lzma.CHECK_CRC64,
-        preset=9 | lzma.PRESET_EXTREME,
+        # v8.42 P2-7: preset 6 相比 9|EXTREME 压缩率损失极小但构建耗时显著下降
+        preset=6,
     ) as compressed:
         with tarfile.open(fileobj=compressed, mode="w|") as tar:
             for path in files:

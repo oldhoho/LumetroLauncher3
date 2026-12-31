@@ -1,5 +1,6 @@
 package ru.queuejw.lumetro.components.weather
 
+import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -7,11 +8,24 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+/**
+ * v8.42 P0-4: 移除硬编码在公开仓库/APK 中的第三方天气 API Key。
+ * 改为仅从用户私有配置读取；未配置时优雅降级返回 null（主搜索天气走 Open-Meteo 免费无 Key）。
+ */
 object WeatherFetcher {
-    private val APIKEY_LIST = arrayOf(
-        "71a91885a2524ca8801c67bc9b3d354c",
-        "e35f96422e814236a133a38fc8f25d7c"
-    )
+    private const val PREFS = "weather_settings"
+    private const val KEY_API = "qweather_key"
+
+    fun setApiKey(context: Context, key: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_API, key.trim()).apply()
+    }
+
+    private fun apiKey(context: Context): String? {
+        val v = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_API, "")?.trim().orEmpty()
+        return v.ifEmpty { null }
+    }
 
     data class WeatherData(
         val temp: String = "",
@@ -41,10 +55,9 @@ object WeatherFetcher {
     /**
      * 根据城市名称获取 location ID
      */
-    private suspend fun getLocationId(city: String): String? {
+    private suspend fun getLocationId(context: Context, city: String, apiKey: String): String? {
         return withContext(Dispatchers.IO) {
             try {
-                val apiKey = APIKEY_LIST[(System.currentTimeMillis() / 1000 % APIKEY_LIST.size).toInt()]
                 val encodedCity = URLEncoder.encode(city, "UTF-8")
                 val url = "https://geoapi.qweather.com/v2/city/lookup?location=$encodedCity&key=$apiKey"
                 val conn = URL(url).openConnection() as HttpURLConnection
@@ -66,12 +79,15 @@ object WeatherFetcher {
         }
     }
 
-    suspend fun fetchWeather(city: String = "北京"): WeatherData? {
+    suspend fun fetchWeather(context: Context, city: String = "北京"): WeatherData? {
+        val apiKey = apiKey(context)
+        if (apiKey == null) {
+            Log.w("Weather", "未配置和风天气 API Key，已跳过（主搜索天气使用 Open-Meteo）")
+            return null
+        }
         return withContext(Dispatchers.IO) {
             try {
-                val apiKey = APIKEY_LIST[(System.currentTimeMillis() / 1000 % APIKEY_LIST.size).toInt()]
-                
-                val locationId = getLocationId(city)
+                val locationId = getLocationId(context, city, apiKey)
                 if (locationId == null) {
                     Log.e("Weather", "Failed to get location ID for city: $city")
                     return@withContext null

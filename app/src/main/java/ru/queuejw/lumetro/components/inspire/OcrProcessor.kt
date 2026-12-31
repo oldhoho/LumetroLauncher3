@@ -16,6 +16,7 @@ import me.fleey.ppocrv5.ocr.AcceleratorType
 import me.fleey.ppocrv5.ocr.OcrEngine
 import me.fleey.ppocrv5.ocr.OcrResult
 import ru.queuejw.lumetro.components.core.Lumetro
+import ru.queuejw.lumetro.inspire.SmartSegmenter
 import kotlin.math.ceil
 import kotlin.math.floor
 

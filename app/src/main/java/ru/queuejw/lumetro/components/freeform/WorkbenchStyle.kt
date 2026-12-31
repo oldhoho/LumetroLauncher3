@@ -19,7 +19,7 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("keyboard_height", value.coerceIn(40, 320)).apply()
 
     var keyboardPanelColor: String
-        get() = prefs.getString("keyboard_panel_color", "#141414")!!
+        get() = prefs.getString("keyboard_panel_color", "#141414") ?: "#141414"
         set(value) = prefs.edit().putString("keyboard_panel_color", value).apply()
 
     var keyboardPanelAlpha: Int
@@ -52,19 +52,19 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("wb_keycap_depth", value.coerceIn(0, 8)).apply()
 
     var workbenchKeyTopColor: String
-        get() = prefs.getString("wb_key_top_color", "#2E2E2E")!!
+        get() = prefs.getString("wb_key_top_color", "#2E2E2E") ?: "#2E2E2E"
         set(value) = prefs.edit().putString("wb_key_top_color", value).apply()
 
     var workbenchKeyBottomColor: String
-        get() = prefs.getString("wb_key_bottom_color", "#1E1E1E")!!
+        get() = prefs.getString("wb_key_bottom_color", "#1E1E1E") ?: "#1E1E1E"
         set(value) = prefs.edit().putString("wb_key_bottom_color", value).apply()
 
     var workbenchKeyPressedTopColor: String
-        get() = prefs.getString("wb_key_pressed_top", "#1A1A1A")!!
+        get() = prefs.getString("wb_key_pressed_top", "#1A1A1A") ?: "#1A1A1A"
         set(value) = prefs.edit().putString("wb_key_pressed_top", value).apply()
 
     var workbenchKeyPressedBottomColor: String
-        get() = prefs.getString("wb_key_pressed_bottom", "#141414")!!
+        get() = prefs.getString("wb_key_pressed_bottom", "#141414") ?: "#141414"
         set(value) = prefs.edit().putString("wb_key_pressed_bottom", value).apply()
 
     var workbenchKeycapFrameEnabled: Boolean
@@ -128,19 +128,19 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("key_gap", value.coerceIn(0, 10)).apply()
 
     var keyTopColor: String
-        get() = prefs.getString("key_top_color", "#2E2E2E")!!
+        get() = prefs.getString("key_top_color", "#2E2E2E") ?: "#2E2E2E"
         set(value) = prefs.edit().putString("key_top_color", value).apply()
 
     var keyBottomColor: String
-        get() = prefs.getString("key_bottom_color", "#1E1E1E")!!
+        get() = prefs.getString("key_bottom_color", "#1E1E1E") ?: "#1E1E1E"
         set(value) = prefs.edit().putString("key_bottom_color", value).apply()
 
     var keyPressedTopColor: String
-        get() = prefs.getString("key_pressed_top_color", "#1A1A1A")!!
+        get() = prefs.getString("key_pressed_top_color", "#1A1A1A") ?: "#1A1A1A"
         set(value) = prefs.edit().putString("key_pressed_top_color", value).apply()
 
     var keyPressedBottomColor: String
-        get() = prefs.getString("key_pressed_bottom_color", "#141414")!!
+        get() = prefs.getString("key_pressed_bottom_color", "#141414") ?: "#141414"
         set(value) = prefs.edit().putString("key_pressed_bottom_color", value).apply()
 
     var keycapFrameEnabled: Boolean
@@ -170,11 +170,11 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("sub_text_size", value.coerceIn(6, 14)).apply()
 
     var primaryTextColor: String
-        get() = prefs.getString("primary_text_color", "#FFE8E8E8")!!
+        get() = prefs.getString("primary_text_color", "#FFE8E8E8") ?: "#FFE8E8E8"
         set(value) = prefs.edit().putString("primary_text_color", value).apply()
 
     var subTextColor: String
-        get() = prefs.getString("sub_text_color", "#99E8E8E8")!!
+        get() = prefs.getString("sub_text_color", "#99E8E8E8") ?: "#99E8E8E8"
         set(value) = prefs.edit().putString("sub_text_color", value).apply()
 
     // ========== AI 栏 ==========
@@ -183,11 +183,11 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putBoolean("ai_bar_visible", value).apply()
 
     var aiBarColor: String
-        get() = prefs.getString("ai_bar_color", "#0F0F0F")!!
+        get() = prefs.getString("ai_bar_color", "#0F0F0F") ?: "#0F0F0F"
         set(value) = prefs.edit().putString("ai_bar_color", value).apply()
 
     var aiBarTextColor: String
-        get() = prefs.getString("ai_bar_text_color", "#CCE8E8E8")!!
+        get() = prefs.getString("ai_bar_text_color", "#CCE8E8E8") ?: "#CCE8E8E8"
         set(value) = prefs.edit().putString("ai_bar_text_color", value).apply()
 
     // ========== v7.18: AI 窗顶部标签栏（tabRow） ==========
@@ -201,7 +201,7 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("ai_top_bar_height", value.coerceIn(0, 64)).apply()
 
     var topBarColor: String
-        get() = prefs.getString("ai_top_bar_color", "#17171A")!!
+        get() = prefs.getString("ai_top_bar_color", "#17171A") ?: "#17171A"
         set(value) = prefs.edit().putString("ai_top_bar_color", value).apply()
 
     var topBarAlpha: Int
@@ -209,15 +209,15 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("ai_top_bar_alpha", value.coerceIn(0, 100)).apply()
 
     var topBarTextColor: String
-        get() = prefs.getString("ai_top_bar_text_color", "#92929B")!!
+        get() = prefs.getString("ai_top_bar_text_color", "#92929B") ?: "#92929B"
         set(value) = prefs.edit().putString("ai_top_bar_text_color", value).apply()
 
     var topBarActiveColor: String
-        get() = prefs.getString("ai_top_bar_active_color", "#FFFFFF")!!
+        get() = prefs.getString("ai_top_bar_active_color", "#FFFFFF") ?: "#FFFFFF"
         set(value) = prefs.edit().putString("ai_top_bar_active_color", value).apply()
 
     var topBarActiveBgColor: String
-        get() = prefs.getString("ai_top_bar_active_bg", "#5573E8")!!
+        get() = prefs.getString("ai_top_bar_active_bg", "#5573E8") ?: "#5573E8"
         set(value) = prefs.edit().putString("ai_top_bar_active_bg", value).apply()
 
     var topBarTextSizeSp: Int
@@ -246,19 +246,19 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("ai_top_tab_keycap_depth", value.coerceIn(0, 8)).apply()
 
     var topTabKeycapTopColor: String
-        get() = prefs.getString("ai_top_tab_keycap_top", "#5573E8")!!
+        get() = prefs.getString("ai_top_tab_keycap_top", "#5573E8") ?: "#5573E8"
         set(value) = prefs.edit().putString("ai_top_tab_keycap_top", value).apply()
 
     var topTabKeycapBottomColor: String
-        get() = prefs.getString("ai_top_tab_keycap_bottom", "#3D57C0")!!
+        get() = prefs.getString("ai_top_tab_keycap_bottom", "#3D57C0") ?: "#3D57C0"
         set(value) = prefs.edit().putString("ai_top_tab_keycap_bottom", value).apply()
 
     var topTabInactiveTopColor: String
-        get() = prefs.getString("ai_top_tab_keycap_off_top", "#232329")!!
+        get() = prefs.getString("ai_top_tab_keycap_off_top", "#232329") ?: "#232329"
         set(value) = prefs.edit().putString("ai_top_tab_keycap_off_top", value).apply()
 
     var topTabInactiveBottomColor: String
-        get() = prefs.getString("ai_top_tab_keycap_off_bottom", "#18181D")!!
+        get() = prefs.getString("ai_top_tab_keycap_off_bottom", "#18181D") ?: "#18181D"
         set(value) = prefs.edit().putString("ai_top_tab_keycap_off_bottom", value).apply()
 
     // ========== v7.52: 底部标签按钮键帽（顶部槽切换栏，0=原生） ==========
@@ -279,19 +279,19 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("ai_slot_tab_keycap_depth", value.coerceIn(0, 8)).apply()
 
     var slotTabKeycapTopColor: String
-        get() = prefs.getString("ai_slot_tab_keycap_top", "#4A7DFF")!!
+        get() = prefs.getString("ai_slot_tab_keycap_top", "#4A7DFF") ?: "#4A7DFF"
         set(value) = prefs.edit().putString("ai_slot_tab_keycap_top", value).apply()
 
     var slotTabKeycapBottomColor: String
-        get() = prefs.getString("ai_slot_tab_keycap_bottom", "#345BC6")!!
+        get() = prefs.getString("ai_slot_tab_keycap_bottom", "#345BC6") ?: "#345BC6"
         set(value) = prefs.edit().putString("ai_slot_tab_keycap_bottom", value).apply()
 
     var slotTabInactiveTopColor: String
-        get() = prefs.getString("ai_slot_tab_keycap_off_top", "#2A2A2E")!!
+        get() = prefs.getString("ai_slot_tab_keycap_off_top", "#2A2A2E") ?: "#2A2A2E"
         set(value) = prefs.edit().putString("ai_slot_tab_keycap_off_top", value).apply()
 
     var slotTabInactiveBottomColor: String
-        get() = prefs.getString("ai_slot_tab_keycap_off_bottom", "#1E1E22")!!
+        get() = prefs.getString("ai_slot_tab_keycap_off_bottom", "#1E1E22") ?: "#1E1E22"
         set(value) = prefs.edit().putString("ai_slot_tab_keycap_off_bottom", value).apply()
 
     // ========== v7.52: AI 窗外框键帽（专属 5 种风格，0=原生圆角） ==========
@@ -312,11 +312,11 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("ai_win_keycap_depth", value.coerceIn(0, 20)).apply()
 
     var aiWindowKeycapTopColor: String
-        get() = prefs.getString("ai_win_keycap_top", "#2B2B33")!!
+        get() = prefs.getString("ai_win_keycap_top", "#2B2B33") ?: "#2B2B33"
         set(value) = prefs.edit().putString("ai_win_keycap_top", value).apply()
 
     var aiWindowKeycapBottomColor: String
-        get() = prefs.getString("ai_win_keycap_bottom", "#131318")!!
+        get() = prefs.getString("ai_win_keycap_bottom", "#131318") ?: "#131318"
         set(value) = prefs.edit().putString("ai_win_keycap_bottom", value).apply()
 
     var aiWindowKeycapFrameAlpha: Int
@@ -329,11 +329,11 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putBoolean("ai_chat_header_visible", value).apply()
 
     var chatHeaderColor: String
-        get() = prefs.getString("ai_chat_header_color", "#1E2023")!!
+        get() = prefs.getString("ai_chat_header_color", "#1E2023") ?: "#1E2023"
         set(value) = prefs.edit().putString("ai_chat_header_color", value).apply()
 
     var chatHeaderTextColor: String
-        get() = prefs.getString("ai_chat_header_text_color", "#92929B")!!
+        get() = prefs.getString("ai_chat_header_text_color", "#92929B") ?: "#92929B"
         set(value) = prefs.edit().putString("ai_chat_header_text_color", value).apply()
 
     var chatHeaderTextSizeSp: Int
@@ -351,7 +351,7 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("ai_input_bar_height", value.coerceIn(0, 96)).apply()
 
     var inputBarColor: String
-        get() = prefs.getString("ai_input_bar_color", "#1E2023")!!
+        get() = prefs.getString("ai_input_bar_color", "#1E2023") ?: "#1E2023"
         set(value) = prefs.edit().putString("ai_input_bar_color", value).apply()
 
     var inputBarAlpha: Int
@@ -359,11 +359,11 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("ai_input_bar_alpha", value.coerceIn(0, 100)).apply()
 
     var inputBarTextColor: String
-        get() = prefs.getString("ai_input_bar_text_color", "#ECECF0")!!
+        get() = prefs.getString("ai_input_bar_text_color", "#ECECF0") ?: "#ECECF0"
         set(value) = prefs.edit().putString("ai_input_bar_text_color", value).apply()
 
     var inputBarHintColor: String
-        get() = prefs.getString("ai_input_bar_hint_color", "#92929B")!!
+        get() = prefs.getString("ai_input_bar_hint_color", "#92929B") ?: "#92929B"
         set(value) = prefs.edit().putString("ai_input_bar_hint_color", value).apply()
 
     var inputBarHint: String
@@ -383,11 +383,11 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putBoolean("ai_send_btn_visible", value).apply()
 
     var sendBtnColor: String
-        get() = prefs.getString("ai_send_btn_color", "#5573E8")!!
+        get() = prefs.getString("ai_send_btn_color", "#5573E8") ?: "#5573E8"
         set(value) = prefs.edit().putString("ai_send_btn_color", value).apply()
 
     var sendBtnTextColor: String
-        get() = prefs.getString("ai_send_btn_text_color", "#FFFFFF")!!
+        get() = prefs.getString("ai_send_btn_text_color", "#FFFFFF") ?: "#FFFFFF"
         set(value) = prefs.edit().putString("ai_send_btn_text_color", value).apply()
 
     var sendBtnText: String
@@ -414,7 +414,7 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("ai_slot_bar_height", value.coerceIn(0, 64)).apply()
 
     var slotBarColor: String
-        get() = prefs.getString("ai_slot_bar_color", "#1E1E20")!!
+        get() = prefs.getString("ai_slot_bar_color", "#1E1E20") ?: "#1E1E20"
         set(value) = prefs.edit().putString("ai_slot_bar_color", value).apply()
 
     var slotBarAlpha: Int
@@ -426,19 +426,19 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("ai_slot_bar_corner", value.coerceIn(0, 24)).apply()
 
     var slotBarTextColor: String
-        get() = prefs.getString("ai_slot_bar_text_color", "#B8B8BE")!!
+        get() = prefs.getString("ai_slot_bar_text_color", "#B8B8BE") ?: "#B8B8BE"
         set(value) = prefs.edit().putString("ai_slot_bar_text_color", value).apply()
 
     var slotBarActiveColor: String
-        get() = prefs.getString("ai_slot_bar_active_color", "#FFFFFF")!!
+        get() = prefs.getString("ai_slot_bar_active_color", "#FFFFFF") ?: "#FFFFFF"
         set(value) = prefs.edit().putString("ai_slot_bar_active_color", value).apply()
 
     var slotBarActiveBgColor: String
-        get() = prefs.getString("ai_slot_bar_active_bg", "#4A7DFF")!!
+        get() = prefs.getString("ai_slot_bar_active_bg", "#4A7DFF") ?: "#4A7DFF"
         set(value) = prefs.edit().putString("ai_slot_bar_active_bg", value).apply()
 
     var slotBarInactiveBgColor: String
-        get() = prefs.getString("ai_slot_bar_inactive_bg", "#2A2A2E")!!
+        get() = prefs.getString("ai_slot_bar_inactive_bg", "#2A2A2E") ?: "#2A2A2E"
         set(value) = prefs.edit().putString("ai_slot_bar_inactive_bg", value).apply()
 
     var slotBarTextSizeSp: Int
@@ -447,7 +447,7 @@ class WorkbenchStyle(private val context: Context) {
 
     // ========== 工作条 ==========
     var workbenchColor: String
-        get() = prefs.getString("workbench_color", "#1A1A1A")!!
+        get() = prefs.getString("workbench_color", "#1A1A1A") ?: "#1A1A1A"
         set(value) = prefs.edit().putString("workbench_color", value).apply()
 
     var workbenchAlpha: Int
@@ -463,7 +463,7 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putBoolean("workbench_line_visible", value).apply()
 
     var workbenchLineColor: String
-        get() = prefs.getString("workbench_line_color", "#33FFFFFF")!!
+        get() = prefs.getString("workbench_line_color", "#33FFFFFF") ?: "#33FFFFFF"
         set(value) = prefs.edit().putString("workbench_line_color", value).apply()
 
     var workbenchIconSizeDp: Int
@@ -475,11 +475,11 @@ class WorkbenchStyle(private val context: Context) {
         set(value) = prefs.edit().putInt("workbench_name_text_size", value.coerceIn(6, 12)).apply()
 
     var workbenchNameColor: String
-        get() = prefs.getString("workbench_name_color", "#CCFFFFFF")!!
+        get() = prefs.getString("workbench_name_color", "#CCFFFFFF") ?: "#CCFFFFFF"
         set(value) = prefs.edit().putString("workbench_name_color", value).apply()
 
     var badgeColor: String
-        get() = prefs.getString("badge_color", "#FF4488FF")!!
+        get() = prefs.getString("badge_color", "#FF4488FF") ?: "#FF4488FF"
         set(value) = prefs.edit().putString("badge_color", value).apply()
 
     // ========== 派生颜色 ==========
