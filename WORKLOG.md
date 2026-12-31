@@ -1,5 +1,26 @@
 # 工作日志
 
+## 2026-12-31 21:45 · v8.60-ui-layout-kbfix（指示器/询问窗尺寸位置核实修正 + 搜索键盘提交补救）
+
+**依据**（用户 21:44 反馈「连续等待6次还是同一帧？在等什么？另外两个美化做的不错，只是尺寸和位置似乎有问题，你核实一下」+ `@FILE_1798724571903.json`，版本 8.59/385）：
+
+**一、同帧 6 次等待实证**：任务「就是搜小说俩字」(21:41:52→21:42:26，`in=26619 cached=23296 out=206` 命中率 87.5% 全价 3323)：
+- 决策轮 1 `tap 559 180 → text 小说 → key ENTER`（含 `local_text_retry` 本地修复），进入 B站搜索建议页 `sig=c5ab9ed50890 page=search`（`Q小说 @140,165`、`搜索 @932,164` + 联想词 + 输入法键盘 `搜索 @935,2113`）；
+- 决策轮 3 模型点 `tap_node N7` → `984,189`（顶部导航「搜索」），`observe` 仍 24 行搜索建议页，`a11y rev=7` 自 21:42:00.919 起再未变化（`21:42:07.612 OcrCost mode=full rev=7`、`21:42:16.542 mode=search fallback=true rev=7` 佐证页面确未跳转）；
+- 之后模型连续输出 `wait 1500` / say「等待搜索结果加载」，本地消化 3 次 + 放行 2 轮模型，`_passive_same_sig` 在同帧 `sig=07b47e06` 累计 6 次，21:42:26 `policy_stop reason=passive_wait_stall step=9` 硬止损。**在等的是搜索结果页出现，实质是顶部「搜索」提交未生效、键盘右下角「搜索 @935,2113」才是有效提交键，不是加载慢也不是网络卡。**
+
+**二、两处美化尺寸/位置核实**（反馈包逐数字对账 `screen=1200x2667`）：
+- `AiLogOverlay`：`addView OK h=153 y=-13 gravity=8388691 w=1147`，`x=dp(8)`、`w=dm.x-dp(16)` 左右对称无误；但 `gravity=BOTTOM` 下 `y=-dp(4)=-13px` 使胶囊**上移 4dp**，破坏 v161「与工作台那一条贴底重合」基线，底部露出工作台黑条错位；且圆角 `14dp` 固定，工作台高度调低到 36dp 时过于圆。
+- `PendingStickyBar`：`addView OK pos=TOP x=40 y=147 h=346 w=1120`，左右各 40px(12dp)、`y=statusTop+6dp` 对称合理；但 v8.59 加了 🎤/🔊 两枚 chip 后内容实测约 106dp，窗口仍固定 `dp(104)=346px`，**底部操作行有被压裁风险**；且 `head` 由 `MATCH_PARENT` 改 `WRAP_CONTENT`，长阶段抬头会撑宽卡片裁掉右侧按钮。
+
+**改动**（五符号 / 两 HTML / `AGENT_DECIDE_PROMPT` 逐字节不变，缓存前缀稳定、零额外 token）：
+- `AiLogOverlay.kt`：`y=0` 恢复与工作台贴底重合；圆角改为 `minOf(dp(14), heightPxForRadius()/3)` 随条高自适应；日志补 `x=` 便于核实；
+- `PendingStickyBar.kt`：窗口高度改 `WRAP_CONTENT` 自适应内容；`head` 恢复 `MATCH_PARENT` + 单行省略；`addView` 后补 `measured w/h` 实测日志；
+- `codexd.py`：新增模块级 `_search_kb_submit_xy(frame)` 只取键盘区（y>60% 屏高 + 键盘特征）精确「搜索/前往/发送」坐标；同帧被动等待第 2 次时本地点键盘搜索键换实质动作（零 token、回滚本轮 user 保持前缀奇偶），同一 sig 只补救一次，实质动作后清零；`policy-stop` 6 次硬止损保留兜底；
+- 版本号 8.60-ui-layout-kbfix / versionCode 386，`tools/verify_redline.py` 补 v8.60 断言，README 徽章同步。
+
+**验证**：红线门禁 ALL PASS；离线回放反馈包真实搜索页帧，`_search_kb_submit_xy` 精确返回 `(935, 2113)`，无键盘帧返回 `None`；`assembleRelease --offline` BUILD SUCCESSFUL，versionCode 386、签名 `d1bb29c2`（可直接覆盖安装），整包 MD5 `31526955bf0de2c9ddc753ab6ec2b59d`，包内 `codexd.py` MD5 `8cb38c2c28d298370bf3563640610f9d` 与源码逐字节一致；旧 v8.59 APK 已归档。
+
 ## 2026-12-31 21:20 · v8.59-ui-anim-voice（底部任务指示器动画 + 询问悬浮窗美化与语音对话）
 
 **GitHub 备份**：用户 21:19 提供令牌，v8.52~v8.58 已打包提交 `4e175d1`（`v8.58-amap-zero-prescreen: 高德导航一步直达与提速、应用内 Key、暂停询问与安全加固`）并推送 `origin/main`（`9aa5689..4e175d1`）。令牌仅经环境变量传入 git，未落盘、未进日志；建议用户轮换该明文令牌。

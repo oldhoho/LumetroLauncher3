@@ -196,6 +196,9 @@ object PendingStickyBar {
             container = root
             lastQuestion = question
             ExternalLogger.log(TAG, "addView OK pos=TOP x=${lp.x} y=${lp.y} mode=$barMode type=${lp.type} h=${lp.height} w=${lp.width} q=${question.take(60)}", force = true)
+            root.post {
+                ExternalLogger.log(TAG, "measured w=${root.width} h=${root.height} y=${lp.y}", force = true)
+            }
             focusAndShowKeyboard(ctx, root)
             scheduleWatch(ctx)
         } catch (e: Exception) {
@@ -240,6 +243,10 @@ object PendingStickyBar {
                 setColor((accent and 0x00FFFFFF) or 0x22000000)
             }
             setPadding(dp(ctx, 8), dp(ctx, 3), dp(ctx, 8), dp(ctx, 3))
+            // v8.60: v8.59 把抬头改为 WRAP_CONTENT，长阶段名会撑宽整个卡片导致右侧
+            // 操作按钮被裁；恢复 MATCH_PARENT + 单行省略，宽度始终受窗口约束。
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setOnTouchListener { v, ev ->
                 val c = container ?: return@setOnTouchListener false
                 val app = appContext ?: v.context.applicationContext
@@ -354,7 +361,7 @@ object PendingStickyBar {
             }
             setPadding(dp(ctx, 12), dp(ctx, 9), dp(ctx, 12), dp(ctx, 9))
             addView(head, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(q, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(ctx, 5)
@@ -579,9 +586,11 @@ object PendingStickyBar {
         } else {
             WindowManager.LayoutParams.TYPE_PHONE
         }
+        // v8.60: v8.59 新增 🎤/🔊 两枚 chip 后内容实测约 106dp，固定 104dp
+        // 会把底部操作行压裁；改为 WRAP_CONTENT 让窗口高度随内容自适应。
         return WindowManager.LayoutParams(
             dm.x - dp(ctx, 24),
-            dp(ctx, 104),
+            WindowManager.LayoutParams.WRAP_CONTENT,
             type,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,

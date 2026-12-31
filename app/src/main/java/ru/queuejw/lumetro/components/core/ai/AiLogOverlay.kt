@@ -268,7 +268,7 @@ class AiLogOverlay(private val service: AccessibilityService) {
                 c.animate().alpha(1f).translationY(0f)
                     .setDuration(220).setInterpolator(DecelerateInterpolator()).start()
                 startPulse()
-                ExternalLogger.log(TAG, "addView OK h=${lp.height} y=${lp.y} gravity=${lp.gravity} w=${lp.width}", force = true)
+                ExternalLogger.log(TAG, "addView OK h=${lp.height} x=${lp.x} y=${lp.y} gravity=${lp.gravity} w=${lp.width}", force = true)
             } catch (e: Exception) {
                 ExternalLogger.log(TAG, "addView FAILED: ${e.message}")
             }
@@ -388,7 +388,8 @@ class AiLogOverlay(private val service: AccessibilityService) {
             orientation = LinearLayout.HORIZONTAL
             // v8.59: 圆角胶囊卡片 + 状态色描边，沿用原项目深色半透明风格
             background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
+                // v8.60: 圆角随条高自适应，36dp 低高度工作台也不会变成半圆胶囊
+                cornerRadius = minOf(dp(14), heightPxForRadius() / 3).toFloat()
                 setColor(Color.parseColor("#EE141618"))
                 setStroke(dp(1), (pulseColor and 0x00FFFFFF) or 0x33000000)
             }
@@ -471,6 +472,13 @@ class AiLogOverlay(private val service: AccessibilityService) {
         }
     }
 
+    /** v8.60: 胶囊圆角与真实条高联动，避免与 buildParams 的高度计算分歧。 */
+    private fun heightPxForRadius(): Int {
+        val dm = wm.defaultDisplay.let { android.graphics.Point().also { p -> it.getSize(p) } }
+        val workbenchPx = dp(WorkbenchSettings(service).height)
+        return workbenchPx.coerceIn(dp(36), (dm.y * 0.22f).toInt())
+    }
+
     private fun buildParams(): WindowManager.LayoutParams {
         val dm = wm.defaultDisplay.let {
             android.graphics.Point().also { p -> it.getSize(p) }
@@ -487,6 +495,8 @@ class AiLogOverlay(private val service: AccessibilityService) {
         }
         // v161: flag 组合与工作台保持一致(NO_LIMITS + WATCH_OUTSIDE_TOUCH)，
         // 确保悬浮层与工作台那一条完全重合、贴底对齐。gravity=BOTTOM + y=0。
+        // v8.60: 修正 v8.59 的 y=-dp(4) 导致胶囊上移 4dp、底部露出工作台黑条错位；
+        // 恢复 y=0 与工作台贴底重合，仅左右各留 8dp 让圆角胶囊完整可见。
         val lp = WindowManager.LayoutParams(
             dm.x - dp(16),
             heightPx,
@@ -500,12 +510,12 @@ class AiLogOverlay(private val service: AccessibilityService) {
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.START
             x = dp(8)
-            y = -dp(4)
+            y = 0
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 title = "AI_LOG_OVERLAY"
             }
         }
-        ExternalLogger.log(TAG, "buildParams screen=${dm.x}x${dm.y} workbenchPx=$workbenchPx heightPx=$heightPx", force = true)
+        ExternalLogger.log(TAG, "buildParams screen=${dm.x}x${dm.y} workbenchPx=$workbenchPx heightPx=$heightPx x=${lp.x} y=${lp.y}", force = true)
         return lp
     }
 

@@ -207,9 +207,16 @@ def check_stability():
     assert vp.exists() and "RECORD_AUDIO" in mf and "VoicePermissionActivity" in mf \
         and "SpeechRecognizer" in pb and "TextToSpeech" in pb and "TtsAudioFocus" in pb \
         and "ValueAnimator" in pb and "cornerRadius = dp(ctx, 16).toFloat()" in pb \
-        and "ValueAnimator" in al and "cornerRadius = dp(14).toFloat()" in al, \
+        and "ValueAnimator" in al and "heightPxForRadius()" in al, \
         "v8.59 底部指示器动画与询问窗语音对话落点缺失"
-    print("[PASS] 稳定性落点：v8.43 取消竞态 + v8.44 导航 HUD + v8.45 最小距离/按钮优先 + v8.46 键盘/终点/驳回污染 + v8.47 帧同源/设置节流 + v8.48 同名消歧/算子防竞争 + v8.49 暂停询问/横屏同步/日志清理 + v8.50 浏览器识别/暂停新指令/经验库封堵 + v8.51 系统默认浏览器路由 + v8.52 高德 URI 文字直达 + v8.53 输入提示 API/navi 直达/应用内 Key + v8.54 poiid 修复/全链路日志 + v8.55 直达前置到模板截胡之前 + v8.56 pause Event 门控修复 + v8.57 navfast 核验提速 + v8.58 零前置读屏快路径 + v8.59 指示器动画/询问窗美化与语音对话")
+    assert "gravity = Gravity.BOTTOM or Gravity.START\n            x = dp(8)\n            y = 0" in al \
+        and "y = -dp(4)" not in al \
+        and "WindowManager.LayoutParams.WRAP_CONTENT" in pb \
+        and "maxLines = 1\n            ellipsize = android.text.TextUtils.TruncateAt.END" in pb \
+        and 'def _search_kb_submit_xy' in cd and '_kb_escape_sig' in cd \
+        and "search_kb_escape step=" in cd, \
+        "v8.60 指示器贴底对齐/询问窗自适应高度/键盘提交补救落点缺失"
+    print("[PASS] 稳定性落点：v8.43 取消竞态 + v8.44 导航 HUD + v8.45 最小距离/按钮优先 + v8.46 键盘/终点/驳回污染 + v8.47 帧同源/设置节流 + v8.48 同名消歧/算子防竞争 + v8.49 暂停询问/横屏同步/日志清理 + v8.50 浏览器识别/暂停新指令/经验库封堵 + v8.51 系统默认浏览器路由 + v8.52 高德 URI 文字直达 + v8.53 输入提示 API/navi 直达/应用内 Key + v8.54 poiid 修复/全链路日志 + v8.55 直达前置到模板截胡之前 + v8.56 pause Event 门控修复 + v8.57 navfast 核验提速 + v8.58 零前置读屏快路径 + v8.59 指示器动画/询问窗美化与语音对话 + v8.60 贴底对齐/自适应高度/搜索键盘补救")
 
 
 def check_docs():

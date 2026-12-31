@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-8.59-blue" alt="version"/>
+  <img src="https://img.shields.io/badge/version-8.60-blue" alt="version"/>
   <img src="https://img.shields.io/badge/minSdk-24%20%28Android%207%29-green" alt="minsdk"/>
   <img src="https://img.shields.io/badge/targetSdk-34-green" alt="targetsdk"/>
   <img src="https://img.shields.io/badge/license-GPL--3.0-orange" alt="license"/>

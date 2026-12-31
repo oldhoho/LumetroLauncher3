@@ -5014,6 +5014,38 @@ def _tap_text_frame_xy(target, frame):
     return None
 
 
+def _search_kb_submit_xy(frame):
+    """v8.60: 搜索建议页同帧空转时定位键盘区提交键 @x,y（零 token）。
+
+    反馈包 21:42「就是搜小说俩字」实证：模型点顶部 N7「搜索 @984,189」
+    后页面停留在联想词+输入法键盘（a11y rev=7 始终不变），随后连续 6 次
+    wait 1500「等待搜索结果加载」触发 passive_wait_stall。此时真正有效的
+    提交键是键盘右下角「搜索 @935,2113」。只取屏幕下半部（>60% 高）且
+    精确等于「搜索/前往/发送」的 OCR 行，并校验键盘特征，避免误点顶部栏。
+    """
+    txt = str(frame or "")
+    hm = re.search(r"屏幕尺寸\s*(\d+)\s*[x×]\s*(\d+)", txt)
+    sh = int(hm.group(2)) if hm else 0
+    if not any(k in txt for k in ("换行", "符号", "中 @", "英 @")):
+        return None
+    best = None
+    for ln in txt.splitlines():
+        s = ln.strip()
+        if s.startswith("- N") or s.startswith("【") or s.startswith("屏幕尺寸"):
+            continue
+        m = _FLOW_LINE_RE.match(s)
+        if not m:
+            continue
+        t, x, y = m.group(1).strip(), int(m.group(2)), int(m.group(3))
+        if t not in ("搜索", "前往", "发送"):
+            continue
+        if sh and y < sh * 0.60:
+            continue
+        if best is None or y > best[2]:
+            best = (x, y)
+    return tuple(best) if best else None
+
+
 def _local_goal_verified(goal, screen, pkg="", media_playing=False):
     """本地可证伪目标达成判据（零 token）。仅高置信度时返回 True，其余交模型。
 
@@ -11069,6 +11101,8 @@ class Runner:
         _passive_same_sig = ["", 0]
         # v8.40 P1-6: 同帧「路线」本地换路只点一次，避免重复点已过的 s5
         _escape_route_sig = [""]
+        # v8.60: 搜索建议页同帧键盘提交补救只点一次，避免重复点同一键
+        _kb_escape_sig = [""]
         # v8.41 P0-5: 语义同帧短消息——只对最近一次全量发给模型的帧做比较
         _prev_sent_frame = ["", ""]
         _same_frame_short_count = [0]
@@ -12401,6 +12435,35 @@ class Runner:
                     _passive_same_sig[1] += 1
                 else:
                     _passive_same_sig[0], _passive_same_sig[1] = _psig, 1
+                # v8.60: 同帧被动等待第 2 次即本地点键盘提交键换实质动作（零 token）。
+                # 反馈包 21:42「就是搜小说俩字」点顶部 N7 后停在联想词+键盘，
+                # 模型误判「加载中」连发 wait 1500；真正提交键在键盘右下角。
+                if (action == "wait" and _passive_same_sig[1] >= 2
+                        and _kb_escape_sig[0] != _psig
+                        and not _batch_hit and not job["stop"].is_set()):
+                    _kbxy = _search_kb_submit_xy(screen)
+                    if _kbxy:
+                        _kb_escape_sig[0] = _psig
+                        if agent_messages and agent_messages[-1].get("role") == "user":
+                            agent_messages.pop()
+                        emit_vstep("local-escape", "%d %d" % _kbxy, True,
+                                   "同帧等待无进展，本地点键盘搜索键提交（零 token）")
+                        history_lines.append(
+                            "   -> 【本地换路·未耗token】连续等待无进展且输入法键盘仍在，"
+                            "已本地点击键盘「搜索」键提交；请基于新屏继续。")
+                        log("search_kb_escape step=%d xy=%d,%d sig=%s" % (
+                            step_no, _kbxy[0], _kbxy[1], _psig[:8]))
+                        try:
+                            wait_result(device_submit("tap", "%d %d" % _kbxy))
+                            time.sleep(0.6)
+                            _kf = observe()
+                            if _kf:
+                                screen = _kf
+                        except Exception:
+                            pass
+                        _local_passive[0] = 0
+                        _passive_same_sig[1] = 0
+                        continue
                 if _passive_same_sig[1] >= 6 and not job["stop"].is_set():
                     emit_vstep("policy-stop", "passive_wait_stall", False,
                                "同帧连续等待/读取 6 次无进展，本地硬止损")
@@ -12976,6 +13039,7 @@ class Runner:
                         _passive_stop_nudged[0] = False
                         _passive_same_sig[1] = 0
                         _escape_route_sig[0] = ""
+                        _kb_escape_sig[0] = ""
                     # v6.4 P0-1: 统计真实交互动作（供 finish 停滞校验）。
                     if action in ("tap_text", "tap", "swipe", "text"):
                         interact_count[0] += 1
