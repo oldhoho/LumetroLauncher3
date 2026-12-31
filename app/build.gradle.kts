@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 377
-        versionName = "8.51-default-browser"
+        versionCode = 384
+        versionName = "8.58-amap-zero-prescreen"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -2785,6 +2785,13 @@ public class WebConsoleActivity extends Activity {
         svc.addView(stop, stopLp);
         root.addView(svc, cardLp(0));
 
+        // v8.53: 高德 Web 服务 Key 应用内配置入口（保存在 files/home/amap_key.txt，
+        // 与 proot /root/codex-web bind mount 同源；不硬编码、不进日志与反馈包）。
+        LinearLayout amapCard = consoleEntry("🗺️", "高德导航 Key",
+                "填 Web 服务 Key，导航走高德输入提示 + navi 一步直达");
+        amapCard.setOnClickListener(v -> showAmapKeyDialog());
+        root.addView(amapCard, cardLp(dp(10)));
+
         root.addView(consoleSection("运行日志"), cardLp(dp(20)));
         LinearLayout logCard = consoleCard(0xFF161A22);
         consoleLog = new TextView(this);
@@ -2804,6 +2811,64 @@ public class WebConsoleActivity extends Activity {
 
         refreshConsoleStatus();
         return outer;
+    }
+
+    /** v8.53: 本地配置高德 Web 服务 Key，零 token、不硬编码、不明文进日志。 */
+    private void showAmapKeyDialog() {
+        try {
+            final java.io.File keyFile = new java.io.File(getFilesDir(), "home/amap_key.txt");
+            String cur = "";
+            if (keyFile.isFile()) {
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                java.io.FileInputStream fis = new java.io.FileInputStream(keyFile);
+                byte[] buf = new byte[256];
+                int n;
+                while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
+                fis.close();
+                cur = new String(bos.toByteArray(), "UTF-8").trim();
+            }
+            final android.widget.EditText et = new android.widget.EditText(this);
+            et.setSingleLine(true);
+            et.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                    | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            et.setText(cur);
+            et.setHint("高德开放平台 Web 服务 Key");
+            final String masked = cur.length() >= 8
+                    ? (cur.substring(0, 4) + "****" + cur.substring(cur.length() - 4)) : "未配置";
+            showFloatingDialog(new android.app.AlertDialog.Builder(this)
+                    .setTitle("高德导航 Key（仅本地保存）")
+                    .setMessage("当前：" + masked + "\n仅存本机 files/home/amap_key.txt，不上传、不写入日志。")
+                    .setView(et)
+                    .setPositiveButton("保存", (d, w) -> {
+                        String k = et.getText().toString().trim();
+                        try {
+                            if (k.isEmpty()) {
+                                if (keyFile.exists()) keyFile.delete();
+                                appendLog("高德导航 Key 已清除");
+                            } else if (k.matches("[A-Za-z0-9]{8,64}")) {
+                                java.io.File parent = keyFile.getParentFile();
+                                if (parent != null && !parent.exists()) parent.mkdirs();
+                                java.io.FileOutputStream fos = new java.io.FileOutputStream(keyFile, false);
+                                fos.write((k + "\n").getBytes("UTF-8"));
+                                fos.close();
+                                appendLog("高德导航 Key 已保存（" + k.substring(0, 4) + "****" + "）");
+                            } else {
+                                ru.queuejw.lumetro.utils.FloatToast.show(this,
+                                        "Key 格式不对：需 8-64 位字母或数字", Toast.LENGTH_SHORT);
+                            }
+                        } catch (Throwable t) {
+                            ru.queuejw.lumetro.utils.FloatToast.show(this,
+                                    "保存失败：" + t.getMessage(), Toast.LENGTH_SHORT);
+                        }
+                    })
+                    .setNegativeButton("清除", (d, w) -> {
+                        try { if (keyFile.exists()) keyFile.delete(); } catch (Throwable ignored) {}
+                        appendLog("高德导航 Key 已清除");
+                    })
+                    .setNeutralButton("取消", null));
+        } catch (Throwable t) {
+            appendLog("高德 Key 设置失败：" + t.getMessage());
+        }
     }
 
     private LinearLayout consoleCard(int color) {
@@ -4412,6 +4477,7 @@ public class WebConsoleActivity extends Activity {
                                         || ln.contains("task_completeness") || ln.contains("session await next")
                                         || ln.contains("session end") || ln.contains("search_gate")
                                         || ln.contains("nav_route") || ln.contains("nav_disambig")
+                                || ln.contains("amap_navi_direct") || ln.contains("amap_inputtips")
                                         || ln.contains("media_sense") || ln.contains("openapp_block")
                                         || ln.contains("local-normalize") || ln.contains("vision batch")
                                         || ln.contains("tap_node") || ln.contains("sendTask queued")

@@ -416,6 +416,62 @@ object PhoneControl {
     private fun q(s: String): String = "'" + s.replace("'", "'\\''") + "'"
 
     /**
+     * v8.53: 高德输入提示 POI 直达导航。navpoi.<hex> 解码为
+     * poiid|poiname|lat|lon，用 androidamap://navi 指定高德包名直接进入真实导航态。
+     * 坐标校验为十进制数字，poiid 仅允许字母数字，杜绝 shell 注入。
+     */
+    private fun navPoiCmd(hex: String): String? {
+        try {
+            if (hex.isEmpty() || hex.length % 2 != 0 || hex.length > 112
+                || !hex.matches(Regex("^[0-9a-fA-F]+$"))) return null
+            val bytes = ByteArray(hex.length / 2) { i ->
+                ((Character.digit(hex[i * 2], 16) shl 4)
+                    + Character.digit(hex[i * 2 + 1], 16)).toByte()
+            }
+            val parts = String(bytes, Charsets.UTF_8).split("|", limit = 4)
+            if (parts.size < 4) return null
+            val name = parts[1].trim().take(24)
+            val lat = parts[2].trim()
+            val lon = parts[3].trim()
+            if (!Regex("^\\d{1,2}\\.\\d{1,6}$").matches(lat)
+                || !Regex("^\\d{1,3}\\.\\d{1,6}$").matches(lon)) return null
+            // v8.54: 官方 poiid 必须「对应 sourceApplication」，传高德自身 B0FFF... ID
+            // 会被高德判为来源不匹配而忽略整条 URI；只传 poiname + lat + lon。
+            val sb = StringBuilder("androidamap://navi?sourceApplication=Lumetro")
+            if (name.isNotEmpty())
+                sb.append("&poiname=").append(java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20"))
+            sb.append("&lat=").append(lat).append("&lon=").append(lon).append("&dev=0&style=2")
+            return "am start -a android.intent.action.VIEW -c android.intent.category.DEFAULT " +
+                "-d ${q(sb.toString())} -p com.autonavi.minimap"
+        } catch (_: Exception) {
+            return null
+        }
+    }
+
+    /**
+     * v8.52: 高德 keywordNavi 文字直达。参数用 hex(UTF-8) 传输，仅含 [0-9a-f]，
+     * 完全通过 device_validate 的 openapp 正则，原生解码后再 URL 编码，杜绝 shell 注入。
+     * 官方语义：把关键词交给高德自身搜索终点，选点后启动导航（等价对高德说一句话）。
+     */
+    private fun navUriCmd(hex: String): String? {
+        try {
+            if (hex.isEmpty() || hex.length % 2 != 0 || hex.length > 114
+                || !hex.matches(Regex("^[0-9a-fA-F]+$"))) return null
+            val bytes = ByteArray(hex.length / 2) { i ->
+                ((Character.digit(hex[i * 2], 16) shl 4)
+                    + Character.digit(hex[i * 2 + 1], 16)).toByte()
+            }
+            val kw = String(bytes, Charsets.UTF_8).trim()
+            if (kw.isEmpty() || kw.length > 56) return null
+            val enc = java.net.URLEncoder.encode(kw, "UTF-8").replace("+", "%20")
+            val uri = "androidamap://keywordNavi?sourceApplication=Lumetro&keyword=$enc&style=2"
+            return "am start -a android.intent.action.VIEW -d ${q(uri)} -p com.autonavi.minimap"
+        } catch (_: Exception) {
+            return null
+        }
+    }
+
+    /**
      * v6.1.0 通用能力·系统意图直连层。
      *
      * 背景：视觉闭环面对「系统设置类」界面（时钟滚轮、日历、拨号等）时，OCR 只能读到
@@ -987,6 +1043,10 @@ object PhoneControl {
         "openapp" ->
             if (a == "default.browser")
                 "am start -a android.intent.action.VIEW -d ${q("https://www.baidu.com/")}"
+            else if (a.startsWith("navpoi.") && a.length <= 120)
+                navPoiCmd(a.substring(7))
+            else if (a.startsWith("navuri.") && a.length <= 120)
+                navUriCmd(a.substring(7))
             else if (Regex("^[A-Za-z0-9_.]+$").matches(a))
                 "monkey -p ${q(a)} -c android.intent.category.LAUNCHER 1" else null
         // v6.46: 对话输入 chat 的 native 兜底——正常由本地 chat helper 全流程接管，
@@ -1129,6 +1189,33 @@ object PhoneControl {
             runCatching {
                 ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
                     "OcrTorn", "rev=$rev pkg=$pkg age=${now - cachedAt}ms -> full refresh", force = true)
+            }
+        }
+        // v8.57: 高德 navi URI 直达后的本地导航态快判（零 token，不进任何模型消息）。
+        // 只收集 a11y 文本行，不做节点清单遍历与严格阈值判定；输出格式与正常 OCR
+        // 同构，供 _nav_active_state/_nav_dest_mismatch 本地核验。快判未确认时
+        // 调用方自动回退完整 OCR 复核，绝不因快判假完成。
+        if (withCoord && withHints && wantRegion == "navfast") {
+            val snap = runCatching { collectA11yScreenText(svc) }.getOrNull()
+            if (snap != null && snap.lines.isNotEmpty()) {
+                val body = formatOcrText(ArrayList(snap.lines), true, snap.width, snap.height)
+                lastOcrText = body
+                lastOcrRev = rev
+                lastOcrPkg = pkg
+                lastOcrAt = now
+                o.put("ok", true)
+                o.put("cmd", "ocr_xy")
+                o.put("exit", 0)
+                o.put("out", body)
+                o.put("engine", "a11y")
+                o.put("count", snap.lines.size)
+                runCatching {
+                    ru.queuejw.lumetro.components.freeform.util.ExternalLogger.logDiag(
+                        "OcrCost",
+                        "mode=navfast cost=${android.os.SystemClock.elapsedRealtime() - t0}ms " +
+                            "rev=$rev pkg=$pkg lines=${snap.lines.size}")
+                }
+                return o
             }
         }
         // v8.30 机制2（早期 termux-ai-agent UI 树优先回灌）：a11y 文本足够丰富时

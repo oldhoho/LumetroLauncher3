@@ -1,5 +1,111 @@
 # 工作日志
 
+## 2026-12-31 19:58 · v8.58-amap-zero-prescreen（移除前置读屏门槛，高德直达零前置 OCR）
+
+**依据**（用户 20:00 反馈包 `@FILE_1798718437393.json`，版本 8.57）：「导航到商丘」成功（`hit=1 kind=navpoi`、`launch ok=1`、`verdict active=1 mismatch=0`、`tok=0`、`OcrCost mode=navfast cost=1428ms`），但快路径**未生效**，总耗时 17.4s（19:58:28.3→19:58:45.7），比 v8.56 更慢。逐段实证：
+- 19:58:27.153 `OcrCost mode=full cost=7028ms rev=1 pkg=ru.queuejw.lumetro` —— `_fast_screen(job, budget=1.8)` 超时即弃，但底层 full OCR 仍跑 7.0s 且占用识屏资源；
+- 因 `_fast_screen` 返回空，v8.57 快路径跳过，回退原 3 步编排 `openapp com.autonavi.minimap → 1200ms → 首屏 OCR`；
+- 19:58:40.021 `OcrCost mode=full cost=10050ms rev=4 pkg=com.autonavi.minimap` —— 首屏 OCR 飙到 10s（叠加前一次遗留 OCR 抢占）；
+- 19:58:43.508 `mode=navfast cost=1428ms` → 19:58:45 `verdict active=1`，尾部核验提速生效。
+
+**改动**（纯本地提速，零 token、不动五符号/两 HTML/AGENT_DECIDE_PROMPT，缓存前缀逐字节不变）：
+- `_run_device` 快路径移除 `_fast_screen(job, budget=1.8)` 前置读屏门槛：首次明确导航指令（`_nav_ctx` 且非 followup/resume/pause/stop/retry）本身就是「换目的地」意图，直接以空 screen 调 `_amap_navi_direct_once()` 走输入提示 API + `androidamap://navi`，投递后沿用 v8.57 `mode=navfast` 核验；
+- 新增 `_fast_attempted` 标志，快路径已尝试但未达成时跳过下方二次直达调用，避免重复 API 请求；原三步编排/模板/视觉闭环兜底完全保留；
+- 版本号 8.58-amap-zero-prescreen / versionCode 384，`tools/verify_redline.py` 补 v8.58 断言，README 徽章同步。
+
+**验证**：红线门禁 ALL PASS；`assembleRelease --offline` BUILD SUCCESSFUL；versionCode 384；v2 签名 `d1bb29c2`（可直接覆盖安装）；包内 `codexd.py` MD5 `d20678bc` 与源码逐字节一致；整包 MD5 `1b2716cae37f3fc816d4ea8a2f0a055d`。旧 v8.57 APK 已归档。
+
+**待实机验收**：再发「导航到商丘」，反馈包应出现 `amap_navi_direct fastpath=1`、无 `现场组装 · 等待地图启动 1200ms`、无 `步骤 1/3 openapp com.autonavi.minimap`，且 `OcrCost mode=navfast` 出现在 `verdict active=1` 之前；预期总耗时由 17.4s 降到约 3~5s。
+
+**同包另一任务（非本轮改动范围）**：「B站听歌」失败（退出码 1，32 步，in=51454 cached=44800 命中率 87.1% 全价 6654）：`FlowHit template=play_random steps=4` → `FlowStep i=2 unresolved tap_search_box` ×3 → `FlowFail replan` → 视觉闭环提交搜索后屏幕停在「音乐 / 搜索」栏，连续 6 次同帧 wait/读屏无进展（`sig=356a8f2e`）触发 `policy-stop passive_wait_stall`。与导航快路径无关，待单独排查 B站搜索页加载/提交状态。
+
+## 2026-12-31 19:30 · v8.57-amap-fastpath（高德直达前置到三步编排之前 + navfast 核验提速）
+
+**依据**（用户 19:27 反馈「成功了，但是开头有点慢啊，我记得高德APP非常快。另外，最初那个方案会不会也是这些bug导致没成功？」+ `@FILE_1798715909251.json`）：v8.56 实机首次跑通，「导航到天安门」「导航到东京」均 `amap_navi_direct pre/api/launch/verdict` 全链路、`hit=1 kind=navpoi`、`launch ok=1`、`verdict active=1 mismatch=0`、`tok=0`。按反馈包逐段计时（19:16:39.7→19:16:53.9，共 14.2s）：
+- 提交→本地编排 0.35s；
+- **前置 3 步编排 `openapp com.autonavi.minimap`→`1200ms` 等待→首屏 OCR ≈ 4.7s**（`OcrCost mode=a11y 1616ms` / 东京那条 `mode=search 3487ms`）；
+- 输入提示 API + `androidamap://navi` 投递 ≈ 1.0s（19:16:45.3 高德已收到 URI，累计 5.6s）；
+- **投递后 `time.sleep(3.0)` + 完整 OCR 5.1s ≈ 8.1s** 纯本地确认，累计 14.2s 才提示完成。
+
+**历史归因**：最初 v8.52 `keywordNavi` 方案确实同时被两层 bug 挡住——直达代码在 `_vision_agent_loop` 内，而 `nav_to` 7 步模板先在 `_run_device` 命中截胡（v8.55 修），且 v8.53/54 引入的 `job.get("pause") is None` 恒为 False（v8.56 修）；但即使两层 bug 都修好，`keywordNavi` 官方文档只到「搜索终点」，不自动选点/启动导航，必须换 `androidamap://navi` + 输入提示 API 才能一步到位。
+
+**改动**（纯本地提速，零 token、不动五符号/两 HTML/AGENT_DECIDE_PROMPT，缓存前缀逐字节不变）：
+- `codexd.py` `_run_device` 在 `resolved` 组装完成后、设备动作执行前新增 v8.57 快路径：用 `_fast_screen(job, budget=1.8)` 极速读屏确认当前不在导航态，随即调 `_amap_navi_direct_once()` 走输入提示 API + `androidamap://navi`；成功即跳过 `openapp com.autonavi.minimap → 1200ms → 首屏 OCR` 三步编排，并走原收尾段（阶段归档/常驻条/token 账目完整保留）；读屏失败或未达成则完全沿用原编排与二次直达尝试；
+- `_amap_navi_direct_once()` 投递后固定 `time.sleep(3.0)` 改为 `1.0s` + 最多两次原生 `region=navfast` a11y 快判，仍未确认才回退完整 OCR 复核，绝不假完成；`_direct_observe()` 支持 region 参数；
+- `PhoneControl.kt` `ocr_xy` 新增 `region=navfast` 分支：只收集 a11y 文本行，跳过节点清单遍历与严格阈值判定，输出与正常 OCR 同构并打 `OcrCost mode=navfast`，供 `_nav_active_state` / `_nav_dest_mismatch` 本地核验；
+- 版本号 8.57-amap-fastpath / versionCode 383，`tools/verify_redline.py` 补 v8.57 断言，README 徽章同步。
+
+**验证**：红线门禁 ALL PASS；`assembleRelease --offline` BUILD SUCCESSFUL；versionCode 383；v2 签名 `d1bb29c2`（可直接覆盖安装）；包内 `codexd.py` MD5 `431111dd` 与源码逐字节一致；整包 MD5 `bb9c8f3559dce87081af47f088afd49e`。旧 v8.56 APK 已归档。
+
+**待实机验收**：再发「导航到天安门」，反馈包应出现 `amap_navi_direct fastpath=1`、无 `现场组装 · 等待地图启动 1200ms`、无 `步骤 1/3 openapp com.autonavi.minimap`，且 `OcrCost mode=navfast` 出现在 `verdict active=1` 之前；总耗时预期由 14.2s 降到约 4~6s。
+
+## 2026-12-31 18:50 · v8.56-amap-pause-gate（pause Event 恒真门控修复 + 官方文档核对）
+
+**依据**（用户 18:46 反馈「还是不行啊，和之前一样，你确定这样能行得通？你要不要看看官方文档？」+ `@FILE_1798713982949.json`）：v8.55 反馈包中「导航到天安门」仍**一行 `amap_navi_direct` 日志都没有**，且走了 `FlowHit template=nav_to steps=7` → `FlowFail i=6 tap_nav_cta` → 视觉闭环空转 20K token。代码实证：`job` 在 9437 行创建时即带 `"pause": threading.Event()`，而 v8.52~v8.55 的直达门控写的是 `job.get("pause") is None`——**该条件恒为 False**，直达函数连 `pre` 日志都进不去，这才是五轮改动全部无效的根本原因（v8.55 的模板截胡是第二层阻挡，修掉后仍被 pause 门控挡死）。
+
+**官方文档核对**（https://mapsplatform.amap.com/api/amap-mobile/guide/android/navigation，2025-04-09 更新）：Android 导航 URI 为 `cat=android.intent.category.DEFAULT` + `dat=androidamap://navi?sourceApplication=appname&poiname=fangheng&lat=...&lon=...&dev=1&style=2` + `pkg=com.autonavi.minimap`，必填 `sourceApplication/lat/lon/dev/style`，`poiname/poiid` 选填；`dev=0` 表示坐标已加密无需国测加密，与输入提示 API 返回的 GCJ-02 坐标匹配。当前 `PhoneControl.navPoiCmd()` 与官方示例逐项一致，URI 本身无误。
+
+**改动**：
+- `_amap_navi_direct_once()` 与 `_run_device` 调用点把 `job.get("pause") is None` 改为 `getattr(job.get("pause"), "is_set", lambda: False)()` 判否，`amap_navi_direct pre` 日志提到所有门控之前，并按 `pause/stop/no_nav_ctx/followup/resume/active` 打 `amap_navi_direct skip reason=...`；
+- `_amap_inputtips()` 补 `nokey` 与 `api_ok tips=N core=...` 日志，Key 从不进日志；
+- 版本号 8.56-amap-pause-gate / versionCode 382，`tools/verify_redline.py` 补 v8.56 断言，README 徽章同步。
+
+**验证**：红线门禁 ALL PASS；提取真实源码函数 + 官方格式 inputtips 响应离线回放「天安门」「御金香」，均精确选中 POI（天安门 `39.908722,116.397499`、御金香 `34.865432,116.312345`），`navpoi.<hex>` 生成与拼出的 `androidamap://navi` URI 与官方文档一致；`assembleRelease --offline` BUILD SUCCESSFUL；versionCode 382；v2 签名 `d1bb29c2`（可直接覆盖安装）；包内 `codexd.py` MD5 `6edeabe9` 与源码逐字节一致；整包 MD5 `7fdffed8c81d0eac359b66f1fbc22c9c`。旧 v8.55 APK 已归档。
+
+**待实机验收**：再发「导航到天安门」或「导航到御金香」，反馈包应出现 `amap_navi_direct pre ... pause=0`；若 `skip reason=` 非 pause 则按原因定位，若进入 `api_ok` 则看 `hit=` / `launch ok=` / `verdict active=` 定位最终断点。
+
+## 2026-12-31 18:40 · v8.55-amap-direct-before-template（直达前置到模板截胡之前）
+
+**依据**（用户 18:31 反馈「还是和之前一样」+ `@FILE_1798713047793.json`）：反馈包 `codexweb.log` 中 `amap_navi_direct pre/api/launch/verdict` **一行都没有**，却有 `FlowHit template=nav_to steps=7` + 7 条 `FlowStep` + `FlowDone tok=0`。代码实证：`_run_device` 在 v8.52~v8.54 直达逻辑所在的 `_vision_agent_loop` 之前，先用 `_match_flow_template` 命中零 token `nav_to` 7 步模板并返回非 None 的 `summary`，使 `_vision_agent_loop` 根本未被调用——三轮高德直达改动实际从未执行，所以表现与旧版一模一样。
+
+**改动**（纯 `codexd.py` 编排顺序 + 模块级公共函数，不动五符号/两 HTML/AGENT_DECIDE_PROMPT，缓存前缀逐字节不变）：
+- 新增模块级 `_amap_navi_direct_once()` / `_direct_wait_result()` / `_direct_observe()`，把 v8.53/54 的输入提示 API + `androidamap://navi` 直达与全链路日志从 `_vision_agent_loop` 内联提出，主编排与视觉闭环共用同一实现；
+- `_run_device` 在 `_match_flow_template` / `_run_flow` **之前**调用直达；成功即收尾，未达成（无 Key / API 失败 / 未进导航态）自动落回编排表、`nav_to` 模板与原视觉闭环，零 token；
+- 放宽原 `(_uri_fg != com.autonavi.minimap or _nav_home_page(screen))` 首页限制，仅以 `not _nav_active_state(screen)` 为保护，避免首页 OCR 锚点漏判再次跳过直达；
+- `_amap_inputtips()` 补 `nomatch core/tips/region` 日志，便于反馈包定位 API 命中但词库不匹配的情况；
+- 版本号 8.55-amap-direct-before-template / versionCode 381，`tools/verify_redline.py` 补「直达调用必须早于模板命中」断言，README 徽章同步。
+
+**验证**：红线门禁 ALL PASS；新函数静态作用域检查无未定义全局名；`assembleRelease --offline` BUILD SUCCESSFUL；versionCode 381；v2 签名 SHA-256 `d1bb29c2`（与 v8.41~v8.54 一致，可直接覆盖安装）；包内 `codexd.py` MD5 `78eea16c` 与源码逐字节一致；整包 MD5 `71b8efa8da75995c28b29d4025f9f862`。旧 v8.54 APK 已归档。
+
+**待实机验收**：再发「导航到御金香」，反馈包应出现 `amap_navi_direct pre/api/launch/verdict` 全链路日志；按 `key=`、`hit=`、`launch ok=`、`verdict active=` 精准定位最终断点（本轮已排除「根本没进直达」这一层）。
+
+## 2026-12-31 18:22 · v8.54-amap-navi-fix（poiid 来源不匹配修复 + 全链路可观测日志）
+
+**依据**（用户 18:18 反馈「已填 Key，仍没变化，还是点击输入」）：核对高德 `androidamap://navi` 官方文档，`poiid` 定义是「对应 sourceApplication 的 POI ID」，上一版把高德自身的 `B0FFF...` ID 连同 `sourceApplication=Lumetro` 一起传，高德可能因来源不匹配忽略整条 URI；同时 v8.53 在「无 Key / API 失败 / 前置未命中」时完全静默，反馈包无法定位断点。
+
+**改动**：
+- `PhoneControl.kt` `navPoiCmd()`：移除 `&poiid=` 参数，只保留 `poiname` + `lat` + `lon` + `dev=0`；补官方示例的 `-c android.intent.category.DEFAULT`；
+- `codexd.py` 视觉闭环导航前置补 `amap_navi_direct pre/api/launch/verdict/err` 全链路本地日志（含 Key 是否已配置、输入提示命中、提交结果、导航态与终点核验），Key 在异常日志中脱敏；反馈包导出过滤已含 `amap_navi_direct` / `amap_inputtips`；
+- 版本号 8.54-amap-navi-fix / versionCode 380，门禁补 poiid 移除与日志断言，README/HANDOFF 同步。
+
+**验证**：红线门禁 ALL PASS；`assembleRelease --offline` 成功，包内 `codexd.py` MD5 `c72ab89e` 与源码一致。
+
+## 2026-12-31 18:08 · v8.53-amap-inputtips（输入提示 API + navi URI 一步直达）
+
+**依据**（用户 18:00 反馈「还是和之前一样，并没有一步到位」）：核对高德官方文档确认 `keywordNavi` 只「根据名称启动高德搜索终点，选择终点后开始启动导航」，本身不会自动选点/启动导航，因此 v8.52 注定落回原闭环。真正一步进导航态的是 `androidamap://navi`（或 `amapuri://route/plan/`），但 `lat`/`lon` 必填，需高德自身 POI 词库把地名转成坐标。
+
+**改动**：
+- `codexd.py` 新增 `AMAP_KEY_FILE`（`ROOT/amap_key.txt`，与原生 `files/home/amap_key.txt` bind mount 同源）、`amap_key_load/save/masked` 与 `/api/amap/key` GET/POST；Key 仅允许 8–64 位字母数字，绝不明文进源码/日志/反馈包；
+- 新增 `_amap_inputtips(dest, region)`：调 `restapi.amap.com/v3/assistant/inputtips`，复用 `_nav_plain_label` / `_nav_exact_rank` / `_NAV_ADDR_REGION_RE` 做「精确名称 → 行政区划多数派 → 短名」排序，排除超市/营销中心/异地同名；零 token、不动任何缓存前缀；
+- 新增 `_nav_poi_openapp_arg(poi)` → `openapp navpoi.<hex>`（格式 `poiid|poiname|lat|lon`，UTF-8 hex，≤56 字节、参数总长 ≤119 字符，兼容 `DEVICE_ARG_RE['openapp']`）；
+- 导航前置优先走 `navpoi` + `androidamap://navi`，无 Key / 查询失败自动回退 v8.52 `keywordNavi`；仍未进真实导航态则按 v8.48 消歧补点一次并交回原闭环；
+- `PhoneControl.kt` 新增 `navPoiCmd()`，校验坐标与 poiid 后拼 `am start -a android.intent.action.VIEW -d 'androidamap://navi?sourceApplication=Lumetro&poiname=...&poiid=...&lat=...&lon=...&dev=0&style=2' -p com.autonavi.minimap`；
+- `WebConsoleActivity.java` 原生服务控制台新增「🗺️ 高德导航 Key」卡片与 `showAmapKeyDialog()`，应用内填写/清除、仅存本地；反馈包导出过滤补收 `amap_navi_direct` / `amap_inputtips`；
+- 版本号 8.53-amap-inputtips / versionCode 379，`tools/verify_redline.py` 补 v8.53 断言，README/HANDOFF 同步。
+
+**验证**：红线门禁 ALL PASS（五符号 + 两 HTML 逐字节不变）；模拟高德输入提示回放「御金香 / 金乡县」精确选中 `B0FFF001|御金香|34.86|116.31`（排除营销中心/超市/石家庄同名），参数 69 字符合规，无 Key 静默回退；`assembleRelease --offline` 成功，包内 `codexd.py` MD5 与源码一致。
+
+## 2026-12-31 17:50 · v8.52-amap-uri（文字直达高德 keywordNavi 对照包）
+
+**依据**（用户 17:34 诉求）：「更希望用文字发送一段话直接达成目标，有没有可能让我们的文字直达高德的语音结果」。高德语音助手的准确率来自其 POI 词库与语义消歧，而非 ASR 本身；高德 URI API 的 `keywordNavi` 官方定义即「根据名称启动高德搜索终点，选择终点后开始启动导航」，等价于文字直达其语音语义链路，且零 Key、零 SDK、零 token。
+
+**改动**：
+- `PhoneControl.kt` `openapp` 分支新增 `navuri.<hex>` 令牌 → `navUriCmd()` 解码 UTF-8 hex 后 URL 编码，生成 `am start -a android.intent.action.VIEW -d 'androidamap://keywordNavi?sourceApplication=Lumetro&keyword=<enc>&style=2' -p com.autonavi.minimap`；仅含 `[0-9a-f]`，与 `DEVICE_ARG_RE['openapp']` 兼容，不改 `DEVICE_ACTIONS` / `AGENT_ACTIONS` / 五符号；
+- `codexd.py` 新增 `_nav_uri_openapp_arg(dest)`；`_vision_agent_loop` 主循环前注入一次性 URI 直达前置：仅首次导航、目的地明确、不在高德内部中途页且非真实导航态时触发；直达后若 `_nav_active_state` 且终点一致即零 token 完成，否则沿用 `_nav_min_distance_pick` 选一次并核验，仍未进导航态则把当前屏交回原闭环兜底；
+- `_NAV_OPEN_PREFIX_RE` 补 `用` 前缀，使「用高德地图导航去内蒙古」能正确解析目的地。
+
+**验证**：`tools/verify_redline.py` 全过（5 符号 + 2 HTML 逐字节不变）；场景回放「导航到御金香 / 丰县 / 用高德地图导航去内蒙古 / 导航到金乡县御金香」均生成合法 `navuri.<hex>` 并可解码还原；`assembleRelease --offline` 成功，包内 `codexd.py` MD5 与源码一致。
+
 ## 2026-12-31 14:13 · v8.51-default-browser（默认浏览器=系统自带浏览器，无流程应用搜索直达）
 
 **依据**（用户 14:10 澄清）：「浏览器是系统自带浏览器，凡没在流程应用内或没有指定应用的搜索你可以直接调用默认浏览器」。v8.50 把泛浏览器词绑到 `com.quark.browser`（夸克）属误判，夸克仅在用户明确点名时使用。

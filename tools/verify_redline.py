@@ -159,10 +159,48 @@ def check_stability():
     assert 'if (a == "default.browser")' in pc_path.read_text(encoding="utf-8") \
         and 'am start -a android.intent.action.VIEW -d' in pc_path.read_text(encoding="utf-8"), \
         "v8.51 系统默认浏览器 intent 落点缺失"
+    assert "def _nav_uri_openapp_arg" in cd \
+        and 'emit_vstep("nav-uri-direct"' in cd \
+        and "androidamap://keywordNavi?sourceApplication=Lumetro&keyword=$enc&style=2" in pc_path.read_text(encoding="utf-8"), \
+        "v8.52 高德 keywordNavi 文字直达缺失"
+    wca_path = ROOT / "app/src/main/java/ru/queuejw/lumetro/web/WebConsoleActivity.java"
+    pc_src = pc_path.read_text(encoding="utf-8")
+    assert "def _amap_inputtips" in cd and "def _nav_poi_openapp_arg" in cd \
+        and '"/api/amap/key"' in cd \
+        and "private fun navPoiCmd" in pc_src \
+        and "androidamap://navi?sourceApplication=Lumetro" in pc_src \
+        and "&poiid=" not in pc_src[pc_src.find("private fun navPoiCmd"):pc_src.find("v8.52: 高德 keywordNavi")] \
+        and "android.intent.category.DEFAULT" in pc_src[pc_src.find("private fun navPoiCmd"):pc_src.find("v8.52: 高德 keywordNavi")] \
+        and "amap_navi_direct pre" in cd and "amap_navi_direct verdict" in cd \
+        and "private void showAmapKeyDialog" in wca_path.read_text(encoding="utf-8"), \
+        "v8.53/v8.54 高德输入提示+navi 直达、poiid 修复与全链路日志缺失"
     ac_path = ROOT / "app/src/main/java/ru/queuejw/lumetro/components/core/sidebar/AccessibilityRecovery.kt"
     assert pc_path.exists() and "private fun ocrFrameTorn" in pc_path.read_text(), "v8.47 OCR 帧同源校验缺失"
     assert ac_path.exists() and "fun openSettingsIfNeeded" in ac_path.read_text(), "v8.47 无障碍设置页节流缺失"
-    print("[PASS] 稳定性落点：v8.43 取消竞态 + v8.44 导航 HUD + v8.45 最小距离/按钮优先 + v8.46 键盘/终点/驳回污染 + v8.47 帧同源/设置节流 + v8.48 同名消歧/算子防竞争 + v8.49 暂停询问/横屏同步/日志清理 + v8.50 浏览器识别/暂停新指令/经验库封堵 + v8.51 系统默认浏览器路由")
+    _rd = cd.find("def _run_device")
+    _direct_call = cd.find("_amap_navi_direct_once(\n                            self", _rd)
+    _tpl_call = cd.find("_match_flow_template(_flow_goal, screen)", _rd)
+    assert "def _amap_navi_direct_once" in cd and "def _direct_wait_result" in cd \
+        and 0 < _direct_call < _tpl_call, \
+        "v8.55 高德直达必须前置到 nav_to 模板命中之前"
+    assert '_pause_set = bool(getattr(job.get("pause"), "is_set"' in cd \
+        and "amap_navi_direct skip reason=" in cd \
+        and "amap_inputtips nokey=" in cd \
+        and 'if _nav_ctx and not job["stop"].is_set() and job.get("pause") is None' not in cd, \
+        "v8.56 pause Event 门控修复与全链路跳过日志缺失"
+    pc = (ROOT / "app/src/main/java/ru/queuejw/lumetro/ai/PhoneControl.kt").read_text(encoding="utf-8")
+    assert '_fast_done = ""' in cd \
+        and "_fast_attempted = False" in cd \
+        and "_fast_screen(job, budget=1.8)" not in cd \
+        and "amap_navi_direct fastpath=0 fallback=orchestrated" in cd \
+        and "([] if _fast_done else enumerate(resolved, 1))" in cd \
+        and 'if _fast_done:\n            summary = _fast_done' in cd \
+        and 'if _nav_ctx and not _fast_attempted:' in cd \
+        and 'wantRegion == "navfast"' in pc \
+        and '"mode=navfast cost=' in pc \
+        and 'time.sleep(3.0)' not in cd.split("def _amap_navi_direct_once")[1].split("def _nav_min_distance_pick")[0], \
+        "v8.58 高德直达零前置读屏快路径与 navfast 核验提速落点缺失"
+    print("[PASS] 稳定性落点：v8.43 取消竞态 + v8.44 导航 HUD + v8.45 最小距离/按钮优先 + v8.46 键盘/终点/驳回污染 + v8.47 帧同源/设置节流 + v8.48 同名消歧/算子防竞争 + v8.49 暂停询问/横屏同步/日志清理 + v8.50 浏览器识别/暂停新指令/经验库封堵 + v8.51 系统默认浏览器路由 + v8.52 高德 URI 文字直达 + v8.53 输入提示 API/navi 直达/应用内 Key + v8.54 poiid 修复/全链路日志 + v8.55 直达前置到模板截胡之前 + v8.56 pause Event 门控修复 + v8.57 navfast 核验提速 + v8.58 零前置读屏快路径")
 
 
 def check_docs():

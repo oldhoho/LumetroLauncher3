@@ -87,6 +87,9 @@ SKILLS_FILE = os.path.join(ROOT, "skills.json")  # user-authored phone skill mod
 # v124: remote box bridge (phone AI -> box root over ZeroTier). Separate file
 # so it never touches config.json's rev lock, and secrets never hit the log.
 BOX_FILE = os.path.join(ROOT, "box_bridge.json")
+# v8.53: 用户本地配置的高德 Web 服务 Key（原生 files/home/amap_key.txt bind mount）。
+# 绝不明文写入源码/日志/反馈包，仅本地读取用于输入提示 API。
+AMAP_KEY_FILE = os.path.join(ROOT, "amap_key.txt")
 BOX_LOCK = threading.Lock()
 BOX_TIMEOUT = 75                    # box RootShell watchdog is 60s; add margin
 BOX_MAX_OUT = 65536
@@ -1124,7 +1127,7 @@ def _open_and_search_in_goal(goal):
 # v7.84: 复合句「打开地图，然后导航到X」/「打开高德地图导航去X」先剥离打开应用前缀，
 # 再按导航句解析，避免同一意图换个前缀就掉进 concrete 走出完全不同的路径。
 _NAV_OPEN_PREFIX_RE = re.compile(
-    r"^\s*(?:打开|启动|进入|切到|去)\s*[^，,。；;]{0,10}?"
+    r"^\s*(?:打开|启动|进入|切到|去|用)\s*[^，,。；;]{0,10}?"
     r"(?:高德地图|百度地图|地图软件|导航软件|腾讯地图|地图|导航|高德|百度)"
     r"\s*(?:[，,、]|然后|接着|再|后|并)*\s*")
 _NAV_GOAL_RE = re.compile(
@@ -1439,6 +1442,277 @@ def _nav_exact_rank(plain, core):
     if p.startswith(core) and p[len(core):] in _NAV_EXACT_TAIL:
         return 0
     return 1
+
+
+def amap_key_load():
+    """读取用户本地配置的高德 Web 服务 Key（仅允许字母数字，绝不进日志）。"""
+    try:
+        with open(AMAP_KEY_FILE, encoding="utf-8") as f:
+            k = f.read().strip()
+        return k if re.fullmatch(r"[A-Za-z0-9]{8,64}", k) else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def amap_key_save(key):
+    k = str(key or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9]{8,64}", k):
+        return False
+    try:
+        write_private(AMAP_KEY_FILE, k + "\n")
+        return True
+    except Exception:
+        return False
+
+
+def amap_key_masked():
+    k = amap_key_load()
+    return (k[:4] + "****" + k[-4:]) if k else ""
+
+
+def _amap_inputtips(dest, region=""):
+    """高德输入提示 API：与高德客户端同源的 POI 词库/纠错/行政区划消歧。
+
+    返回最佳 POI {name,id,lat,lon,district,address} 或 None；零 token，
+    不动任何模型前缀。无 Key 时静默返回 None，由上层回退原闭环。
+    """
+    key = amap_key_load()
+    core = _nav_dest_core(dest, region)
+    if not key or len(core) < 2:
+        log("amap_inputtips nokey=%d core=%s" % (int(bool(key)), core[:30]))
+        return None
+    q = urllib.parse.urlencode({"key": key, "keywords": core, "offset": 20, "output": "JSON"})
+    url = "https://restapi.amap.com/v3/assistant/inputtips?" + q
+    try:
+        cafile = "/etc/ssl/certs/ca-certificates.crt"
+        ctx = (ssl.create_default_context(cafile=cafile)
+               if os.path.isfile(cafile) else ssl.create_default_context())
+        req = urllib.request.Request(url, headers={"User-Agent": "Lumetro/1.0"}, method="GET")
+        with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
+            obj = json.loads(resp.read().decode("utf-8", "replace"))
+        tips = (obj or {}).get("tips") or []
+        log("amap_inputtips api_ok=%s tips=%d core=%s" % (
+            obj.get("status"), len(tips) if isinstance(tips, list) else -1, core[:30]))
+        if str(obj.get("status")) != "1" or not isinstance(tips, list):
+            log("amap_inputtips status=%s info=%s" % (
+                obj.get("status"), str((obj or {}).get("info"))[:60]))
+            return None
+    except Exception as ex:
+        log("amap_inputtips err=%s" % scrub(str(ex).replace(key, "<redacted>"))[:100])
+        return None
+    rtoks = []
+    rm = _NAV_ADDR_REGION_RE.search(str(region or ""))
+    if rm:
+        rtoks = [t for t in re.split(r"[省市区县]", rm.group(1)) if len(t) >= 2]
+    cands = []
+    for tip in tips:
+        if not isinstance(tip, dict):
+            continue
+        loc = str(tip.get("location") or "").strip()
+        m = re.fullmatch(r"(\d{1,3}\.\d{1,8}),(\d{1,2}\.\d{1,8})", loc)
+        if not m:
+            continue
+        name = _nav_plain_label(tip.get("name"))
+        district = str(tip.get("district") or "")
+        addr = str(tip.get("address") or "")
+        if not name or _NAV_POI_NOISE_RE.search(name):
+            continue
+        # 必须与目标核心词对得上（允许东/西门等门向与包含关系，避免跑偏到无关 POI）
+        if core not in name and name not in core:
+            continue
+        exact = _nav_exact_rank(name, core)
+        rmatch = 0 if any(t in (district + addr) for t in rtoks) else 1
+        cands.append((exact, rmatch, len(name), name,
+                      re.sub(r"[^A-Za-z0-9]", "", str(tip.get("id") or ""))[:24],
+                      m.group(2), m.group(1), district, addr))
+    if not cands:
+        log("amap_inputtips nomatch core=%s tips=%d region=%s" % (
+            core[:30], len(tips), str(region or "")[:24]))
+        return None
+    cands.sort(key=lambda c: (c[0], c[1], c[2]))
+    b = cands[0]
+    return {"name": b[3], "id": b[4], "lat": b[5], "lon": b[6],
+            "district": b[7], "address": b[8]}
+
+
+def _nav_poi_openapp_arg(poi):
+    """把高德输入提示返回的 POI 编成 openapp navpoi.<hex>，供原生 navi URI 直达。
+
+    格式 poiid|poiname|lat|lon，UTF-8 hex 仅含 [0-9a-f]，与 openapp 正则兼容；
+    原生校验坐标与 poiid 后拼 androidamap://navi（直接进入真实导航态）。
+    """
+    try:
+        poiid = re.sub(r"[^A-Za-z0-9]", "", str((poi or {}).get("id") or ""))[:24]
+        name = _nav_plain_label((poi or {}).get("name"))[:10].replace("|", " ")
+        lat = str((poi or {}).get("lat") or "").strip()
+        lon = str((poi or {}).get("lon") or "").strip()
+        if not re.fullmatch(r"\d{1,2}\.\d{1,6}", lat) or not re.fullmatch(r"\d{1,3}\.\d{1,6}", lon):
+            return ""
+        raw = ("%s|%s|%s|%s" % (poiid, name, lat, lon)).encode("utf-8")
+        if len(raw) > 56:
+            raw = ("%s||%s|%s" % (poiid, lat, lon)).encode("utf-8")
+        return ("navpoi." + raw.hex()) if 0 < len(raw) <= 56 else ""
+    except Exception:
+        return ""
+
+
+def _nav_uri_openapp_arg(dest):
+    """把文字目的地编成 openapp navuri.<hex>，供原生高德 keywordNavi 兜底直达。
+
+    仅含 [a-z0-9.]，与 DEVICE_ARG_RE['openapp'] 兼容；中文经 UTF-8 hex 编码，
+    原生侧再 URL 编码拼 URI，不引入任何 shell 特殊字符，零 token。
+    """
+    try:
+        raw = str(dest or "").strip()[:48].encode("utf-8")
+        return ("navuri." + raw.hex()) if raw else ""
+    except Exception:
+        return ""
+
+
+def _direct_wait_result(job, tid, timeout=35):
+    """主编排直通路径的设备结果轮询（与视觉闭环 STEP_TIMEOUT 一致）。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if job["stop"].is_set():
+            return None
+        r = device_result(tid)
+        if r:
+            return r
+        time.sleep(0.06)
+    return None
+
+
+def _direct_observe(owner, job, wait_fn=None, region=""):
+    """主编排直通路径的轻量 OCR 刷新（零 token、不注入 agent_messages）。"""
+    try:
+        _w = wait_fn or (lambda tid: _direct_wait_result(job, tid))
+        _r = _w(ocr_submit(with_coord=True, region=region))
+        if not _r or not (bool(_r.get("ok")) and not _r.get("cancelled")):
+            return ""
+        _s = clean_ocr_screen(str(_r.get("out") or "")[:8000])
+        if _s and not _is_console_self_screen(_s):
+            owner._va_last_screen = _s
+        return _s
+    except Exception:
+        return ""
+
+
+def _amap_navi_direct_once(owner, job, screen, nav_ctx, emit_vstep,
+                           resume_n=0, followup=False, goal="", observe_fn=None,
+                           wait_fn=None):
+    """v8.55: 高德输入提示 API → androidamap://navi 一步直达（零 token）。
+
+    必须在 _match_flow_template/_run_flow 之前调用：反馈包 18:30「导航到御金香」
+    实证 nav_to 7 步模板会先截胡任务并返回 summary，使原本放在
+    _vision_agent_loop 内的直达逻辑从未执行（amap_navi_direct pre 日志为零）。
+    返回成功文案则直接收尾；未达成返回 None，交回模板/视觉闭环兜底。
+    """
+    try:
+        _w = wait_fn or (lambda tid: _direct_wait_result(job, tid))
+        # v8.56 P0: job 自创建起就带 "pause": threading.Event()（9437 行），
+        # 因此旧版 `job.get("pause") is None` 恒为 False，直达函数连 pre 日志
+        # 都进不去——v8.52~v8.55 全部失效的真正根因。改为判断 is_set()，
+        # 并把 pre/skip 日志提到所有门控之前，任何跳过都能在反馈包中定位。
+        _uri_fg = str(getattr(owner, "_va_fg_pkg", "") or "")
+        _uri_dest = str((nav_ctx or {}).get("dest") or "")
+        _pause_set = bool(getattr(job.get("pause"), "is_set", lambda: False)())
+        _stop_set = bool(job["stop"].is_set())
+        _active = bool(_nav_active_state(screen))
+        log("amap_navi_direct pre dest=%s fg=%s resume=%d followup=%s "
+            "key=%s active=%s home=%s pause=%d stop=%d nav=%d" % (
+                _uri_dest[:30], _uri_fg or "-", resume_n,
+                int(bool(followup)), int(bool(amap_key_load())),
+                int(_active), int(bool(_nav_home_page(screen))),
+                int(_pause_set), int(_stop_set), int(bool(nav_ctx and nav_ctx.get("dest")))))
+        _skip = ("pause" if _pause_set else
+                 "stop" if _stop_set else
+                 "no_nav_ctx" if not (nav_ctx and nav_ctx.get("dest")) else
+                 "followup" if followup else
+                 "resume" if resume_n != 0 else
+                 "active" if _active else "")
+        if _skip:
+            log("amap_navi_direct skip reason=%s" % _skip)
+            return None
+        _uri_region = nav_ctx.get("region", "")
+        if not _uri_region:
+            _rm = _NAV_ADDR_REGION_RE.search(str(goal or ""))
+            if _rm:
+                _uri_region = _rm.group(1)
+        _poi = _amap_inputtips(_uri_dest, _uri_region)
+        _poi_arg = _nav_poi_openapp_arg(_poi) if _poi else ""
+        _uri_arg = _poi_arg or _nav_uri_openapp_arg(_uri_dest)
+        log("amap_navi_direct api dest=%s region=%s hit=%s kind=%s arglen=%d" % (
+            _uri_dest[:30], str(_uri_region)[:24], int(bool(_poi)),
+            "navpoi" if _poi_arg else "keywordNavi", len(_uri_arg)))
+        if _poi:
+            log("amap_navi_direct dest=%s poi=%s id=%s lat=%s lon=%s" % (
+                _uri_dest[:30], str(_poi["name"])[:40], str(_poi["id"])[:24],
+                _poi["lat"], _poi["lon"]))
+        if not _uri_arg:
+            return None
+        _uri_kind = "输入提示+navi直达" if _poi_arg else "keywordNavi兜底"
+        emit_vstep("nav-uri-direct", _uri_dest[:40], True,
+                   "高德%s（未耗token）" % _uri_kind)
+        _ur = _w(device_submit("openapp", _uri_arg))
+        _uok = bool(_ur and _ur.get("ok"))
+        log("amap_navi_direct launch kind=%s ok=%s err=%s" % (
+            "navpoi" if _poi_arg else "keywordNavi", int(_uok),
+            str((_ur or {}).get("error") or "")[:80]))
+        emit_vstep("nav-uri-launch", "openapp", _uok,
+                   ("已由高德 %s「%s」" % (_uri_kind, _uri_dest[:30]))
+                   if _uok else "",
+                   str(_ur.get("error") or "")[:120] if not _uok else "")
+        if not _uok:
+            return None
+        # v8.57: 投递后固定 sleep 3.0s + 全屏 OCR 5.1s = 8.1s 纯确认开销。
+        # 改为等 1.0s 后走原生 region=navfast 的 a11y 快判（不进模型消息），
+        # 最多快判 2 次；仍未确认才回退完整 OCR 复核，绝不假完成。
+        time.sleep(1.0)
+        _obs = observe_fn or (lambda: _direct_observe(owner, job, _w))
+        _fast_obs = (None if observe_fn else
+                     (lambda: _direct_observe(owner, job, _w, "navfast")))
+        _active, _mismatch = False, False
+        for _try in range(2 if _fast_obs else 1):
+            _uf = _fast_obs() if _fast_obs else _obs()
+            if _uf:
+                screen = _uf
+            _active = bool(_nav_active_state(screen))
+            _mismatch = bool(_nav_dest_mismatch(screen, _uri_dest, _uri_region))
+            if _active and not _mismatch:
+                break
+            if _try == 0 and _fast_obs:
+                time.sleep(0.8)
+        if _fast_obs and not (_active and not _mismatch):
+            _uf = _obs()
+            if _uf:
+                screen = _uf
+            _active = bool(_nav_active_state(screen))
+            _mismatch = bool(_nav_dest_mismatch(screen, _uri_dest, _uri_region))
+        log("amap_navi_direct verdict active=%s mismatch=%s fg=%s" % (
+            int(_active), int(_mismatch),
+            str(getattr(owner, "_va_fg_pkg", ""))))
+        if _active and not _mismatch:
+            emit_vstep("finish", "", True, "高德 navi 直达已进入真实导航态")
+            return "已完成：已把「%s」交给高德直达导航。" % _uri_dest[:40]
+        # 高德已打开搜索结果页：沿用 v8.48 消歧点一次，再核验导航态
+        _upick = _nav_min_distance_pick(screen, _uri_dest, _uri_region)
+        if _upick and not _mismatch:
+            emit_vstep("nav-uri-pick", "%d %d" % (_upick[0], _upick[1]), True,
+                       "高德直达结果页本地选定「%s」" % str(_upick[2])[:40])
+            _w(device_submit("tap", "%d %d" % (_upick[0], _upick[1])))
+            time.sleep(2.0)
+            _uf2 = _obs()
+            if _uf2:
+                screen = _uf2
+            if (_nav_active_state(screen)
+                    and not _nav_dest_mismatch(screen, _uri_dest, _uri_region)):
+                emit_vstep("finish", "", True, "高德 navi 直达+选点已进入真实导航态")
+                return "已完成：已把「%s」交给高德直达导航。" % _uri_dest[:40]
+        return None
+    except Exception as _uex:
+        emit_vstep("nav-uri-direct", "", False, "", scrub(str(_uex))[:120])
+        log("amap_navi_direct err=%s" % scrub(str(_uex))[:100])
+        return None
 
 
 def _nav_min_distance_pick(screen, dest, region=""):
@@ -10127,13 +10401,45 @@ class Runner:
         self.emit(job, "plan", {"steps": [{"label": a, "action": b, "arg": c}
                                           for a, b, c in resolved],
                                 "reply": reply, "total": len(resolved)})
+        # v8.58 P0: 高德一步直达零前置读屏，直接提到「openapp → 1200ms →
+        # 首屏 OCR」三步编排之前。v8.57 反馈包 19:58「导航到商丘」实证：
+        # _fast_screen(budget=1.8) 超时即弃，但底层 full OCR 仍跑 7.0s 且
+        # 抢占资源，导致首屏 OCR 飙到 10050ms、快路径被跳过，总耗时 17.4s。
+        # 首次导航指令本身即「换目的地」意图，无需先读屏确认；直接输入提示
+        # API + androidamap://navi，投递后用 navfast 核验真实导航态。
+        # 未达成则完全沿用原编排与下方直达二次尝试，绝不假完成、零 token。
+        _fast_done = ""
+        _fast_attempted = False
+        if (_nav_ctx and _nav_ctx.get("dest") and not _retry_reason
+                and not _followup and _resume_n == 0
+                and not job["stop"].is_set()
+                and not getattr(job.get("pause"), "is_set", lambda: False)()):
+            _fast_attempted = True
+            _early_step = [0]
+            def _early_emit(action, arg, ok, out="", err=""):
+                _early_step[0] += 1
+                _ico = "✅" if action == "finish" else (
+                    "🗺️" if action.startswith("nav-uri") else "⚪")
+                self.emit(job, "step", {
+                    "i": _early_step[0], "total": 16,
+                    "label": _ico + " " + action +
+                             (" · " + str(arg)[:24] if arg else ""),
+                    "action": action, "arg": str(arg)[:80],
+                    "ok": bool(ok), "out": out, "err": err})
+            _fast_done = _amap_navi_direct_once(
+                self, job, "", _nav_ctx, _early_emit,
+                resume_n=0, followup=False, goal=str(_goal_for_slot or ""))
+            if _fast_done:
+                log("amap_navi_direct fastpath=1 steps=%d" % _early_step[0])
+            else:
+                log("amap_navi_direct fastpath=0 fallback=orchestrated")
         done, failed = 0, 0
         step_results = []  # v147: collect each step's real output for the assistant reply
         # v6.52: openapp 后紧邻 key BACK 拦截的状态跟踪。wait/ocr 是透明的加载/识屏步骤，
         # 不改变 last_real_action；只有实质动作才更新。这样 openapp→wait→ocr→BACK 模式里
         # BACK 前的 last_real_action 仍是 openapp，可精准拦掉这个把应用退回后台的误编排。
         _last_real_action = [None]
-        for i, (label, action, arg) in enumerate(resolved, 1):
+        for i, (label, action, arg) in ([] if _fast_done else enumerate(resolved, 1)):
             if job["stop"].is_set():
                 break
             if action == "wait":
@@ -10368,7 +10674,9 @@ class Runner:
             and _compiled_flow is None
             and (_comp["kind"] == "pure_open"
                  or (_slot_need and _resume_n == 0 and not _comp["complete"])))
-        if _skip_vision and _comp["kind"] != "pure_open":
+        if _fast_done:
+            summary = _fast_done
+        elif _skip_vision and _comp["kind"] != "pure_open":
             _q = _comp["question"] or _slot_q
             _prefix = " → ".join(str(x)[:40] for x in [
                 ("已执行 %s（%s %s）" % (lbl, act, arg)) if arg else ("已执行 " + lbl)
@@ -10402,17 +10710,39 @@ class Runner:
                 _u = [_in, _cached, _out]
                 summary = None
                 if not _retry_reason and not failed:
-                    # v8.18: 填入式编排表直接本地编译流程（零额外请求）；
-                    # 表未命中时再用零 token A 档模板兜底；B 档 generate_flow 独立
-                    # 前缀退役，省去每任务 1282~3163 input 的重复流程生成调用。
-                    _flow = _compiled_flow
-                    if _flow is None:
-                        _flow = _match_flow_template(_flow_goal, screen)
-                    if _flow is not None:
-                        summary = _run_flow(self, job, _flow, screen, _u, prior,
-                                            keep_page=_followup)
-                        if summary == "__HANDOFF__":
-                            summary = None
+                    # v8.55/56 P0: 高德一步直达必须在 _match_flow_template/_run_flow
+                    # 之前执行；且 job["pause"] 自创建即为未 set 的 Event，必须用
+                    # is_set() 判定而非 `is None`。直达成功即收尾；未达成则沿用
+                    # 原编排表/模板/闭环，零 token。
+                    summary = None
+                    if _nav_ctx and not _fast_attempted:
+                        _avi_step = [len(resolved)]
+                        def _dev_emit_vstep(action, arg, ok, out="", err=""):
+                            _avi_step[0] += 1
+                            _ico = "✅" if action == "finish" else (
+                                "🗺️" if action.startswith("nav-uri") else "⚪")
+                            self.emit(job, "step", {
+                                "i": _avi_step[0], "total": 16,
+                                "label": _ico + " " + action +
+                                         (" · " + str(arg)[:24] if arg else ""),
+                                "action": action, "arg": str(arg)[:80],
+                                "ok": bool(ok), "out": out, "err": err})
+                        summary = _amap_navi_direct_once(
+                            self, job, screen, _nav_ctx, _dev_emit_vstep,
+                            resume_n=_resume_n, followup=_followup,
+                            goal=str(job.get("prompt") or ""))
+                    if summary is None:
+                        # v8.18: 填入式编排表直接本地编译流程（零额外请求）；
+                        # 表未命中时再用零 token A 档模板兜底；B 档 generate_flow 独立
+                        # 前缀退役，省去每任务 1282~3163 input 的重复流程生成调用。
+                        _flow = _compiled_flow
+                        if _flow is None:
+                            _flow = _match_flow_template(_flow_goal, screen)
+                        if _flow is not None:
+                            summary = _run_flow(self, job, _flow, screen, _u, prior,
+                                                keep_page=_followup)
+                            if summary == "__HANDOFF__":
+                                summary = None
                 if summary is None:
                     # v8.19: 「随便/随机」在选择前本地掷骰子（真随机，不固定第一条）；
                     # 结果一次写入首轮 user 段，后续轮次沿用历史，保持 append-only。
@@ -11140,6 +11470,14 @@ class Runner:
         _batch_queue = []
         _batch_sig = ""
         _batch_say = ""
+        # v8.55: 与主编排共用 _amap_navi_direct_once（v8.53/54 直达逻辑提为模块级），
+        # 仅当主编排未提前截胡（如重试/非确定性路径）时在此补一次尝试。
+        _uri_summary = _amap_navi_direct_once(
+            self, job, screen, _nav_ctx, emit_vstep,
+            resume_n=_resume_n, followup=_followup,
+            goal=str(goal or ""), observe_fn=observe, wait_fn=wait_result)
+        if _uri_summary:
+            return _uri_summary
         for step_no in range(1, MAX_STEPS + 1):
             _cur_turn[0] = step_no   # v6.30: 本轮 step 打轮次号，供反馈包时间线交织
             # v8.49 P0-1: 点击底部活动指示器「暂停并询问」——在下一安全点挂起，
@@ -17151,6 +17489,22 @@ class Handler(BaseHTTPRequestHandler):
             with DEVICE_LOCK:
                 return self.send_json({"gen": DEVICE_GEN, "queued": len(DEVICE_Q)})
         # -- v124 remote box bridge config ------------------------------------
+        if path == "/api/amap/key" and method == "GET":
+            return self.send_json({"configured": bool(amap_key_load()),
+                                   "masked": amap_key_masked()})
+        if path == "/api/amap/key" and method == "POST":
+            b = self.json_body(4096)
+            k = str(b.get("key") or "").strip()
+            if k == "__CLEAR__":
+                try:
+                    if os.path.exists(AMAP_KEY_FILE):
+                        os.remove(AMAP_KEY_FILE)
+                except OSError:
+                    pass
+                return self.send_json({"ok": True, "configured": False, "masked": ""})
+            ok = amap_key_save(k)
+            return self.send_json({"ok": ok, "configured": bool(amap_key_load()),
+                                   "masked": amap_key_masked()})
         if path == "/api/box/config" and method == "GET":
             c = box_config()
             # Never return the secret; only whether one is set and valid.
