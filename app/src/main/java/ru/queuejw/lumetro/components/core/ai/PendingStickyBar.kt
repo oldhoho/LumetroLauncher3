@@ -90,6 +90,9 @@ object PendingStickyBar {
     private var barMode = "slot"
     @Volatile
     private var barHead = ""
+    /** v8.61: 连续语音对话模式（移植 a13n-go 实时语音+插话打断） */
+    @Volatile
+    private var voiceLive = false
 
     /** v8.19: 后端常驻条文案带「阶段 N · 应用 · 已归档 M 阶段｜正文」，拆出阶段抬头。 */
     private fun splitStage(q: String): String {
@@ -107,6 +110,44 @@ object PendingStickyBar {
         requested = true
         barMode = if (mode == "followup") "followup" else if (mode == "pause") "pause" else "slot"
         main.post { attach(ctx.applicationContext, question) }
+    }
+
+    /** v8.61: 语音实时识别 partial 回填；无挂起态时以语音对话模式弹出询问窗。 */
+    @JvmStatic
+    fun showLiveVoice(ctx: Context, text: String) {
+        main.post {
+            voiceLive = true
+            barMode = "pause"
+            barHead = ""
+            attach(ctx.applicationContext, text)
+        }
+    }
+
+    /** v8.61: 语音 final 文本直接在悬浮窗提交，并结束连续语音会话。 */
+    @JvmStatic
+    fun submitLiveVoice(ctx: Context, text: String) {
+        main.post {
+            voiceLive = false
+            submit(ctx, text)
+            endVoiceLive(ctx)
+        }
+    }
+
+    @JvmStatic
+    fun onVoiceLiveState(label: String) {
+        main.post {
+            if (label.isBlank()) {
+                micView?.text = "🎤 语音"
+                stopMicPulse()
+            } else {
+                micView?.text = "🎤 对话中"
+                startMicPulse()
+            }
+        }
+    }
+
+    private fun endVoiceLive(ctx: Context) {
+        try { VoiceLiveService.stop(ctx.applicationContext) } catch (_: Throwable) {}
     }
 
     private fun accentColor(): Int = when (barMode) {
@@ -133,6 +174,10 @@ object PendingStickyBar {
             cancelWatch()
             stopVoiceRecognition()
             releaseTts()
+            if (voiceLive) {
+                voiceLive = false
+                (appContext ?: ctx)?.let { endVoiceLive(it) }
+            }
             val c = container ?: return@post
             val app = appContext ?: ctx ?: c.context.applicationContext
             val wm = app?.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
@@ -167,7 +212,7 @@ object PendingStickyBar {
 
     private fun attach(ctx: Context, rawQuestion: String) {
         val question = splitStage(rawQuestion)
-        if (!AiConsoleClient.isPending()) {
+        if (!voiceLive && !AiConsoleClient.isPending()) {
             hide(ctx)
             return
         }
@@ -309,7 +354,7 @@ object PendingStickyBar {
 
         // v8.59: 语音对话按钮——🎤 识别后直接发送，🔊 朗读当前询问文本
         val mic = chip(ctx, "🎤 语音", accent, 58).apply {
-            setOnClickListener { startVoiceRecognition(ctx) }
+            setOnClickListener { startVoiceLive(ctx) }
         }
         micView = mic
         val speak = chip(ctx, "🔊 朗读", Color.parseColor("#FFC8D4DC"), 58).apply {
@@ -374,17 +419,46 @@ object PendingStickyBar {
 
     // ============ v8.59 语音对话：系统 SpeechRecognizer + 本地 TTS ============
 
-    /** 透明权限申请页回调；授权成功后自动续跑被点开的语音识别。 */
+    /** 透明权限申请页回调；授权成功后自动续跑被点开的实时语音对话。 */
     @JvmStatic
     fun onVoicePermissionResult(granted: Boolean) {
         if (granted && pendingMicRetry) {
             pendingMicRetry = false
-            appContext?.let { main.post { startVoiceRecognition(it) } }
+            appContext?.let { main.post { startVoiceLive(it) } }
         } else {
             pendingMicRetry = false
             ExternalLogger.log(TAG, "record audio permission granted=$granted", force = true)
             if (!granted) questionView?.text = "未授予麦克风权限，可直接打字输入"
         }
+    }
+
+    /** v8.61: 启动/停止原项目同款连续语音对话（支持 VAD 插话打断）。 */
+    private fun startVoiceLive(ctx: Context) {
+        if (VoiceLiveService.isActive) {
+            voiceLive = false
+            endVoiceLive(ctx)
+            onVoiceLiveState("")
+            questionView?.text = "已结束语音对话"
+            return
+        }
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingMicRetry = true
+            questionView?.text = "正在申请麦克风权限…"
+            try {
+                ctx.startActivity(Intent(ctx, VoicePermissionActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: Exception) {
+                pendingMicRetry = false
+                questionView?.text = "麦克风权限申请失败，可直接打字输入"
+                ExternalLogger.log(TAG, "voice permission activity FAILED: ${e.message}", force = true)
+            }
+            return
+        }
+        voiceLive = true
+        VoiceLiveService.start(ctx)
+        ExternalLogger.log(TAG, "voice live start", force = true)
     }
 
     private fun startVoiceRecognition(ctx: Context) {
@@ -552,6 +626,10 @@ object PendingStickyBar {
             return
         }
         ExternalLogger.log(TAG, "inline answer submit len=${ans.length} mode=$barMode q=${ans.take(40)}", force = true)
+        if (voiceLive) {
+            voiceLive = false
+            endVoiceLive(ctx)
+        }
         try {
             val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             editView?.let { imm?.hideSoftInputFromWindow(it.windowToken, 0) }

@@ -216,7 +216,19 @@ def check_stability():
         and 'def _search_kb_submit_xy' in cd and '_kb_escape_sig' in cd \
         and "search_kb_escape step=" in cd, \
         "v8.60 指示器贴底对齐/询问窗自适应高度/键盘提交补救落点缺失"
-    print("[PASS] 稳定性落点：v8.43 取消竞态 + v8.44 导航 HUD + v8.45 最小距离/按钮优先 + v8.46 键盘/终点/驳回污染 + v8.47 帧同源/设置节流 + v8.48 同名消歧/算子防竞争 + v8.49 暂停询问/横屏同步/日志清理 + v8.50 浏览器识别/暂停新指令/经验库封堵 + v8.51 系统默认浏览器路由 + v8.52 高德 URI 文字直达 + v8.53 输入提示 API/navi 直达/应用内 Key + v8.54 poiid 修复/全链路日志 + v8.55 直达前置到模板截胡之前 + v8.56 pause Event 门控修复 + v8.57 navfast 核验提速 + v8.58 零前置读屏快路径 + v8.59 指示器动画/询问窗美化与语音对话 + v8.60 贴底对齐/自适应高度/搜索键盘补救")
+    vl = (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/core/ai/VoiceLiveSession.kt").read_text(encoding="utf-8") \
+        if (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/core/ai/VoiceLiveSession.kt").exists() else ""
+    vs = (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/core/ai/VoiceLiveService.kt").read_text(encoding="utf-8") \
+        if (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/core/ai/VoiceLiveService.kt").exists() else ""
+    mf = (ROOT / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+    assert "_enter_fb" in cd and '("key", "ENTER")' in cd \
+        and "search_kb_escape miss" in cd \
+        and "AcousticEchoCanceler" in vl and "VAD_RMS" in vl and "onBargeIn" in vl \
+        and "FOREGROUND_SERVICE_TYPE_MICROPHONE" in vs and "pauseToAsk" in vs \
+        and "fun showLiveVoice" in pb and "fun submitLiveVoice" in pb \
+        and "android.permission.FOREGROUND_SERVICE_MICROPHONE" in mf, \
+        "v8.61 搜索键盘 ENTER 兜底与原项目实时语音对话/插话打断移植落点缺失"
+    print("[PASS] 稳定性落点：v8.43 取消竞态 + v8.44 导航 HUD + v8.45 最小距离/按钮优先 + v8.46 键盘/终点/驳回污染 + v8.47 帧同源/设置节流 + v8.48 同名消歧/算子防竞争 + v8.49 暂停询问/横屏同步/日志清理 + v8.50 浏览器识别/暂停新指令/经验库封堵 + v8.51 系统默认浏览器路由 + v8.52 高德 URI 文字直达 + v8.53 输入提示 API/navi 直达/应用内 Key + v8.54 poiid 修复/全链路日志 + v8.55 直达前置到模板截胡之前 + v8.56 pause Event 门控修复 + v8.57 navfast 核验提速 + v8.58 零前置读屏快路径 + v8.59 指示器动画/询问窗美化与语音对话 + v8.60 贴底对齐/自适应高度/搜索键盘补救 + v8.61 ENTER 兜底 + a13n-go 实时语音对话/插话打断")
 
 
 def check_docs():

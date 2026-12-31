@@ -1,5 +1,26 @@
 # 工作日志
 
+## 2026-12-31 22:20 · v8.61-voice-live-bargein（搜索建议页 ENTER 兜底 + 移植 a13n-go 实时语音对话与插话打断）
+
+**依据**（用户 22:11 反馈「最后又死在连续6轮无进展，问题出在哪？另外你还记得询问悬浮窗的源代码地址吗？将它的完整功能移植过来，就是语音直接对话，并且可以中途打断插话」+ `@FILE_1798726128384.json`，版本 8.60/386）：
+
+**一、连续 6 轮无进展根因**（任务「随便搜首歌」22:07:35→22:08:06，`in=21963 cached=18048 out=255` 命中率 82.2% 全价 3915）：
+- T2 决策 `tap 445 189 → text 晴天 → tap_node N7`；T3 `do_text 晴天` 报 ACTION_SET_TEXT 成功，但 22:07:50 输入框 a11y 诊断 `节点[100] text=<小说> @486,189` 显示输入框仍是旧词（输入落地存在假成功/被覆盖）；
+- T4 `local-relocate N7 → 984,189` + `do_tap 984 189` 点顶部提交键后停在 23 行搜索建议页 `sig=2225ec0b`（`晴天 @189,164 / 搜索 @932,164`），未进入结果页；
+- T5~T9 模型连续 `wait 1500`（say「等搜索结果加载出来」），本地消化 3 次 `wait 800` + 放行 2 轮，14:08:06 `policy_stop reason=passive_wait_stall step=10 sig=2225ec0b` 硬止损；
+- **v8.60 键盘补救为何一次没触发**：`_search_kb_submit_xy` 强依赖「换行/符号/中 @/英 @」四个键盘特征词，22:08 这帧键盘 OCR 未产出这些词，函数返回 `None`，因此全程无 `search_kb_escape` 日志（反馈包可证）。
+
+**二、源码地址**：原项目 `https://github.com/saurlax/a13n-go`，语音对话核心 `app/src/main/java/com/saurlax/a13ngo/mobile/VoiceSession.kt`（247 行）+ `VoiceService.kt`（222 行）+ `app/src/main/assets/a13n_go/session.py`（RealtimeResponseInterruptedEvent 打断）。其完整实时音频协议依赖外部 PyPI 包 `a13n-harness-ui` 与 OpenAI Realtime WebSocket；Lumetro 后端是 DeepSeek HTTP，故移植原生音频核心并以本地 VAD + 系统 SpeechRecognizer/TTS 做等价适配，零额外 token、不引入新付费服务。
+
+**改动**（五符号 / 两 HTML / `AGENT_DECIDE_PROMPT` 逐字节不变，缓存前缀稳定）：
+- `codexd.py`：`_search_kb_submit_xy` 放宽键盘特征（补「空格/删除」），无特征时只要 `page=search` 或存在搜索栏即取 y>72% 屏高的「搜索/前往/发送」；同帧等待第 3 次仍无跳转且定位不到键盘键时本地 `key ENTER` 提交；补 `search_kb_escape miss` 诊断日志；零 token、回滚本轮 user 保持前缀奇偶；
+- 新增 `VoiceLiveSession.kt`：移植 a13n-go `VoiceSession` 的 AudioRecord(VOICE_COMMUNICATION, 20ms PCM16) + `AcousticEchoCanceler` + AudioTrack 低延迟播放队列 + Mic/Work 状态机；新增本地 VAD（RMS>520 连续 3 帧=60ms）检测开口插话 → 立即停播报 + 回调打断；
+- 新增 `VoiceLiveService.kt`：移植 `VoiceService` 的前台服务 + 持续通知（暂停/恢复、静音、结束）+ `FOREGROUND_SERVICE_TYPE_MICROPHONE`；插话时调 `AiConsoleClient.pauseToAsk()` 挂起当前任务并保留阶段上下文，识别 final 文本在悬浮窗内直接提交为新指令，实现「语音直接对话 + 中途打断插话」；
+- `PendingStickyBar.kt`：🎤 改为启动/停止连续语音对话，补 `showLiveVoice` / `submitLiveVoice` / `onVoiceLiveState`；`VoicePermissionActivity` 同步申请 POST_NOTIFICATIONS；`AndroidManifest.xml` 补 `FOREGROUND_SERVICE_MICROPHONE` 与 `VoiceLiveService` 注册；
+- 版本号 8.61-voice-live-bargein / versionCode 387，`tools/verify_redline.py` 补 v8.61 断言，README 徽章同步。
+
+**验证**：红线门禁 ALL PASS；离线回放反馈包 21:42 小说完整键盘帧返回 `(935, 2113)`，22:08 无键盘特征但有底部搜索帧也返回 `(935, 2113)`，无底部搜索帧返回 `None` 且 `page=search` 触发 ENTER 兜底；首次 Kotlin 编译因 `LinkedBlockingQueue`/`Bundle` import 缺失失败，补齐后 `assembleRelease --offline` 成功；versionCode 387、签名 `d1bb29c2`（可直接覆盖安装），整包 MD5 `4affb57cdd4922edc690a00edf00be6e`，包内 `codexd.py` MD5 `b26f98c82e7e8013dbd17f409e393681` 与源码逐字节一致；旧 v8.60 APK 已归档。
+
 ## 2026-12-31 21:45 · v8.60-ui-layout-kbfix（指示器/询问窗尺寸位置核实修正 + 搜索键盘提交补救）
 
 **依据**（用户 21:44 反馈「连续等待6次还是同一帧？在等什么？另外两个美化做的不错，只是尺寸和位置似乎有问题，你核实一下」+ `@FILE_1798724571903.json`，版本 8.59/385）：

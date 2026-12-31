@@ -5026,8 +5026,17 @@ def _search_kb_submit_xy(frame):
     txt = str(frame or "")
     hm = re.search(r"屏幕尺寸\s*(\d+)\s*[x×]\s*(\d+)", txt)
     sh = int(hm.group(2)) if hm else 0
-    if not any(k in txt for k in ("换行", "符号", "中 @", "英 @")):
+    # v8.61: 反馈包 22:08「随便搜首歌」证明 v8.60 强依赖「换行/符号/中/英」
+    # 键盘特征词过窄——输入「晴天」后点顶部 N7 仍停在 23 行建议页+键盘，
+    # 但键盘 OCR 未产出这四个特征词，_search_kb_submit_xy 返回 None，
+    # 于是补救一次没做、一路 wait 到 6 次 passive_wait_stall。
+    # 放宽为：有键盘特征时仍取 >55% 屏高；无键盘特征但存在 page=search
+    # 或搜索栏「搜索 @x,y」时，取 >72% 屏高（远离顶部提交键 y≈164~189）。
+    kb = any(k in txt for k in ("换行", "符号", "中 @", "英 @", "空格", "删除"))
+    search_page = ("page=search" in txt or bool(re.search(r"搜索 @\d+,\d+", txt)))
+    if not kb and not search_page:
         return None
+    ymin = sh * (0.55 if kb else 0.72) if sh else 0
     best = None
     for ln in txt.splitlines():
         s = ln.strip()
@@ -5039,7 +5048,7 @@ def _search_kb_submit_xy(frame):
         t, x, y = m.group(1).strip(), int(m.group(2)), int(m.group(3))
         if t not in ("搜索", "前往", "发送"):
             continue
-        if sh and y < sh * 0.60:
+        if y < ymin:
             continue
         if best is None or y > best[2]:
             best = (x, y)
@@ -12442,19 +12451,31 @@ class Runner:
                         and _kb_escape_sig[0] != _psig
                         and not _batch_hit and not job["stop"].is_set()):
                     _kbxy = _search_kb_submit_xy(screen)
-                    if _kbxy:
+                    # v8.61: 22:08「随便搜首歌」实证——点顶部 N7 后停在 23 行建议页
+                    # +键盘，键盘 OCR 未产出「换行/符号/中/英」特征词，v8.60 定位
+                    # 返回 None 导致补救一次没做。第 3 次同帧仍无跳转时本地按
+                    # ENTER 提交，避免在建议页空转到 6 次硬止损。
+                    _scr = str(screen or "")
+                    _has_search = ("page=search" in _scr or bool(re.search(r"搜索 @\d+,\d+", _scr)))
+                    _enter_fb = (not _kbxy and _passive_same_sig[1] >= 3 and _has_search)
+                    if _kbxy or _enter_fb:
                         _kb_escape_sig[0] = _psig
+                        _kb_kind = "tap" if _kbxy else "enter"
+                        _kb_act, _kb_arg = (("tap", "%d %d" % _kbxy) if _kbxy
+                                            else ("key", "ENTER"))
                         if agent_messages and agent_messages[-1].get("role") == "user":
                             agent_messages.pop()
-                        emit_vstep("local-escape", "%d %d" % _kbxy, True,
-                                   "同帧等待无进展，本地点键盘搜索键提交（零 token）")
+                        emit_vstep("local-escape", _kb_arg, True,
+                                   "同帧等待无进展，本地%s提交（零 token）" % (
+                                       "点键盘搜索键" if _kbxy else "按 ENTER"))
                         history_lines.append(
-                            "   -> 【本地换路·未耗token】连续等待无进展且输入法键盘仍在，"
-                            "已本地点击键盘「搜索」键提交；请基于新屏继续。")
-                        log("search_kb_escape step=%d xy=%d,%d sig=%s" % (
-                            step_no, _kbxy[0], _kbxy[1], _psig[:8]))
+                            "   -> 【本地换路·未耗token】连续等待无进展且搜索建议页未跳转，"
+                            "已本地%s提交；请基于新屏继续。" % (
+                                "点击键盘「搜索」键" if _kbxy else "按 ENTER"))
+                        log("search_kb_escape step=%d kind=%s xy=%s sig=%s lines=%d" % (
+                            step_no, _kb_kind, _kb_arg, _psig[:8], len(_scr.splitlines())))
                         try:
-                            wait_result(device_submit("tap", "%d %d" % _kbxy))
+                            wait_result(device_submit(_kb_act, _kb_arg))
                             time.sleep(0.6)
                             _kf = observe()
                             if _kf:
@@ -12464,6 +12485,10 @@ class Runner:
                         _local_passive[0] = 0
                         _passive_same_sig[1] = 0
                         continue
+                    log("search_kb_escape miss step=%d sig=%s kb=%s search=%s lines=%d" % (
+                        step_no, _psig[:8],
+                        int(any(k in _scr for k in ("换行", "符号", "中 @", "英 @"))),
+                        int(_has_search), len(_scr.splitlines())))
                 if _passive_same_sig[1] >= 6 and not job["stop"].is_set():
                     emit_vstep("policy-stop", "passive_wait_stall", False,
                                "同帧连续等待/读取 6 次无进展，本地硬止损")
