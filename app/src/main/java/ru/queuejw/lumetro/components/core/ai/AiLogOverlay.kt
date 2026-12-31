@@ -1,6 +1,8 @@
 package ru.queuejw.lumetro.components.core.ai
 
 import android.accessibilityservice.AccessibilityService
+import android.animation.ValueAnimator
+import android.view.animation.DecelerateInterpolator
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -64,6 +66,10 @@ class AiLogOverlay(private val service: AccessibilityService) {
     private var statusView: TextView? = null
     private var bodyView: TextView? = null
     private var scrollerView: ScrollView? = null
+    // v8.59: 底部任务指示器美化——呼吸脉冲点 + 入场/状态动画（纯本地视图，零 token）
+    private var pulseDot: View? = null
+    private var pulseAnim: ValueAnimator? = null
+    private var pulseColor = 0xFFFF7CFC00.toInt()
 
     /** v6.6.1: 上一帧的运行态，用于识别"刚结束"的边沿，空闲重复通知不再误弹完成态。 */
     private var wasRunning = false
@@ -244,11 +250,24 @@ class AiLogOverlay(private val service: AccessibilityService) {
         } else if (recent.isNotBlank()) recent else "等待日志…"
         scrollerView?.post { scrollerView?.fullScroll(View.FOCUS_DOWN) }
 
+        // v8.59: 状态色驱动呼吸点（暂停琥珀 / 等待薄荷 / 失败珊瑚 / 运行荧光绿）
+        pulseColor = when {
+            pendingPrompt.isNotBlank() && AiConsoleClient.isPaused() -> 0xFFFF9EF01A.toInt()
+            pendingPrompt.isNotBlank() -> 0xFFFF6EE7B7.toInt()
+            finishing && finishFailed -> 0xFFFF6B6B.toInt()
+            else -> 0xFFFF7CFC00.toInt()
+        }
+        applyPulseColor()
         val lp = buildParams()
         params = lp
         if (c.parent == null) {
             try {
+                c.alpha = 0.45f
+                c.translationY = dp(10).toFloat()
                 wm.addView(c, lp)
+                c.animate().alpha(1f).translationY(0f)
+                    .setDuration(220).setInterpolator(DecelerateInterpolator()).start()
+                startPulse()
                 ExternalLogger.log(TAG, "addView OK h=${lp.height} y=${lp.y} gravity=${lp.gravity} w=${lp.width}", force = true)
             } catch (e: Exception) {
                 ExternalLogger.log(TAG, "addView FAILED: ${e.message}")
@@ -256,10 +275,44 @@ class AiLogOverlay(private val service: AccessibilityService) {
         } else {
             try {
                 wm.updateViewLayout(c, lp)
+                startPulse()
             } catch (e: Exception) {
                 ExternalLogger.log(TAG, "updateViewLayout FAILED: ${e.message}")
             }
         }
+    }
+
+    /** 呼吸脉冲动画：运行中/暂停态持续，完成态收起后停止，不占用额外资源。 */
+    private fun startPulse() {
+        val dot = pulseDot ?: return
+        if (pulseAnim?.isRunning == true) return
+        val paused = AiConsoleClient.isPaused()
+        val anim = ValueAnimator.ofFloat(0.35f, 1f, 0.35f).apply {
+            duration = if (paused) 1600L else 1100L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { v ->
+                val a = v.animatedValue as Float
+                dot.alpha = a
+                dot.scaleX = 0.84f + 0.32f * a
+                dot.scaleY = 0.84f + 0.32f * a
+            }
+        }
+        pulseAnim = anim
+        anim.start()
+    }
+
+    private fun stopPulse() {
+        pulseAnim?.cancel()
+        pulseAnim = null
+        pulseDot?.alpha = 1f
+        pulseDot?.scaleX = 1f
+        pulseDot?.scaleY = 1f
+    }
+
+    private fun applyPulseColor() {
+        (pulseDot?.background as? GradientDrawable)?.setColor(pulseColor)
+        (container?.background as? GradientDrawable)?.setStroke(dp(1), (pulseColor and 0x00FFFFFF) or 0x33000000)
     }
 
     private fun hide() {
@@ -268,7 +321,9 @@ class AiLogOverlay(private val service: AccessibilityService) {
         finishShown = false
         wasRunning = false
         pendingPrompt = ""
+        stopPulse()
         val c = container ?: return
+        c.animate().cancel()
         if (c.parent == null) return
         try {
             wm.removeViewImmediate(c)
@@ -279,11 +334,20 @@ class AiLogOverlay(private val service: AccessibilityService) {
     }
 
     private fun buildView(): LinearLayout {
+        // v8.59: 呼吸脉冲点——状态色由 show() 驱动，运行中/暂停态有生命感。
+        val dot = View(service).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(pulseColor)
+            }
+        }
+        pulseDot = dot
+
         // v162: 左侧状态——固定窄宽 + 垂直居中 + 最多 2 行，46dp 高度内不裁半行。
         val head = TextView(service).apply {
-            textSize = 11f
+            textSize = 11.5f
             setTextColor(Color.parseColor("#FF7CFC00"))
-            typeface = Typeface.MONOSPACE
+            typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER_VERTICAL
             maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -322,9 +386,17 @@ class AiLogOverlay(private val service: AccessibilityService) {
         // 复用工作台那一条的高度，垂直居中对齐，不再向上展开盖住半屏。
         return LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.parseColor("#F0101010"))
-            setPadding(dp(10), dp(3), dp(8), dp(3))
-            addView(head, LinearLayout.LayoutParams(dp(104), LinearLayout.LayoutParams.MATCH_PARENT).apply {
+            // v8.59: 圆角胶囊卡片 + 状态色描边，沿用原项目深色半透明风格
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor("#EE141618"))
+                setStroke(dp(1), (pulseColor and 0x00FFFFFF) or 0x33000000)
+            }
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            addView(dot, LinearLayout.LayoutParams(dp(7), dp(7)).apply {
+                rightMargin = dp(8)
+            })
+            addView(head, LinearLayout.LayoutParams(dp(96), LinearLayout.LayoutParams.MATCH_PARENT).apply {
                 rightMargin = dp(10)
             })
             // 分隔线：1dp 竖线
@@ -416,7 +488,7 @@ class AiLogOverlay(private val service: AccessibilityService) {
         // v161: flag 组合与工作台保持一致(NO_LIMITS + WATCH_OUTSIDE_TOUCH)，
         // 确保悬浮层与工作台那一条完全重合、贴底对齐。gravity=BOTTOM + y=0。
         val lp = WindowManager.LayoutParams(
-            dm.x,
+            dm.x - dp(16),
             heightPx,
             windowType,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -427,8 +499,8 @@ class AiLogOverlay(private val service: AccessibilityService) {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.START
-            x = 0
-            y = 0
+            x = dp(8)
+            y = -dp(4)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 title = "AI_LOG_OVERLAY"
             }

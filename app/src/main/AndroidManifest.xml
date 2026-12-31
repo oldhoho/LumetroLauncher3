@@ -3,6 +3,8 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- v8.59: 询问悬浮窗语音对话（系统 SpeechRecognizer 本地/在线识别，不上传自研后端） -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
@@ -321,6 +323,13 @@
             android:theme="@android:style/Theme.Material.Dialog"
             android:excludeFromRecents="true"
             android:exported="true" />
+
+        <!-- v8.59: 询问悬浮窗语音输入权限申请（透明瞬时Activity，不打断当前应用） -->
+        <activity
+            android:name=".components.core.ai.VoicePermissionActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:exported="false" />
 
         <!-- v6.59: 无障碍权限自愈——开机/更新/解锁后经 Shizuku 静默恢复授权并重绑服务 -->
         <receiver

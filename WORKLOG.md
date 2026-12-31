@@ -1,5 +1,21 @@
 # 工作日志
 
+## 2026-12-31 21:20 · v8.59-ui-anim-voice（底部任务指示器动画 + 询问悬浮窗美化与语音对话）
+
+**GitHub 备份**：用户 21:19 提供令牌，v8.52~v8.58 已打包提交 `4e175d1`（`v8.58-amap-zero-prescreen: 高德导航一步直达与提速、应用内 Key、暂停询问与安全加固`）并推送 `origin/main`（`9aa5689..4e175d1`）。令牌仅经环境变量传入 git，未落盘、未进日志；建议用户轮换该明文令牌。
+
+**依据**（用户 21:19 反馈「很好，感觉这一版已经可以用了。先推送到GitHub备份…然后进行下一阶段，美化底部任务指示器，最好增加动画效果。美化询问悬浮窗，最好和原项目一致支持语音对话」+ `@FILE_1798721599669.json`）：反馈包确认 v8.58 快路径生效——「导航到金乡县杜河村」`amap_navi_direct fastpath=1 steps=3`、12:47:13→12:47:18 约 5s、`hit=1 kind=navpoi`、`verdict active=1 mismatch=0`、`tok=0`；「导航到杜河村」首次因 `navfast` 判 `active=0` 回退编排并被用户点击指示器暂停，符合 v8.49 暂停询问语义。
+
+**改动**（纯原生 UI/语音，不动 `codexd.py`/五符号/两 HTML/AGENT_DECIDE_PROMPT，缓存前缀逐字节不变）：
+- `AiLogOverlay.kt` 底部任务指示器：圆角胶囊卡片（`GradientDrawable` cornerRadius 14dp + 状态色描边 + 左右 8dp/底部 4dp 悬浮边距）、入场淡入上滑动画（220ms）、呼吸脉冲点 `ValueAnimator`（运行 1.1s / 暂停 1.6s 周期，状态色：运行荧光绿 / 暂停琥珀 / 等待补充薄荷 / 失败珊瑚），hide 时停动画防泄漏；状态机与点击语义（暂停→询问→强停）完全不变；
+- `PendingStickyBar.kt` 询问悬浮窗：对齐原项目 `AiChatOverlay` 深色圆角卡片 + chip 操作按钮 + 胶囊输入框 + 240ms 入场动画，窗口左右留 12dp；新增 🎤 语音输入（`SpeechRecognizer` 系统识别，中文优先离线，partial 实时回填、final 自动发送，支持再点取消）与 🔊 朗读询问（本地 `TextToSpeech` + 复用 `TtsAudioFocus` 避让音乐/来电）；hide 时销毁识别器/TTS/动画；
+- `AndroidManifest.xml` 加 `RECORD_AUDIO` 权限与透明 `VoicePermissionActivity`；`VoicePermissionActivity.kt` 仅在用户主动点 🎤 时弹一次系统授权，回调 `PendingStickyBar.onVoicePermissionResult()` 后自动续跑识别，不改动启动/权限引导流程；
+- 版本号 8.59-ui-anim-voice / versionCode 385，`tools/verify_redline.py` 补 v8.59 断言，README 徽章同步。
+
+**验证**：红线门禁 ALL PASS；`assembleRelease --offline` BUILD SUCCESSFUL（首次编译报 `DecelerateInterpolator` 包路径错，已由 `android.animation` 修正为 `android.view.animation`）；versionCode 385；v2 签名 `d1bb29c2`（可直接覆盖安装）；整包 MD5 `e99e67208f095b9ebe27cf28b020c67b`。旧 v8.58 APK 已归档。
+
+**待实机验收**：触发中途询问看顶部询问窗圆角卡片/入场动画/🎤 与 🔊 按钮；点 🎤 首次会弹麦克风权限框，授权后说一句话应自动填入并发送；运行中底部指示器应有呼吸脉冲点，暂停时转琥珀慢闪、再点仍强制停止。
+
 ## 2026-12-31 19:58 · v8.58-amap-zero-prescreen（移除前置读屏门槛，高德直达零前置 OCR）
 
 **依据**（用户 20:00 反馈包 `@FILE_1798718437393.json`，版本 8.57）：「导航到商丘」成功（`hit=1 kind=navpoi`、`launch ok=1`、`verdict active=1 mismatch=0`、`tok=0`、`OcrCost mode=navfast cost=1428ms`），但快路径**未生效**，总耗时 17.4s（19:58:28.3→19:58:45.7），比 v8.56 更慢。逐段实证：

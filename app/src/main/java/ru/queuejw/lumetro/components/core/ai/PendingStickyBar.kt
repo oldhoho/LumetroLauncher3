@@ -1,25 +1,41 @@
 package ru.queuejw.lumetro.components.core.ai
 
+import android.Manifest
+import android.animation.ValueAnimator
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import ru.queuejw.lumetro.ai.AiConsoleClient
+import ru.queuejw.lumetro.ai.TtsAudioFocus
 import ru.queuejw.lumetro.components.freeform.util.ExternalLogger
+import java.util.Locale
 import kotlin.math.roundToInt
 
 // v8.41 P2-9: 收键盘节流，规避 Android 16 InputMethodManager.hideSoftInputFromWindow
@@ -32,11 +48,10 @@ private var lastHideImeMs = 0L
  * 交互要求（用户 v7.79 明确）：中途询问不跳转 AI 对话窗，直接在悬浮窗内回答，
  * 回答完立刻关闭悬浮窗，不破坏当前进程与前台应用。
  *
- * 窗口用 TYPE_APPLICATION_OVERLAY，在挂起时后添加，z-order 高于已打开的对话窗；
- * 贴底常驻不随 end 收起，直到用户在条内提交答案 / 新任务 start / 急停。
- * 提交答案后直接调 AiConsoleClient.sendTask(answer) 复用后端续跑链路
- * （_pending_resume_line 注入原目标 + 补充词），零跳转、不打断进程。
- * 纯本地、零 token、不触碰 system 前缀 / 五符号 / HTML / 缓存。
+ * v8.59: 与原项目 AiChatOverlay 视觉统一（深色圆角卡片 + chip 操作按钮 + 入场动画），
+ * 并补齐语音对话闭环：🎤 系统 SpeechRecognizer 识别后直接填入并发送，
+ * 🔊 本地 TTS 朗读询问文本（复用 TtsAudioFocus，音乐/来电时自动避让）。
+ * 纯本地零 token、不触碰 system 前缀 / 五符号 / HTML / 缓存。
  */
 object PendingStickyBar {
     private const val TAG = "PendingBar"
@@ -49,16 +64,23 @@ object PendingStickyBar {
     private var headView: TextView? = null
     private var questionView: TextView? = null
     private var editView: EditText? = null
+    private var micView: TextView? = null
+    private var speakView: TextView? = null
     private var appContext: Context? = null
     private var watch: Runnable? = null
-    // v8.27: 阶段常驻窗改挂顶部（状态栏下方），彻底绕开 vivo/Android 16 上
-    // TYPE_APPLICATION_OVERLAY 的 IME 可见区/insets 测算失效（v8.26 反馈包仍零条
-    // ime avoid 实证）。顶部与从底部弹出的软键盘天然不重叠；头部可拖动避开应用顶栏。
     private var lastQuestion = ""
+    private var lastQuestionText = ""
     private var dragStartX = 0
     private var dragStartY = 0
     private var touchStartX = 0f
     private var touchStartY = 0f
+
+    // v8.59 语音对话状态
+    private var speech: SpeechRecognizer? = null
+    private var recognizing = false
+    private var voicePulse: ValueAnimator? = null
+    private var pendingMicRetry = false
+    private var tts: TextToSpeech? = null
 
     /** 是否已挂上或已请求挂载（供 AiLogOverlay 让位，避免 post 时序竞争造成双条）。 */
     @JvmStatic
@@ -84,9 +106,13 @@ object PendingStickyBar {
     fun show(ctx: Context, question: String, mode: String = "slot") {
         requested = true
         barMode = if (mode == "followup") "followup" else if (mode == "pause") "pause" else "slot"
-        // v8.23: 原始文案统一交 attach 里 splitStage（此前 show 先剥掉「阶段 N」抬头，
-        // attach 再 splitStage 一次会把 barHead 清空，导致阶段抬头永远显示不出来）。
         main.post { attach(ctx.applicationContext, question) }
+    }
+
+    private fun accentColor(): Int = when (barMode) {
+        "pause" -> 0xFFFF9EF01A.toInt()
+        "followup" -> 0xFFFF6EE7B7.toInt()
+        else -> 0xFF9EFFB0.toInt()
     }
 
     private fun headText(): String =
@@ -95,9 +121,9 @@ object PendingStickyBar {
         else if (barMode == "followup") "✅ 已完成 · 下一步？" else "❓ 等你补充 · 直接在此回答"
 
     private fun hintText(): String = when (barMode) {
-        "pause" -> "输入补充指令继续，或再点活动指示器强制停止"
-        "followup" -> "阶段内继续下指令，或点结束"
-        else -> "输入关键词后发送"
+        "pause" -> "输入或说出新指令继续"
+        "followup" -> "输入或说出下一步指令"
+        else -> "输入或说出关键词"
     }
 
     @JvmStatic
@@ -105,10 +131,12 @@ object PendingStickyBar {
         requested = false
         main.post {
             cancelWatch()
+            stopVoiceRecognition()
+            releaseTts()
             val c = container ?: return@post
             val app = appContext ?: ctx ?: c.context.applicationContext
             val wm = app?.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
-            // 收键盘，避免 hide 后残留输入焦点。
+            c.animate().cancel()
             try {
                 val imm = app.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                 val token = editView?.windowToken ?: c.windowToken
@@ -130,7 +158,10 @@ object PendingStickyBar {
             headView = null
             questionView = null
             editView = null
+            micView = null
+            speakView = null
             lastQuestion = ""
+            lastQuestionText = ""
         }
     }
 
@@ -145,10 +176,10 @@ object PendingStickyBar {
         if (c != null && c.parent != null) {
             val fresh = question != lastQuestion
             lastQuestion = question
+            applyAccent(c)
             headView?.text = headText()
-            questionView?.text = question.take(110)
+            questionView?.text = question.take(110).also { lastQuestionText = it }
             editView?.hint = hintText()
-            // 只有新询问才对焦弹键盘；1s 看门狗的同问题重检不反复抢焦点。
             if (fresh) focusAndShowKeyboard(ctx, c)
             scheduleWatch(ctx)
             return
@@ -156,28 +187,59 @@ object PendingStickyBar {
         val root = buildView(ctx, question)
         val lp = buildParams(wm, ctx)
         try {
+            root.alpha = 0f
+            root.translationY = -dp(ctx, 16).toFloat()
             wm.addView(root, lp)
+            root.animate().alpha(1f).translationY(0f)
+                .setDuration(240).setInterpolator(DecelerateInterpolator()).start()
             appContext = ctx
             container = root
             lastQuestion = question
-            ExternalLogger.log(TAG, "addView OK pos=TOP x=${lp.x} y=${lp.y} mode=$barMode type=${lp.type} h=${lp.height} q=${question.take(60)}", force = true)
+            ExternalLogger.log(TAG, "addView OK pos=TOP x=${lp.x} y=${lp.y} mode=$barMode type=${lp.type} h=${lp.height} w=${lp.width} q=${question.take(60)}", force = true)
             focusAndShowKeyboard(ctx, root)
             scheduleWatch(ctx)
         } catch (e: Exception) {
-            // 顶层窗口权限不足等：回退给无障碍层 AiLogOverlay 常驻兜底。
             requested = false
             ExternalLogger.log(TAG, "addView FAILED: ${e.message} -> fallback AiLogOverlay", force = true)
             try { AiConsoleClient.notifyOverlayFallback() } catch (_: Throwable) {}
         }
     }
 
+    private fun applyAccent(c: LinearLayout) {
+        (c.background as? GradientDrawable)?.setStroke(dp(c.context, 1), accentColor())
+        (headView?.background as? GradientDrawable)?.setColor(
+            (accentColor() and 0x00FFFFFF) or 0x22000000)
+    }
+
+    /** 原项目 AiChatOverlay 风格 chip 按钮：深色圆角描边 + 强调色文字。 */
+    private fun chip(ctx: Context, label: String, fg: Int, minW: Int = 0): TextView =
+        TextView(ctx).apply {
+            text = label
+            textSize = 11.5f
+            setTextColor(fg)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(ctx, 9), dp(ctx, 6), dp(ctx, 9), dp(ctx, 6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(ctx, 10).toFloat()
+                setColor(Color.parseColor("#FF262A2E"))
+                setStroke(dp(ctx, 1), Color.parseColor("#FF454A50"))
+            }
+            if (minW > 0) minimumWidth = dp(ctx, minW)
+        }
+
     private fun buildView(ctx: Context, question: String): LinearLayout {
+        val accent = accentColor()
         val head = TextView(ctx).apply {
             text = headText()
             textSize = 12f
-            setTextColor(Color.parseColor(if (barMode == "followup") "#FF6EE7B7" else "#FF9EF01A"))
+            setTextColor(accent)
             typeface = Typeface.DEFAULT_BOLD
-            // v8.27: 顶部常驻条支持按住抬头拖动，避开应用顶栏/搜索框。
+            background = GradientDrawable().apply {
+                cornerRadius = dp(ctx, 8).toFloat()
+                setColor((accent and 0x00FFFFFF) or 0x22000000)
+            }
+            setPadding(dp(ctx, 8), dp(ctx, 3), dp(ctx, 8), dp(ctx, 3))
             setOnTouchListener { v, ev ->
                 val c = container ?: return@setOnTouchListener false
                 val app = appContext ?: v.context.applicationContext
@@ -208,8 +270,8 @@ object PendingStickyBar {
         }
         headView = head
         val q = TextView(ctx).apply {
-            text = question.take(110)
-            textSize = 11f
+            text = question.take(110).also { lastQuestionText = it }
+            textSize = 11.5f
             setTextColor(Color.parseColor("#FFE8E8E8"))
             maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -221,7 +283,12 @@ object PendingStickyBar {
             textSize = 13f
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#FF9A9A9A"))
-            background = null
+            background = GradientDrawable().apply {
+                cornerRadius = dp(ctx, 10).toFloat()
+                setColor(Color.parseColor("#FF22262A"))
+                setStroke(dp(ctx, 1), Color.parseColor("#FF3A4046"))
+            }
+            setPadding(dp(ctx, 10), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_SEND
             setOnEditorActionListener { v, actionId, _ ->
@@ -232,21 +299,24 @@ object PendingStickyBar {
             }
         }
         editView = edit
-        val send = Button(ctx).apply {
-            text = "发送"
-            textSize = 12f
-            setTextColor(Color.parseColor("#FF101010"))
-            setBackgroundColor(Color.parseColor("#FF9EF01A"))
-            minimumWidth = dp(ctx, 60)
+
+        // v8.59: 语音对话按钮——🎤 识别后直接发送，🔊 朗读当前询问文本
+        val mic = chip(ctx, "🎤 语音", accent, 58).apply {
+            setOnClickListener { startVoiceRecognition(ctx) }
+        }
+        micView = mic
+        val speak = chip(ctx, "🔊 朗读", Color.parseColor("#FFC8D4DC"), 58).apply {
+            setOnClickListener { speakQuestion(ctx) }
+        }
+        speakView = speak
+        val send = chip(ctx, "发送", Color.parseColor("#FF101010"), 56).apply {
+            (background as? GradientDrawable)?.apply {
+                setColor(accent)
+                setStroke(dp(ctx, 1), accent)
+            }
             setOnClickListener { submit(ctx, edit.text.toString()) }
         }
-        // v7.80: 明确结束按钮——点它即关闭持续会话，不跳窗、不打断进程。
-        val done = Button(ctx).apply {
-            text = "结束"
-            textSize = 12f
-            setTextColor(Color.parseColor("#FFE8E8E8"))
-            setBackgroundColor(Color.parseColor("#FF333333"))
-            minimumWidth = dp(ctx, 56)
+        val done = chip(ctx, "结束", Color.parseColor("#FFE8E8E8"), 52).apply {
             setOnClickListener {
                 ExternalLogger.log(TAG, "inline end button click", force = true)
                 hide(ctx)
@@ -257,39 +327,224 @@ object PendingStickyBar {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(edit, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(send, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(ctx, 32)).apply {
-                rightMargin = dp(ctx, 6)
+            addView(mic, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = dp(ctx, 6)
             })
-            addView(done, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(ctx, 32)))
+            addView(speak, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = dp(ctx, 5)
+            })
+            addView(send, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = dp(ctx, 5)
+            })
+            addView(done, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = dp(ctx, 5)
+            })
         }
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#F2121212"))
-            setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(ctx, 16).toFloat()
+                setColor(Color.parseColor("#F0181A1D"))
+                setStroke(dp(ctx, 1), accent)
+            }
+            setPadding(dp(ctx, 12), dp(ctx, 9), dp(ctx, 12), dp(ctx, 9))
             addView(head, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(q, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(ctx, 6)
+                topMargin = dp(ctx, 5)
+                bottomMargin = dp(ctx, 7)
             })
             addView(row, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         }
     }
 
+    // ============ v8.59 语音对话：系统 SpeechRecognizer + 本地 TTS ============
+
+    /** 透明权限申请页回调；授权成功后自动续跑被点开的语音识别。 */
+    @JvmStatic
+    fun onVoicePermissionResult(granted: Boolean) {
+        if (granted && pendingMicRetry) {
+            pendingMicRetry = false
+            appContext?.let { main.post { startVoiceRecognition(it) } }
+        } else {
+            pendingMicRetry = false
+            ExternalLogger.log(TAG, "record audio permission granted=$granted", force = true)
+            if (!granted) questionView?.text = "未授予麦克风权限，可直接打字输入"
+        }
+    }
+
+    private fun startVoiceRecognition(ctx: Context) {
+        if (recognizing) {
+            stopVoiceRecognition()
+            return
+        }
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingMicRetry = true
+            questionView?.text = "正在申请麦克风权限…"
+            try {
+                ctx.startActivity(Intent(ctx, VoicePermissionActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: Exception) {
+                pendingMicRetry = false
+                questionView?.text = "麦克风权限申请失败，可直接打字输入"
+                ExternalLogger.log(TAG, "voice permission activity FAILED: ${e.message}", force = true)
+            }
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
+            questionView?.text = "本机无系统语音识别服务，可直接打字输入"
+            ExternalLogger.log(TAG, "SpeechRecognizer unavailable", force = true)
+            return
+        }
+        stopVoiceRecognition()
+        val sr = try { SpeechRecognizer.createSpeechRecognizer(ctx) } catch (e: Exception) {
+            ExternalLogger.log(TAG, "createSpeechRecognizer FAILED: ${e.message}", force = true)
+            questionView?.text = "语音引擎初始化失败，可直接打字输入"
+            return
+        }
+        speech = sr
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                recognizing = true
+                startMicPulse()
+                micView?.text = "🎤 聆听中"
+                questionView?.text = "正在听，说完自动发送…"
+                ExternalLogger.log(TAG, "voice ready", force = true)
+            }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {
+                stopMicPulse()
+                micView?.text = "🎤 识别中"
+            }
+            override fun onPartialResults(partialResults: Bundle?) {
+                val txt = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull().orEmpty()
+                if (txt.isNotBlank()) editView?.setText(txt)
+            }
+            override fun onResults(results: Bundle?) {
+                val txt = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull().orEmpty()
+                stopVoiceRecognition()
+                if (txt.isNotBlank()) {
+                    ExternalLogger.log(TAG, "voice result len=${txt.length}", force = true)
+                    editView?.setText(txt)
+                    submit(ctx, txt)
+                } else {
+                    questionView?.text = lastQuestionText
+                }
+            }
+            override fun onError(error: Int) {
+                stopVoiceRecognition()
+                ExternalLogger.log(TAG, "voice error=$error", force = true)
+                questionView?.text = "语音识别未完成（$error），可直接打字输入"
+            }
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+        try {
+            sr.startListening(intent)
+            ExternalLogger.log(TAG, "voice startListening", force = true)
+        } catch (e: Exception) {
+            stopVoiceRecognition()
+            ExternalLogger.log(TAG, "startListening FAILED: ${e.message}", force = true)
+            questionView?.text = "语音启动失败，可直接打字输入"
+        }
+    }
+
+    private fun stopVoiceRecognition() {
+        recognizing = false
+        stopMicPulse()
+        micView?.text = "🎤 语音"
+        try { speech?.stopListening() } catch (_: Throwable) {}
+        try { speech?.destroy() } catch (_: Throwable) {}
+        speech = null
+    }
+
+    private fun startMicPulse() {
+        stopMicPulse()
+        val v = micView ?: return
+        val a = ValueAnimator.ofFloat(1f, 1.10f, 1f).apply {
+            duration = 900L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { x ->
+                val s = x.animatedValue as Float
+                v.scaleX = s
+                v.scaleY = s
+            }
+        }
+        voicePulse = a
+        a.start()
+    }
+
+    private fun stopMicPulse() {
+        voicePulse?.cancel()
+        voicePulse = null
+        micView?.scaleX = 1f
+        micView?.scaleY = 1f
+    }
+
+    private fun speakQuestion(ctx: Context) {
+        val raw = questionView?.text?.toString()?.trim().orEmpty()
+        if (raw.isBlank()) return
+        val plain = raw.replace(Regex("[\\[\\]()*#`|]"), "").take(180)
+        if (tts == null) {
+            tts = TextToSpeech(ctx.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    tts?.setLanguage(Locale.CHINESE)
+                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {}
+                        override fun onDone(utteranceId: String?) { TtsAudioFocus.abandon(PendingStickyBar) }
+                        override fun onError(utteranceId: String?) { TtsAudioFocus.abandon(PendingStickyBar) }
+                    })
+                    main.post { doSpeak(plain) }
+                } else {
+                    ExternalLogger.log(TAG, "TTS init failed status=$status", force = true)
+                }
+            }
+        } else doSpeak(plain)
+    }
+
+    private fun doSpeak(text: String) {
+        val engine = tts ?: return
+        val ctx = appContext ?: return
+        if (!TtsAudioFocus.request(ctx, PendingStickyBar) { engine.stop() }) return
+        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "pending_ask")
+        ExternalLogger.log(TAG, "TTS speak len=${text.length}", force = true)
+    }
+
+    private fun releaseTts() {
+        if (TtsAudioFocus.isHeldBy(PendingStickyBar)) TtsAudioFocus.abandon(PendingStickyBar)
+        try { tts?.stop() } catch (_: Throwable) {}
+    }
+
     /** 在悬浮窗内直接提交回答：立即关窗、清挂起、复用后端续跑，不跳转 AI 窗、不打断进程。 */
     private fun submit(ctx: Context, raw: String) {
         val ans = raw.trim()
         if (ans.isBlank()) return
-        // v7.80: 上一条 job 仍在运行时不吞输入——保留问答条与输入内容，提示稍候再发。
         if (!AiConsoleClient.canSubmit()) {
             ExternalLogger.log(TAG, "submit deferred: previous job still running", force = true)
             questionView?.text = "上一条仍在执行，请稍候再发「${ans.take(40)}」"
             return
         }
         ExternalLogger.log(TAG, "inline answer submit len=${ans.length} mode=$barMode q=${ans.take(40)}", force = true)
-        // 立刻收键盘、关闭悬浮窗，避免任何 Activity/窗口重建。
         try {
             val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             editView?.let { imm?.hideSoftInputFromWindow(it.windowToken, 0) }
@@ -300,7 +555,6 @@ object PendingStickyBar {
             AiConsoleClient.sendTask(ans, false) { ok, msg ->
                 ExternalLogger.log(TAG, "resume sendTask ok=$ok msg=${msg.take(80)}", force = true)
                 if (!ok) {
-                    // 后端未接受（重复提交/连接异常等）：恢复挂起态并重挂问答条，不吞用户指令。
                     try { AiConsoleClient.restorePendingForRetry("发送未成功：$msg（请重试）", barMode) }
                     catch (_: Throwable) {}
                 }
@@ -325,11 +579,8 @@ object PendingStickyBar {
         } else {
             WindowManager.LayoutParams.TYPE_PHONE
         }
-        // v8.27: 阶段常驻窗置顶（状态栏下方），软键盘从底部弹出不遮挡；
-        // 不设 FLAG_NOT_FOCUSABLE：输入框需获取焦点以唤起输入法；
-        // NOT_TOUCH_MODAL 保证条外触摸仍穿透给下层应用。
         return WindowManager.LayoutParams(
-            dm.x,
+            dm.x - dp(ctx, 24),
             dp(ctx, 104),
             type,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -337,8 +588,8 @@ object PendingStickyBar {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 0
-            y = statusTop
+            x = dp(ctx, 12)
+            y = statusTop + dp(ctx, 6)
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) title = "LUMETRO_PENDING_STICKY"
         }
@@ -364,9 +615,7 @@ object PendingStickyBar {
         val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
         val ok = imm.showSoftInput(edit, 0)
         ExternalLogger.log(TAG, "keyboard show ok=$ok focus=${edit.hasFocus()} token=${edit.windowToken != null}", force = true)
-        if (!ok) {
-            imm.showSoftInput(edit, InputMethodManager.SHOW_FORCED)
-        }
+        if (!ok) imm.showSoftInput(edit, InputMethodManager.SHOW_FORCED)
     }
 
     private fun dp(ctx: Context, v: Int): Int =
@@ -388,6 +637,7 @@ object PendingStickyBar {
                     } else {
                         barMode = AiConsoleClient.pendingMode()
                         headView?.text = headText()
+                        container?.let { applyAccent(it) }
                     }
                 } catch (e: Exception) {
                     ExternalLogger.log(TAG, "watchdog error: ${e.message}", force = true)
