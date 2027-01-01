@@ -37,6 +37,8 @@ import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import ru.queuejw.lumetro.components.core.ai.KeyboardVoiceBubble
+import ru.queuejw.lumetro.components.core.ai.PendingStickyBar
 import ru.queuejw.lumetro.components.freeform.WorkbenchManager
 import ru.queuejw.lumetro.components.freeform.WorkbenchSettingsActivity
 import ru.queuejw.lumetro.components.freeform.util.ExternalLogger
@@ -219,6 +221,7 @@ class NativeAiChatWindow(
     private lateinit var chatList: LinearLayout
     private lateinit var chatScroll: ScrollView
     private lateinit var inputBox: EditText
+    private var inputBoxContainer: LinearLayout? = null
     private lateinit var sendBtn: TextView
     private lateinit var stopBtn: TextView
     private lateinit var thinkBtn: TextView
@@ -682,6 +685,7 @@ class NativeAiChatWindow(
                 setStroke(dp(1), color(C_BORDER))
             }
         }
+        inputBoxContainer = box
 
         inputBox = EditText(ctx).apply {
             hint = "发消息…"
@@ -735,8 +739,31 @@ class NativeAiChatWindow(
         }
         thinkBtn = toggle("深度思考").apply { setOnClickListener { toggleQuick("think") } }
         searchBtn = toggle("联网搜索").apply { setOnClickListener { toggleQuick("search") } }
+        // v8.62: Live 语音对话入口（原项目 Mobile 页 Start Live Mobile 等价），
+        // 开启后麦克风常开、说话即执行、AI 回复自动朗读、随时开口插话打断。
+        val voiceBtn = toggle("🎤 语音").apply {
+            setOnClickListener {
+                ru.queuejw.lumetro.components.core.ai.PendingStickyBar.toggleVoiceLive(ctx)
+                post {
+                    text = if (ru.queuejw.lumetro.components.core.ai.VoiceLiveService.isActive)
+                        "🎧 对话中" else "🎤 语音"
+                }
+            }
+        }
+        // v8.63/v8.64: 一键语音自检（引擎包名 + 离线/在线真实试识别，结论落盘 + Toast）
+        // v8.64 加描边底色，避免被当成普通文字链接而找不到入口
+        val selfTestBtn = toggle("🔍 自检").apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor(Color.parseColor("#243A4046"))
+                setStroke(dp(1), Color.parseColor("#77C8D4DC"))
+            }
+            setOnClickListener { ru.queuejw.lumetro.components.core.ai.VoiceSelfTest.run(ctx) }
+        }
         row.addView(thinkBtn)
         row.addView(searchBtn)
+        row.addView(voiceBtn)
+        row.addView(selfTestBtn)
 
         runMeter = TextView(ctx).apply {
             textSize = 10f
@@ -978,6 +1005,20 @@ class NativeAiChatWindow(
     // ------------------------------------------------------------------
     // 交互
     // ------------------------------------------------------------------
+    /** v8.67: AI 对话窗作为键盘语音大图标的输入宿主。 */
+    private val aiVoiceHost = object : KeyboardVoiceBubble.VoiceHost {
+        override fun currentText(): String =
+            if (::inputBox.isInitialized) inputBox.text?.toString().orEmpty() else ""
+
+        override fun submit(text: String) {
+            if (!::inputBox.isInitialized) return
+            val t = text.trim()
+            if (t.isEmpty()) return
+            if (inputBox.text?.toString()?.trim() != t) inputBox.setText(t)
+            submit()
+        }
+    }
+
     private fun submit() {
         val text = inputBox.text?.toString()?.trim().orEmpty()
         if (text.isEmpty()) return
@@ -1534,6 +1575,10 @@ class NativeAiChatWindow(
         windowManager = null
         keyboardOpen = false
         appliedImeHeight = 0
+        if (!PendingStickyBar.isShown()) {
+            KeyboardVoiceBubble.hide()
+            KeyboardVoiceBubble.setHost(null)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1594,6 +1639,20 @@ class NativeAiChatWindow(
         runCatching {
             ExternalLogger.log("NativeAI", "键盘 open=$open ime=${ime}px top=${windowTop} " +
                 "frameBottom=${frame.bottom} screenH=${screenH} → lp.height=${targetH}px")
+        }
+        // v8.67: AI 对话窗键盘弹出时也显示语音输入大图标，收起即隐藏；
+        // 询问窗显示时让位给询问窗宿主，避免重复挂载或打断录音态。
+        if (!PendingStickyBar.isShown()) {
+            if (open) {
+                val rowDp = ((inputBoxContainer?.height ?: 0) / ctx.resources.displayMetrics.density)
+                    .roundToInt().coerceIn(70, 160)
+                KeyboardVoiceBubble.setMode(KeyboardVoiceBubble.MODE_AI, rowDp)
+                KeyboardVoiceBubble.setHost(aiVoiceHost)
+                KeyboardVoiceBubble.show(ctx)
+            } else {
+                KeyboardVoiceBubble.hide()
+                KeyboardVoiceBubble.setHost(null)
+            }
         }
         chatScroll.post { chatScroll.fullScroll(View.FOCUS_DOWN) }
     }

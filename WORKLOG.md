@@ -1,5 +1,99 @@
 # 工作日志
 
+## 2027-01-01 09:18 · v8.67-ime-voice-two-stage（两段式结束即发 + 询问窗精简 + AI 窗键盘联动）
+
+**依据**（用户 09:17「移除询问悬浮窗的语音、自检按钮，将输入栏另起一行。中央大按钮改为两段式，一段点击语音输入，二段点击键盘区域结束语音并直接发送。还有，在 AI 窗键盘弹出时也显示语音输入大图标按钮，同样随键盘收起隐藏」）：
+
+**改动**（五符号 / 两 HTML / `codexd.py` 逐字节不变，缓存红线 ALL PASS）：
+- `PendingStickyBar.kt`：移除询问窗 🎤 语音、🔍 自检 chip；输入栏 `edit` 独立成行 `MATCH_PARENT`，🔊 朗读 / 发送 / 结束按钮另起一行右对齐；新增 `stickyVoiceHost()` 作为大图标输入宿主；`attach()` 时设置 `MODE_STICKY` + host，`hide()` 时清空；
+- `KeyboardVoiceBubble.kt`：三段改两段——第 1 点短点击快捷栏「语音输入」，第 2 点轻触键盘区域结束语音、650ms + 900ms 两次轮询回填，非空直接 `submitText()` 发送（`voice auto-send`）；图标 `🎤 点我说话` → `🔴 结束并发送`；新增 `VoiceHost` 接口（`currentText` / `submit`）与 `MODE_STICKY` / `MODE_AI` + 额外上移偏移，AI 窗场景下移开输入行不遮挡输入框；`show()` 已挂载时不重置 stage，避免重复调用打断录音态；
+- `NativeAiChatWindow.kt`：新增 `aiVoiceHost` 与 `inputBoxContainer`；`applyImeLayout()` 键盘 `open` 变化时，询问窗未显示则 `MODE_AI` 挂载大图标，收起则隐藏并清 host；`removeStandaloneWindow()` 补兜底隐藏；
+- 版本号 8.67-ime-voice-two-stage / versionCode 393，`tools/verify_redline.py` 断言同步（v8.63 自检断言去掉 pb 限制，v8.67 新增落点断言），README 徽章同步。
+
+## 2027-01-01 08:52 · v8.66-ime-shortcut-voice（快捷栏「语音输入」按钮三段式交互）
+
+**依据**（用户 08:51 纠正：「刚才我说错了，不是 0 键，这样吧，我在输入法快捷栏添加了『语音输入』快捷按钮，你直接将焦点对准它就行，输入完成后再次点击整个键盘区域就是结束语音输入」，附两张真机截图：图 1 快捷栏 `🎤 语音输入` chip，图 2 录音态「轻触编辑 + 绿色波形点阵」）：
+
+**改动**（仅 `KeyboardVoiceBubble.kt` + 版本号 + 门禁断言，五符号 / 两 HTML / `codexd.py` 逐字节不变）：
+- 移除 v8.65 的「长按 0 键 / ACTION_LONG_CLICK / 1000ms 长按手势」路径；
+- `findVoiceShortcut()` 在 `TYPE_INPUT_METHOD` 窗口内优先定位 text/desc 含「语音输入」且位于键盘最上方的快捷栏 chip（排除底部 0 键麦克风图标），用 90ms 真实触摸短点击触发，失败回退 `ACTION_CLICK`；
+- 第 2 次点击 `finishVoiceByTapKeyboard()`：优先找「轻触编辑 / 点击结束 / 停止语音」节点，否则轻触键盘主体上部 45% 区域，结束语音输入；650ms + 900ms 两次轮询输入框回填，非空则进入发送态；
+- 第 3 次点击提交 `PendingStickyBar.submitCurrent()`；图标状态 `🎤 点我说话` → `🔴 点我结束` → `➤ 发送`，描边同步换色；
+- 快捷栏未找到 / 回填为空时按 reason 转储键盘前 45 个节点到 `[KeyboardVoice]`，便于下一轮按真实节点定型；
+- 版本号 8.66-ime-shortcut-voice / versionCode 392，`tools/verify_redline.py` 断言同步，README 徽章同步。
+
+## 2027-01-01 08:45 · v8.65-ime-voice-bubble（借微信键盘语音输入的大图标验证包）
+
+**依据**（用户 08:38「等一下，我有个想法」：询问窗弹出时键盘已弹起，微信键盘支持长按语音输入，做一个大图标，点 1 长按键盘「0」、点 2 发送；询问放哪里合适；用户选择「先出微信键盘验证包」）：
+
+**前提确认**：`PendingStickyBar.focusAndShowKeyboard()`（`:687-707`）在 `addView` 后 0/320/700ms 三次 `requestFocus + showSoftInput`，反馈包每次均有 `窗口: INPUT_METHOD`。设备自检 `CONCLUSION available=false engines=[]` 证实 vivo V2352A / Android 16 无系统 `ACTION_RECOGNIZE_SPEECH` 服务，因此借微信键盘 ASR 是零密钥、零额外费用、零 APK 体积增长、不碰缓存红线的最优路径。
+
+**位置选择**：询问窗顶部 `pos=TOP x=40 y=147`，键盘在底部，中间空间宽裕。大图标锚定在**键盘顶边正上方居中**（84dp 圆形，`TYPE_APPLICATION_OVERLAY` + `FLAG_NOT_FOCUSABLE`），通过无障碍 `TYPE_INPUT_METHOD` 窗口 bounds 精确定位并 400ms 跟随；键盘未弹起时留驻轮询最多 10s 后隐藏，绝不遮挡键盘按键或顶部询问窗。不做「输入法底部工作台上沿」方案，避免压住微信键盘工具栏并随工具栏错位。
+
+**改动**（五符号 / 两 HTML / `codexd.py` 逐字节不变，缓存红线 ALL PASS）：
+- 新增 `KeyboardVoiceBubble.kt`：两阶段交互——第 1 次点击在 INPUT_METHOD 窗口找「0」键（优先匹配语音/麦克风描述），节点支持 `ACTION_LONG_CLICK` 则直调，否则用 `SidebarAccessibilityService.dispatchGesture` 下发 1000ms 长按手势（无障碍服务已声明 `canPerformGestures=true`）；第 2 次点击读 `PendingStickyBar.currentInputText()` 非空则 `submitCurrent()` 发送，空则转储节点并提示；全量 dump 键盘前 45 个可见节点（text/desc/bounds/longClickable/actions）到 `[KeyboardVoice]` 日志；
+- `PendingStickyBar.kt`：新增 `currentInputText()` / `submitCurrent()`，`attach()` 后挂大图标、`hide()` 时移除；
+- `SidebarAccessibilityService.kt`：暴露 `active()` 供桥接读取无障碍窗口与下发手势；
+- `WebConsoleActivity.java`：反馈包白名单补 `[KeyboardVoice]`，节点转储可直接进入反馈包；
+- 版本号 8.65-ime-voice-bubble / versionCode 391，`tools/verify_redline.py` 补 v8.65 断言，README 徽章同步；
+- 上一轮被打断的云端 ASR 半成品已全部回退（未出包），本包仅含微信键盘验证路径。
+
+## 2027-01-01 08:15 · v8.64-voice-selftest-command（自检口令 + 反馈包日志白名单 + 总超时兜底）
+
+**依据**（用户 08:08「似乎自检没作用」+ `@FILE_1798762093959.json`，版本 8.63/389，vivo V2352A / Android 16）：
+
+**根因三重叠加**（反馈包实证）：
+1. `VoiceSelfTest` **0 命中**，但 08:03:36 输入框诊断出现 `text=<自检>` → 用户是直接在输入框打字「自检」，而不是点「🔍 自检」按钮；v8.63 没有文本口令入口，输入既不触发自检也未作为任务提交（会话轮次仅 08:07:25「打开b站」）。
+2. `WebConsoleActivity.java:4546-4559` 反馈包 `lumetro_debug.log` 白名单不含 `[VoiceSelfTest]` / `[VoiceLive]` / `[VoiceLiveSvc]` → 即使自检跑过，结论也进不了反馈包，形成诊断盲区。
+3. `VoiceSelfTest.probe()` 原先只在 `onReadyForSpeech` 后启动 9s 超时；部分 ROM 引擎缺失/服务忙时该回调永不到达，自检会永久挂起且 `running=true` 卡死后续点击。
+
+**改动**（五符号 / 两 HTML / `codexd.py` 逐字节不变，缓存红线 ALL PASS）：
+- `AiConsoleClient.sendTask()`：无附件且文本命中「自检 / 语音自检 / 语音检测 / 检查语音 / 测试语音 / 测试语音识别 / 语音测试 / selftest / /selftest」时，本地直接 `VoiceSelfTest.run(appContext)`，打 `chat command trigger` 日志并在 UI 回显，**零 token、不进 AI 流程**；
+- `WebConsoleActivity.java`：反馈包诊断日志白名单补 `[VoiceSelfTest]`、`[VoiceLive]`、`[VoiceLiveSvc]`、`[PendingBar]`，自检 `CONCLUSION` 可直达反馈包；
+- `VoiceSelfTest.probe()`：超时改为从 `startListening()` 起算（9s+1.5s），彻底避免 `onReadyForSpeech` 不回调导致的挂起；
+- `NativeAiChatWindow.kt`：「🔍 自检」按钮加描边底色，从普通文字链接改为明显可点击 chip；
+- 版本号 8.64-voice-selftest-command / versionCode 390，`tools/verify_redline.py` 补 v8.64 断言，README 徽章同步。
+
+## 2027-01-01 08:00 · v8.63-voice-selftest（一键语音自检 + 离线失败自动回退在线）
+
+**依据**（用户 07:53「语音靠什么解析」→「怎么确定系统 SpeechRecognizer 可用」→「加吧，一键语音自检直接出 v8.63 包」）：
+
+**核心事实**：Lumetro 不自研 ASR，语音识别完全依赖 Android 系统 `SpeechRecognizer`；`isRecognitionAvailable()` 只证明系统声明了识别服务，不等于真能识别。此前 v8.61/v8.62 两份反馈包 `VoiceLive` 0 命中，缺少真机结论，因此提供可一键验证的自检入口，并把「离线模型缺失」的已知风险在产品内兜底。
+
+**改动**（五符号 / 两 HTML / `AGENT_DECIDE_PROMPT` 逐字节不变，缓存红线 ALL PASS）：
+- 新增 `VoiceSelfTest.kt`：①`queryIntentServices(ACTION_RECOGNIZE_SPEECH)` 枚举真实引擎包名；②`EXTRA_PREFER_OFFLINE=true` 真实 `startListening()` 一次（9s 超时兜底）；③离线失败自动回退 `EXTRA_PREFER_OFFLINE=false` 再试一次；④`VoiceSelfTest CONCLUSION` 强制落盘（available / engines / offline / online / verdict），同时 Toast + 询问窗文本回显，零 token；
+- `VoiceLiveSession.kt`：新增 `preferOffline` 门控，遇 `ERROR_NETWORK(2)` / `ERROR_SERVER(4)` / `ERROR_SERVER_DISCONNECTED(11)` / `ERROR_LANGUAGE_NOT_SUPPORTED(12)` / `ERROR_LANGUAGE_UNAVAILABLE(13)` 时自动切在线识别并打 `offline -> online fallback`，识别成功重置；避免 vivo 等无离线模型机型死循环；
+- 入口三处：AI 对话窗输入行「🔍 自检」、询问悬浮窗「🔍 自检」chip、常驻任务通知「🔍 语音自检」动作；权限未授予时拉起 `VoicePermissionActivity` 并带 `auto_start_selftest` 自动续跑；
+- `PendingStickyBar.showNoticeText()` 仅回显文本，不污染 `voiceLive` 会话状态；`TaskProgressNotice.action()` 改用 `act.hashCode()` 避免多动作 PendingIntent 冲突；
+- 版本号 8.63-voice-selftest / versionCode 389，`tools/verify_redline.py` 补 v8.63 断言，README 徽章同步。
+
+## 2026-12-31 23:30 · v8.62-voice-live-loop（语音闭环实装：双阶段单麦 + 回复朗读 + 常驻入口）
+
+**依据**（用户 23:23 反馈「语音没实装？原项目怎么做的？我们能不能移植？」+ `@FILE_1798730449103.json`，版本 8.61/387）：
+
+**一、为什么看起来「没实装」——反馈包与源码双证**：
+- `FILE_1798730449103.json` 全文检索：`VoiceLive` / `VoiceLiveSvc` / `voice live start` / `TTS` / `麦克风` / `朗读` / `VAD` / `barge-in` 均 **0 命中**；`PendingBar` 仅 5 条 `addView OK` / `removeView OK`（均为 `mode=followup`），`inline answer submit` 0 条 → v8.61 运行期**从未启动过一次语音会话**，并非语音崩了，而是入口藏在询问窗的 🎤 chip 后，必须挂起态弹窗 + 主动点击 + 已授权才触发。
+- 源码级三处硬伤：①`VoiceLiveService.start()` 唯一调用方是 `PendingStickyBar.startVoiceLive()`（仅询问窗 🎤 chip）；②`VoiceLiveService.speak()` **0 调用方**，AI 回复从不朗读，不是「语音直接对话」；③`PendingStickyBar.submitLiveVoice()` / `submit()` / `hide()` 都会 `endVoiceLive()` 停掉服务，第一轮提交即杀会话，无法连续对话；④`VoiceLiveSession` 常开 `AudioRecord(VOICE_COMMUNICATION)` 跑全时域 RMS VAD，与 `SpeechRecognizer` 抢同一麦克风，环境声/外放串音会误触发 `pauseToAsk()`。
+
+**二、原项目怎么做**（`https://github.com/saurlax/a13n-go`，本地副本 `a13n-go/`）：
+- `NativeMobileSession.start()` → `VoiceController`（Mobile 页 "Start Live Mobile" 入口，同意跨应用控制 → 无障碍 → `RECORD_AUDIO` + `POST_NOTIFICATIONS` → `MediaProjection` 屏幕共享 → 返回 Home）；
+- `VoiceSession.kt`（247 行）：`AudioRecord(VOICE_COMMUNICATION, 16kHz mono PCM16, 20ms)` + `AcousticEchoCanceler` + `AudioTrack` 定长 PCM 播放队列，经 `LocalSocket` 每帧 4 字节大端长度发送 PCM，控制码 `-1` 静音 / `-2` 聆听 / `-3` 暂停 / `-4` 授权完成，`Int.MIN_VALUE` 启动录音；
+- `session.py` + `bridge.open_voice()`：连服务端 Realtime WebSocket 模型，**服务端 VAD** 以 450ms 尾静音判句末，`RealtimeResponseInterruptedEvent` 触发中断旧计划，语音回复经负长度 PCM 回传 `AudioTrack`；
+- 控制面是常驻通知（`MobileNotifications.controlNotice()`，含暂停/恢复/结束、8 秒过期的回复预览），**不创建任何悬浮窗**。
+- 结论：Lumetro 后端是 DeepSeek HTTP 文本接口，无 Realtime WebSocket 与服务端 VAD，不能照搬 PCM 流；移植原生音频核心 + 会话生命周期 + 通知控制，识别/回复用本地 `SpeechRecognizer` + `TextToSpeech` + DeepSeek HTTP 等价替换，零额外 token、不碰缓存红线。
+
+**改动**（五符号 / 两 HTML / `AGENT_DECIDE_PROMPT` 逐字节不变，缓存前缀稳定）：
+- `VoiceLiveSession.kt`：改双阶段单麦架构——LISTENING/THINKING 只跑 `SpeechRecognizer` 连续识别循环（真人口播才触发，杜绝环境声误打断；识别到 final 才提交/插话），SPEAKING 先停识别再开 `AudioRecord` + `AcousticEchoCanceler` 仅做 60ms barge-in VAD（开口立即停播报、回识别）；保留原项目 `AudioTrack` 定长 PCM 播放队列与状态机；
+- `VoiceLiveService.kt`：注册 `AiConsoleClient.addLocalReplyListener` 消费一次性朗读令牌，任务完成即 `speak(finalText)` 朗读 AI 回复，形成「说话→执行→朗读→插话→再说话」闭环；`submitSpeech()` 在任务运行中先 `pauseToAsk()` 再提交；新增 `toggle()` 统一开关；
+- `PendingStickyBar.kt`：`submitLiveVoice()` / `submit()` / `hide()` 不再结束语音服务；新增 `toggleVoiceLive()`；看门狗在 `voiceLive` 态保留悬浮窗；语音 partial 回填不再弹键盘；抬头改「🎧 语音实时对话 · 开口即可插话」；
+- `VoicePermissionActivity.kt` + `VoiceLiveService.start()`：权限未授予时带 `auto_start_live` 拉起透明授权页，授权成功自动续跑服务；
+- 常驻入口：`TaskProgressNotice` 常驻通知新增「🎤 语音对话」动作；`NativeAiChatWindow` 输入行新增「🎤 语音 / 🎧 对话中」按钮（对应原项目 Mobile 页入口）；询问窗 🎤 chip 保留；
+- 版本号 8.62-voice-live-loop / versionCode 388，`tools/verify_redline.py` 补 v8.62 断言，README 徽章同步。
+
+**验证**：`tools/verify_redline.py` ALL PASS；`assembleRelease --offline` BUILD SUCCESSFUL（PKCS12 `debug.p12`，v2 签名 SHA-256 `d1bb29c2`，与 v8.61 一致可直接覆盖安装）；`/workspace/Lumetro-v8.62-voice-live-loop.apk`，204,279,198 字节，MD5 `e815629916161e8fe784d30448aee475`，versionCode 388；包内 `codexd.py` MD5 `b26f98c82e7e8013dbd17f409e393681` 与源码逐字节一致；dex 核验 `reply speak len=` / `toggleVoiceLive active=` / `voice barge-in pauseToAsk` / `startListeningLoop FAILED` 等落点均入包；旧 v8.61 APK 已归档。
+
+**另注**：反馈包 22:58 出现 `HTTP 401 {"error": "未授权"}`，系后端 cxkey 轮换后原生侧鉴权头未同步（`WebConsoleActivity` 发送前调 `syncLocalCredential` 刷新），与语音功能无关但会阻断语音指令提交，需从主 WebView 发一次消息或重启后端刷新凭证。
+
 ## 2026-12-31 22:20 · v8.61-voice-live-bargein（搜索建议页 ENTER 兜底 + 移植 a13n-go 实时语音对话与插话打断）
 
 **依据**（用户 22:11 反馈「最后又死在连续6轮无进展，问题出在哪？另外你还记得询问悬浮窗的源代码地址吗？将它的完整功能移植过来，就是语音直接对话，并且可以中途打断插话」+ `@FILE_1798726128384.json`，版本 8.60/386）：

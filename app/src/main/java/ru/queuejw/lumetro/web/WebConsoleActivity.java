@@ -4555,6 +4555,9 @@ public class WebConsoleActivity extends Activity {
                                         || ln.contains("[OcrEngineInit]") || ln.contains("[A11yWake]")
                                         || ln.contains("[A11yFirst]") || ln.contains("[A11yFallback]")
                                         || ln.contains("[OcrStructure]")
+                                        || ln.contains("[VoiceSelfTest]") || ln.contains("[VoiceLive]")
+                                        || ln.contains("[VoiceLiveSvc]") || ln.contains("[PendingBar]")
+                                        || ln.contains("[KeyboardVoice]")
                                         || ln.contains("[DeviceCmd]") || ln.contains("ocr_skip batch_pair")
                                         || ln.contains("openapp_launch_fail") || ln.contains("openapp_fail_unverified")) {
                                     String key = ln.replaceFirst("^\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?\\s*", "");

@@ -228,7 +228,42 @@ def check_stability():
         and "fun showLiveVoice" in pb and "fun submitLiveVoice" in pb \
         and "android.permission.FOREGROUND_SERVICE_MICROPHONE" in mf, \
         "v8.61 搜索键盘 ENTER 兜底与原项目实时语音对话/插话打断移植落点缺失"
-    print("[PASS] 稳定性落点：v8.43 取消竞态 + v8.44 导航 HUD + v8.45 最小距离/按钮优先 + v8.46 键盘/终点/驳回污染 + v8.47 帧同源/设置节流 + v8.48 同名消歧/算子防竞争 + v8.49 暂停询问/横屏同步/日志清理 + v8.50 浏览器识别/暂停新指令/经验库封堵 + v8.51 系统默认浏览器路由 + v8.52 高德 URI 文字直达 + v8.53 输入提示 API/navi 直达/应用内 Key + v8.54 poiid 修复/全链路日志 + v8.55 直达前置到模板截胡之前 + v8.56 pause Event 门控修复 + v8.57 navfast 核验提速 + v8.58 零前置读屏快路径 + v8.59 指示器动画/询问窗美化与语音对话 + v8.60 贴底对齐/自适应高度/搜索键盘补救 + v8.61 ENTER 兜底 + a13n-go 实时语音对话/插话打断")
+    tn = (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/core/ai/TaskProgressNotice.kt").read_text(encoding="utf-8")
+    nw = (ROOT / "app/src/main/java/ru/queuejw/lumetro/ai/NativeAiChatWindow.kt").read_text(encoding="utf-8")
+    assert "fun startListeningLoop" in vl and "startBargeDetector" in vl \
+        and "addLocalReplyListener" in vs and "reply speak len=" in vs \
+        and "fun toggleVoiceLive" in pb and "fun toggle(ctx: Context)" in vs \
+        and "ACTION_VOICE" in tn and "🎤 语音" in nw, \
+        "v8.62 语音闭环/双阶段单麦/常驻入口落点缺失"
+    st = (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/core/ai/VoiceSelfTest.kt").read_text(encoding="utf-8")
+    vp = (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/core/ai/VoicePermissionActivity.kt").read_text(encoding="utf-8")
+    assert "queryIntentServices" in st and "EXTRA_PREFER_OFFLINE" in st \
+        and "CONCLUSION" in st and "auto_start_selftest" in vp \
+        and "offline -> online fallback" in vl and "ACTION_SELFTEST" in tn \
+        and "🔍 自检" in nw, \
+        "v8.63 一键语音自检/离线回退在线落点缺失"
+    acc = (ROOT / "app/src/main/java/ru/queuejw/lumetro/ai/AiConsoleClient.kt").read_text(encoding="utf-8")
+    wc = (ROOT / "app/src/main/java/ru/queuejw/lumetro/web/WebConsoleActivity.java").read_text(encoding="utf-8")
+    assert "chat command trigger" in acc and "setOf(" in acc \
+        and '"[VoiceSelfTest]"' in wc and '"[VoiceLive]"' in wc \
+        and "PROBE_TIMEOUT_MS + 1500L" in st, \
+        "v8.64 自检口令/反馈包日志白名单/总超时尚未落点"
+    kb = (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/core/ai/KeyboardVoiceBubble.kt").read_text(encoding="utf-8")
+    sa = (ROOT / "app/src/main/java/ru/queuejw/lumetro/components/core/sidebar/SidebarAccessibilityService.kt").read_text(encoding="utf-8")
+    assert "TYPE_INPUT_METHOD" in kb and "dispatchGesture" in kb \
+        and "findVoiceShortcut" in kb and "finishVoiceAndSend" in kb \
+        and "轻触编辑" in kb and "IME dump" in kb \
+        and "KeyboardVoiceBubble.show" in pb and "KeyboardVoiceBubble.hide" in pb \
+        and "fun currentInputText" in pb and "fun submitCurrent" in pb \
+        and '"[KeyboardVoice]"' in wc and "fun active()" in sa, \
+        "v8.65 微信键盘语音大图标/快捷栏语音桥接落点缺失"
+    assert "8.67-ime-voice-two-stage" in (ROOT / "app/build.gradle.kts").read_text(encoding="utf-8") \
+        and "voice auto-send" in kb and "MODE_AI" in kb \
+        and "KeyboardVoiceBubble.show" in nw and "KeyboardVoiceBubble.hide" in nw \
+        and 'chip(ctx, "🎤 语音"' not in pb and 'chip(ctx, "🔍 自检"' not in pb \
+        and "addView(edit, LinearLayout.LayoutParams(" in pb, \
+        "v8.67 两段式语音/询问窗精简/AI 窗键盘联动未落点"
+    print("[PASS] 稳定性落点：v8.43 取消竞态 + v8.44 导航 HUD + v8.45 最小距离/按钮优先 + v8.46 键盘/终点/驳回污染 + v8.47 帧同源/设置节流 + v8.48 同名消歧/算子防竞争 + v8.49 暂停询问/横屏同步/日志清理 + v8.50 浏览器识别/暂停新指令/经验库封堵 + v8.51 系统默认浏览器路由 + v8.52 高德 URI 文字直达 + v8.53 输入提示 API/navi 直达/应用内 Key + v8.54 poiid 修复/全链路日志 + v8.55 直达前置到模板截胡之前 + v8.56 pause Event 门控修复 + v8.57 navfast 核验提速 + v8.58 零前置读屏快路径 + v8.59 指示器动画/询问窗美化与语音对话 + v8.60 贴底对齐/自适应高度/搜索键盘补救 + v8.61 ENTER 兜底 + a13n-go 实时语音对话/插话打断 + v8.62 双阶段单麦/回复朗读闭环/常驻语音入口 + v8.63 一键语音自检/离线回退在线 + v8.64 自检口令/反馈包白名单/总超时兜底 + v8.65 微信键盘语音大图标 + v8.66 快捷栏「语音输入」按钮三段式交互 + v8.67 两段式结束即发/询问窗去语音自检并独立输入行/AI 窗键盘联动")
 
 
 def check_docs():

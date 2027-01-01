@@ -34,6 +34,8 @@ object TaskProgressNotice {
 
     const val ACTION_REPLY = "lumetro.task.notice.reply"
     const val ACTION_STOP = "lumetro.task.notice.stop"
+    const val ACTION_VOICE = "lumetro.task.notice.voice"
+    const val ACTION_SELFTEST = "lumetro.task.notice.selftest"
 
     private fun ensureChannel(ctx: Context): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -67,7 +69,7 @@ object TaskProgressNotice {
     }
 
     private fun action(ctx: Context, act: String): PendingIntent =
-        PendingIntent.getBroadcast(ctx, NOTE_ID, Intent(ctx, TaskNoticeActionReceiver::class.java).setAction(act),
+        PendingIntent.getBroadcast(ctx, act.hashCode(), Intent(ctx, TaskNoticeActionReceiver::class.java).setAction(act),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
     private fun base(ctx: Context, title: String, text: String, detail: String, pending: Boolean): NotificationCompat.Builder {
@@ -83,6 +85,8 @@ object TaskProgressNotice {
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setVisibility(if (pending) NotificationCompat.VISIBILITY_PUBLIC else NotificationCompat.VISIBILITY_PRIVATE)
             .addAction(android.R.drawable.ic_menu_send, "回复/继续", action(ctx, ACTION_REPLY))
+            .addAction(android.R.drawable.ic_btn_speak_now, "🎤 语音对话", action(ctx, ACTION_VOICE))
+            .addAction(android.R.drawable.ic_menu_info_details, "🔍 语音自检", action(ctx, ACTION_SELFTEST))
             .addAction(android.R.drawable.ic_delete, "停止", action(ctx, ACTION_STOP))
         return b
     }
@@ -151,6 +155,18 @@ class TaskNoticeActionReceiver : BroadcastReceiver() {
                     }
                 } catch (e: Exception) {
                     ExternalLogger.log(TaskProgressNotice.TAG, "reply inline FAILED: ${e.message}", force = true)
+                }
+            }
+            TaskProgressNotice.ACTION_VOICE -> {
+                // v8.62: 常驻通知一键开启/结束连续语音对话（原项目 Mobile 页入口等价）
+                try { PendingStickyBar.toggleVoiceLive(context.applicationContext) } catch (e: Exception) {
+                    ExternalLogger.log(TaskProgressNotice.TAG, "voice action FAILED: ${e.message}", force = true)
+                }
+            }
+            TaskProgressNotice.ACTION_SELFTEST -> {
+                // v8.63: 通知栏一键语音自检（引擎枚举 + 离线/在线真实试识别）
+                try { VoiceSelfTest.run(context.applicationContext) } catch (e: Exception) {
+                    ExternalLogger.log(TaskProgressNotice.TAG, "selftest action FAILED: ${e.message}", force = true)
                 }
             }
             TaskProgressNotice.ACTION_STOP -> {

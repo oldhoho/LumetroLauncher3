@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import ru.queuejw.lumetro.components.freeform.util.ExternalLogger
 
 /**
  * v8.59: 询问悬浮窗语音输入专用的瞬时透明权限申请页。
@@ -27,6 +28,8 @@ class VoicePermissionActivity : Activity() {
             == PackageManager.PERMISSION_GRANTED
         ) {
             PendingStickyBar.onVoicePermissionResult(true)
+            if (intent.getBooleanExtra("auto_start_live", false)) VoiceLiveService.start(this)
+            if (intent.getBooleanExtra("auto_start_selftest", false)) VoiceSelfTest.run(this)
             finish()
             return
         }
@@ -49,6 +52,11 @@ class VoicePermissionActivity : Activity() {
         val granted = requestCode == REQ_RECORD_AUDIO &&
             grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
         PendingStickyBar.onVoicePermissionResult(granted)
+        if (granted && intent.getBooleanExtra("auto_start_live", false)) VoiceLiveService.start(this)
+        if (granted && intent.getBooleanExtra("auto_start_selftest", false)) VoiceSelfTest.run(this)
+        if (!granted && intent.getBooleanExtra("auto_start_selftest", false)) {
+            ExternalLogger.log("VoiceSelfTest", "permission denied", force = true)
+        }
         finish()
     }
 

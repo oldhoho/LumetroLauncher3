@@ -1411,6 +1411,30 @@ object AiConsoleClient {
             onResult(false, "消息和附件不能都为空")
             return
         }
+        // v8.64: 本地口令「自检 / 语音自检」直接触发系统识别自检，零 token、不进 AI 流程。
+        // 反馈包 FILE_1798762093959 实证：用户习惯直接打字「自检」，且反馈包白名单
+        // 漏收 VoiceSelfTest 标签，导致按钮与日志都不可见。
+        val cmd = text.trim().lowercase()
+        if (attachArr == null && cmd in setOf(
+                "自检", "语音自检", "语音检测", "检查语音", "测试语音", "测试语音识别",
+                "语音测试", "/selftest", "selftest"
+            )
+        ) {
+            val ctx = appContext
+            if (ctx != null) {
+                try {
+                    ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                        "VoiceSelfTest", "chat command trigger cmd=$cmd", force = true)
+                    ru.queuejw.lumetro.components.core.ai.VoiceSelfTest.run(ctx)
+                    onResult(true, "已启动语音自检，请对着手机说一句话；结果将弹出 Toast 并写入反馈包")
+                } catch (e: Exception) {
+                    ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
+                        "VoiceSelfTest", "chat command FAILED: ${e.message}", force = true)
+                    onResult(false, "语音自检启动失败：${e.message}")
+                }
+                return
+            }
+        }
         // 网页端：只有附件时用短占位文，后端会再加附件头
         val wireText = text.ifBlank { "请处理附件：" + attachmentSummary() }
         // v7.84: 任务还在跑时不再直接吞掉内联条回答，单槽排队，结束后自动续发。

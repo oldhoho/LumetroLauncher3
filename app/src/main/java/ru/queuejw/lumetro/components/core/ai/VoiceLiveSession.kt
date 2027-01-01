@@ -30,14 +30,23 @@ import kotlin.concurrent.thread
 import kotlin.math.sqrt
 
 /**
- * v8.61: 移植自原项目 saurlax/a13n-go 的 VoiceSession.kt（实时音频采集/播放/AEC/状态机），
- * 并按 Lumetro 后端（DeepSeek HTTP）做等价适配：
- *   - 保留 AudioRecord(VOICE_COMMUNICATION, 20ms PCM16) + AcousticEchoCanceler
- *     + AudioTrack 低延迟播放队列 + Mic/Work 状态机；
- *   - 原项目把 PCM 经 LocalSocket 送 OpenAI Realtime WebSocket 并由服务端 VAD 打断；
- *     Lumetro 改为本地 VAD 检测开口 → 立即打断 TTS / 挂起当前任务 → 系统
- *     SpeechRecognizer 连续识别 → 文本直发 DeepSeek，实现「语音直接对话 +
- *     中途打断插话」，零额外 token 成本、不引入新的付费实时音频服务。
+ * v8.62: 移植自原项目 saurlax/a13n-go 的 VoiceSession.kt（VOICE_COMMUNICATION +
+ * AcousticEchoCanceler + AudioTrack 定长 PCM 队列 + Mic/Work 状态机），
+ * 并按 Lumetro 后端（DeepSeek HTTP 文本接口）做等价适配：
+ *
+ * v8.61 的缺陷（反馈包 FILE_1798730449103 实证：0 条 VoiceLive 运行日志、
+ * 且 AudioRecord 常开 VAD 与 SpeechRecognizer 抢同一麦克风）：
+ *   1. AudioRecord 全时域跑 VAD，环境声/外放串音会误触发 pauseToAsk()；
+ *   2. AudioRecord 与 SpeechRecognizer 同时占麦，vivo/Android 16 上易一路失败；
+ *   3. VoiceLiveService.speak() 无调用方，AI 回复不朗读，不是「语音直接对话」。
+ *
+ * v8.62 改为双阶段单麦架构：
+ *   - LISTENING/THINKING：只开 SpeechRecognizer 连续识别循环（人类语音才触发，
+ *     识别到 final 文本才提交/打断，杜绝环境噪声误判）；
+ *   - SPEAKING：先停识别，再开 AudioRecord + AEC 仅做 barge-in VAD，
+ *     用户开口立刻停播报并切回识别，实现零延迟「插话打断」；
+ *   - 任务回复文本由 VoiceLiveService 的 localReplyListener 交给 speak() 朗读，
+ *     形成「说话 → 执行 → 朗读 → 插话 → 再说话」完整语音闭环。
  * 纯本地开销；不触碰 system 前缀 / 五符号 / HTML / 缓存红线。
  */
 class VoiceLiveSession(
@@ -55,8 +64,9 @@ class VoiceLiveSession(
         private const val INPUT_RATE = 16000
         private const val VAD_RMS = 520.0
         private const val VAD_FRAMES = 3          // 3 × 20ms = 60ms 连续能量
-        private const val BARGE_COOLDOWN_MS = 2600L
         private const val SPEAK_GUARD_MS = 320L   // TTS 起始瞬态保护
+        private const val RETRY_SHORT_MS = 250L
+        private const val RETRY_LONG_MS = 900L
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -71,16 +81,19 @@ class VoiceLiveSession(
             }
         }
     @Volatile private var recognizing = false
-    @Volatile private var bargeUntil = 0L
     @Volatile private var speakStartedAt = 0L
     private var vadStreak = 0
-    private var recorder: AudioRecord? = null
+    private var bargeRecorder: AudioRecord? = null
     private var echo: AcousticEchoCanceler? = null
     private var player: AudioTrack? = null
     private var tts: TextToSpeech? = null
     private var recognizer: SpeechRecognizer? = null
+    private var consecutiveErrors = 0
+    /** v8.63: 离线引擎不可用时自动回退在线识别，避免 vivo 等 ROM 直接 error=2/13 死循环。 */
+    private var preferOffline = true
     private val playback = LinkedBlockingQueue<ByteArray>()
     private val pendingBytes = AtomicInteger()
+    private val retryListen = Runnable { startListeningLoop() }
 
     val isActive get() = !closed
     val currentState get() = state
@@ -101,30 +114,13 @@ class VoiceLiveSession(
     private fun startInternal() {
         if (closed) return
         try {
-            val rec = AudioRecord.Builder()
-                .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-                .setAudioFormat(format(INPUT_RATE, AudioFormat.CHANNEL_IN_MONO))
-                .setBufferSizeInBytes(
-                    maxOf(
-                        INPUT_RATE / 5,
-                        AudioRecord.getMinBufferSize(
-                            INPUT_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
-                        )
-                    )
-                ).build()
-            recorder = rec
-            if (AcousticEchoCanceler.isAvailable()) {
-                echo = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
-            }
             val track = buildPlayer()
             player = track
             thread(name = "VoiceLive playback") { play(track) }
-            rec.startRecording()
-            check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-            state = State.LISTENING
-            thread(name = "VoiceLive microphone") { pump(rec) }
             initTts()
-            ExternalLogger.log(TAG, "start ok rate=$INPUT_RATE aec=${echo != null}", force = true)
+            state = State.LISTENING
+            ExternalLogger.log(TAG, "start ok rate=$INPUT_RATE mode=recognizer-loop", force = true)
+            startListeningLoop()
         } catch (e: Exception) {
             ExternalLogger.log(TAG, "start FAILED: ${e.message}", force = true)
             stop()
@@ -185,117 +181,13 @@ class VoiceLiveSession(
         }
     }
 
-    private fun pump(rec: AudioRecord) {
-        val pcm = ByteArray(INPUT_RATE / 50 * 2) // 20ms PCM16
-        try {
-            while (!closed) {
-                val n = rec.read(pcm, 0, pcm.size)
-                if (n <= 0 || closed) break
-                if (micMuted || paused) {
-                    vadStreak = 0
-                    continue
-                }
-                val now = System.currentTimeMillis()
-                if (now < bargeUntil) {
-                    vadStreak = 0
-                    continue
-                }
-                if (state == State.SPEAKING && now - speakStartedAt < SPEAK_GUARD_MS) {
-                    vadStreak = 0
-                    continue
-                }
-                val rms = rms(pcm, n)
-                if (rms > VAD_RMS) {
-                    vadStreak++
-                    if (vadStreak >= VAD_FRAMES) {
-                        vadStreak = 0
-                        bargeUntil = now + BARGE_COOLDOWN_MS
-                        main.post { onBargeIn() }
-                    }
-                } else {
-                    vadStreak = 0
-                }
-            }
-        } catch (e: Exception) {
-            if (!closed) ExternalLogger.log(TAG, "mic ended: ${e.message}", force = true)
-        } finally {
-            playback.add(ByteArray(0))
-        }
-    }
-
-    private fun rms(data: ByteArray, len: Int): Double {
-        var sum = 0.0
-        var i = 0
-        while (i + 1 < len) {
-            val s = ((data[i + 1].toInt() shl 8) or (data[i].toInt() and 0xFF)).toShort().toInt()
-            sum += s.toDouble() * s
-            i += 2
-        }
-        return if (i > 0) sqrt(sum / (i / 2)) else 0.0
-    }
-
-    /** 用户开口插话：立即停止播报并启动连续语音识别，由调用方挂起/打断当前任务。 */
-    private fun onBargeIn() {
-        if (closed || micMuted || paused) return
-        ExternalLogger.log(TAG, "barge-in detected state=$state", force = true)
-        stopSpeaking()
-        state = State.BARGE_IN
-        onBargeIn()
-        onPartial("🎧 听到你说话了，正在识别…")
-        startRecognition()
-    }
-
-    private fun initTts() {
-        if (tts != null) return
-        try {
-            tts = TextToSpeech(ctx.applicationContext) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    tts?.setLanguage(Locale.CHINESE)
-                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {
-                            main.post { if (!closed) state = State.SPEAKING }
-                        }
-                        override fun onDone(utteranceId: String?) {
-                            main.post { if (!closed && !recognizing) state = State.LISTENING }
-                        }
-                        override fun onError(utteranceId: String?) {
-                            main.post { if (!closed && !recognizing) state = State.LISTENING }
-                        }
-                    })
-                }
-            }
-        } catch (e: Exception) {
-            ExternalLogger.log(TAG, "TTS init FAILED: ${e.message}", force = true)
-        }
-    }
-
-    /** 语音播报询问/回复；用户开口立即打断。 */
-    fun speak(text: String) {
-        val clean = text.trim()
-        if (closed || clean.isEmpty()) return
-        initTts()
-        val engine = tts ?: return
-        if (!TtsAudioFocus.request(ctx, VoiceLiveSession) { stopSpeaking() }) return
-        speakStartedAt = System.currentTimeMillis()
-        state = State.SPEAKING
-        engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "voice_live_${System.currentTimeMillis()}")
-        ExternalLogger.log(TAG, "speak len=${clean.length}", force = true)
-    }
-
-    fun stopSpeaking() {
-        if (TtsAudioFocus.isHeldBy(VoiceLiveSession)) TtsAudioFocus.abandon(VoiceLiveSession)
-        try { tts?.stop() } catch (_: Throwable) {}
-        playback.clear()
-        pendingBytes.set(0)
-        if (!closed && !recognizing) state = State.LISTENING
-    }
+    // ============ 阶段一：LISTENING / THINKING，系统识别连续听 ============
 
     @SuppressLint("MissingPermission")
-    private fun startRecognition() {
-        if (closed) return
+    private fun startListeningLoop() {
+        if (closed || recognizing || micMuted || paused || state == State.SPEAKING) return
         if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
             ExternalLogger.log(TAG, "SpeechRecognizer unavailable", force = true)
-            state = State.LISTENING
             return
         }
         try {
@@ -305,7 +197,9 @@ class VoiceLiveSession(
             sr.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     recognizing = true
-                    state = State.BARGE_IN
+                    consecutiveErrors = 0
+                    if (state == State.LISTENING || state == State.BARGE_IN) state = State.LISTENING
+                    ExternalLogger.log(TAG, "recognizer ready", force = true)
                 }
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
@@ -320,19 +214,35 @@ class VoiceLiveSession(
                     val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull().orEmpty()
                     recognizing = false
-                    bargeUntil = System.currentTimeMillis() + BARGE_COOLDOWN_MS
+                    consecutiveErrors = 0
+                    preferOffline = true
                     if (text.isNotBlank()) {
-                        ExternalLogger.log(TAG, "final text=${text.take(60)}", force = true)
+                        ExternalLogger.log(TAG, "final len=${text.length} q=${text.take(50)}", force = true)
                         state = State.THINKING
                         onFinalText(text)
                     } else {
                         state = State.LISTENING
+                        main.postDelayed(retryListen, RETRY_SHORT_MS)
                     }
                 }
                 override fun onError(error: Int) {
                     recognizing = false
+                    consecutiveErrors++
                     state = State.LISTENING
-                    ExternalLogger.log(TAG, "recognizer error=$error", force = true)
+                    ExternalLogger.log(TAG, "recognizer error=$error streak=$consecutiveErrors preferOffline=$preferOffline", force = true)
+                    if (preferOffline && (error == SpeechRecognizer.ERROR_NETWORK ||
+                        error == SpeechRecognizer.ERROR_SERVER ||
+                        error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED ||
+                        error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                        error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)
+                    ) {
+                        preferOffline = false
+                        ExternalLogger.log(TAG, "offline -> online fallback err=$error", force = true)
+                    }
+                    val wait = if (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                    ) RETRY_SHORT_MS else RETRY_LONG_MS
+                    main.postDelayed(retryListen, if (consecutiveErrors >= 6) 2000L else wait)
                 }
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             })
@@ -340,18 +250,20 @@ class VoiceLiveSession(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             }
+            ExternalLogger.log(TAG, "startListeningLoop preferOffline=$preferOffline", force = true)
             sr.startListening(intent)
         } catch (e: Exception) {
             recognizing = false
-            ExternalLogger.log(TAG, "startRecognition FAILED: ${e.message}", force = true)
-            state = State.LISTENING
+            ExternalLogger.log(TAG, "startListeningLoop FAILED: ${e.message}", force = true)
+            main.postDelayed(retryListen, RETRY_LONG_MS)
         }
     }
 
     private fun stopRecognition() {
+        main.removeCallbacks(retryListen)
         try { recognizer?.stopListening() } catch (_: Throwable) {}
         try { recognizer?.cancel() } catch (_: Throwable) {}
         try { recognizer?.destroy() } catch (_: Throwable) {}
@@ -359,10 +271,176 @@ class VoiceLiveSession(
         recognizing = false
     }
 
+    // ============ 阶段二：SPEAKING，仅播报期间开 AudioRecord + AEC 做插话 VAD ============
+
+    @SuppressLint("MissingPermission")
+    private fun startBargeDetector() {
+        stopBargeDetector()
+        try {
+            val rec = AudioRecord.Builder()
+                .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                .setAudioFormat(format(INPUT_RATE, AudioFormat.CHANNEL_IN_MONO))
+                .setBufferSizeInBytes(
+                    maxOf(
+                        INPUT_RATE / 5,
+                        AudioRecord.getMinBufferSize(
+                            INPUT_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                        )
+                    )
+                ).build()
+            bargeRecorder = rec
+            if (AcousticEchoCanceler.isAvailable()) {
+                echo = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
+            }
+            rec.startRecording()
+            check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+            vadStreak = 0
+            thread(name = "VoiceLive barge VAD") { pump(rec) }
+        } catch (e: Exception) {
+            ExternalLogger.log(TAG, "barge detector FAILED: ${e.message}", force = true)
+            stopBargeDetector()
+        }
+    }
+
+    private fun stopBargeDetector() {
+        val rec = bargeRecorder
+        bargeRecorder = null
+        try { echo?.release() } catch (_: Throwable) {}
+        echo = null
+        try { rec?.stop() } catch (_: Throwable) {}
+        try { rec?.release() } catch (_: Throwable) {}
+        vadStreak = 0
+    }
+
+    private fun pump(rec: AudioRecord) {
+        val pcm = ByteArray(INPUT_RATE / 50 * 2) // 20ms PCM16
+        try {
+            while (!closed && bargeRecorder === rec && state == State.SPEAKING) {
+                val n = rec.read(pcm, 0, pcm.size)
+                if (n <= 0) break
+                if (micMuted || paused) {
+                    vadStreak = 0
+                    continue
+                }
+                if (System.currentTimeMillis() - speakStartedAt < SPEAK_GUARD_MS) {
+                    vadStreak = 0
+                    continue
+                }
+                if (rms(pcm, n) > VAD_RMS) {
+                    vadStreak++
+                    if (vadStreak >= VAD_FRAMES) {
+                        vadStreak = 0
+                        main.post { onBargeIn() }
+                        return
+                    }
+                } else {
+                    vadStreak = 0
+                }
+            }
+        } catch (e: Exception) {
+            if (!closed) ExternalLogger.log(TAG, "barge VAD ended: ${e.message}", force = true)
+        }
+    }
+
+    private fun rms(data: ByteArray, len: Int): Double {
+        var sum = 0.0
+        var i = 0
+        while (i + 1 < len) {
+            val s = ((data[i + 1].toInt() shl 8) or (data[i].toInt() and 0xFF)).toShort().toInt()
+            sum += s.toDouble() * s
+            i += 2
+        }
+        return if (i > 0) sqrt(sum / (i / 2)) else 0.0
+    }
+
+    /** 用户开口插话：停播报 + 通知宿主挂起当前任务 + 立刻回到语音识别。 */
+    private fun onBargeIn() {
+        if (closed || micMuted || paused) return
+        ExternalLogger.log(TAG, "barge-in detected state=$state", force = true)
+        stopSpeaking()
+        state = State.BARGE_IN
+        onBargeIn()
+        onPartial("🎧 听到你说话了，正在识别…")
+        startListeningLoop()
+    }
+
+    // ============ TTS 播报 ============
+
+    private fun initTts() {
+        if (tts != null) return
+        try {
+            tts = TextToSpeech(ctx.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    tts?.setLanguage(Locale.CHINESE)
+                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            main.post { if (!closed) state = State.SPEAKING }
+                        }
+                        override fun onDone(utteranceId: String?) {
+                            main.post {
+                                if (!closed) {
+                                    stopBargeDetector()
+                                    if (TtsAudioFocus.isHeldBy(VoiceLiveSession)) {
+                                        TtsAudioFocus.abandon(VoiceLiveSession)
+                                    }
+                                    state = State.LISTENING
+                                    startListeningLoop()
+                                }
+                            }
+                        }
+                        override fun onError(utteranceId: String?) {
+                            main.post {
+                                if (!closed) {
+                                    stopBargeDetector()
+                                    if (TtsAudioFocus.isHeldBy(VoiceLiveSession)) {
+                                        TtsAudioFocus.abandon(VoiceLiveSession)
+                                    }
+                                    state = State.LISTENING
+                                    startListeningLoop()
+                                }
+                            }
+                        }
+                    })
+                } else {
+                    ExternalLogger.log(TAG, "TTS init failed status=$status", force = true)
+                }
+            }
+        } catch (e: Exception) {
+            ExternalLogger.log(TAG, "TTS init FAILED: ${e.message}", force = true)
+        }
+    }
+
+    /** 语音播报询问/回复；用户开口立即打断。 */
+    fun speak(text: String) {
+        val clean = text.trim()
+        if (closed || clean.isEmpty()) return
+        initTts()
+        val engine = tts ?: return
+        if (!TtsAudioFocus.request(ctx, VoiceLiveSession) { stopSpeaking() }) return
+        stopRecognition()
+        speakStartedAt = System.currentTimeMillis()
+        state = State.SPEAKING
+        startBargeDetector()
+        engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "voice_live_${System.currentTimeMillis()}")
+        ExternalLogger.log(TAG, "speak len=${clean.length}", force = true)
+    }
+
+    fun stopSpeaking() {
+        stopBargeDetector()
+        if (TtsAudioFocus.isHeldBy(VoiceLiveSession)) TtsAudioFocus.abandon(VoiceLiveSession)
+        try { tts?.stop() } catch (_: Throwable) {}
+        playback.clear()
+        pendingBytes.set(0)
+        if (!closed && !recognizing) state = State.LISTENING
+    }
+
     fun toggleMute() {
         if (closed) return
         micMuted = !micMuted
-        if (micMuted) stopRecognition()
+        if (micMuted) {
+            stopRecognition()
+            stopBargeDetector()
+        } else startListeningLoop()
         state = when {
             paused -> State.PAUSED
             micMuted -> State.MUTED
@@ -375,7 +453,10 @@ class VoiceLiveSession(
     fun setPaused(value: Boolean) {
         if (closed) return
         paused = value
-        if (value) stopSpeaking()
+        if (value) {
+            stopSpeaking()
+            stopRecognition()
+        } else startListeningLoop()
         state = when {
             paused -> State.PAUSED
             micMuted -> State.MUTED
@@ -391,10 +472,6 @@ class VoiceLiveSession(
         main.removeCallbacksAndMessages(null)
         stopRecognition()
         stopSpeaking()
-        try { echo?.release() } catch (_: Throwable) {}
-        try { recorder?.stop() } catch (_: Throwable) {}
-        try { recorder?.release() } catch (_: Throwable) {}
-        recorder = null
         playback.add(ByteArray(0))
         try { tts?.shutdown() } catch (_: Throwable) {}
         tts = null

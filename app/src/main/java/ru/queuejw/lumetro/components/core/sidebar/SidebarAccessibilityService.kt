@@ -71,6 +71,7 @@ class SidebarAccessibilityService : AccessibilityService(), CoroutineScope {
         @Volatile private var uiChangeAt = 0L
         @Volatile private var lastWakeLogAt = 0L
 
+        @JvmStatic fun active(): SidebarAccessibilityService? = instance
         @JvmStatic fun uiChangeRev(): Long = uiChangeRev
         @JvmStatic fun uiChangeAt(): Long = uiChangeAt
 

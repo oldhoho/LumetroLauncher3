@@ -46,13 +46,20 @@ class VoiceLiveService : Service() {
 
         @JvmStatic
         fun start(ctx: Context) {
+            if (isActive) return
             if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED
             ) {
-                ExternalLogger.log(TAG, "RECORD_AUDIO not granted", force = true)
+                ExternalLogger.log(TAG, "RECORD_AUDIO not granted -> permission activity", force = true)
+                try {
+                    ctx.startActivity(Intent(ctx, VoicePermissionActivity::class.java)
+                        .putExtra("auto_start_live", true)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: Exception) {
+                    ExternalLogger.log(TAG, "permission activity FAILED: ${e.message}", force = true)
+                }
                 return
             }
-            if (isActive) return
             try {
                 val intent = Intent(ctx, VoiceLiveService::class.java).setAction(ACTION_START)
                 if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(intent)
@@ -60,6 +67,17 @@ class VoiceLiveService : Service() {
             } catch (e: Exception) {
                 ExternalLogger.log(TAG, "start FAILED: ${e.message}", force = true)
             }
+        }
+
+        /** 通知栏 / 对话窗一键切换语音对话；返回当前是否处于活跃态。 */
+        @JvmStatic
+        fun toggle(ctx: Context): Boolean {
+            if (isActive) {
+                stop(ctx)
+                return false
+            }
+            start(ctx)
+            return true
         }
 
         @JvmStatic
@@ -78,6 +96,15 @@ class VoiceLiveService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private var stateLabel = "🎧 语音对话 · 聆听中"
+
+    /** v8.62: AI 回复完成时的唯一朗读入口（消费一次性朗读令牌，零额外 token）。 */
+    private val replyListener: (String) -> Unit = { raw ->
+        val clean = raw.replace(Regex("[\\[\\]()*#`|>]"), "").trim().take(220)
+        if (clean.isNotBlank() && current?.isActive == true) {
+            ExternalLogger.log(TAG, "reply speak len=${clean.length}", force = true)
+            current?.speak(clean)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -192,6 +219,7 @@ class VoiceLiveService : Service() {
             },
             onStop = {
                 current = null
+                AiConsoleClient.removeLocalReplyListener(replyListener)
                 PendingStickyBar.onVoiceLiveState("")
                 try {
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -200,6 +228,7 @@ class VoiceLiveService : Service() {
             }
         )
         current = session
+        AiConsoleClient.addLocalReplyListener(replyListener)
         updateNotice()
         session.start()
         return START_NOT_STICKY
@@ -210,6 +239,11 @@ class VoiceLiveService : Service() {
         val clean = text.trim()
         if (clean.isBlank()) return
         ExternalLogger.log(TAG, "submitSpeech len=${clean.length} q=${clean.take(60)}", force = true)
+        // 任务运行中用户直接说话 = 语音插话：先挂起旧任务，保留阶段上下文再提交新指令
+        if (AiConsoleClient.isRunning()) {
+            AiConsoleClient.pauseToAsk()
+            ExternalLogger.log(TAG, "voice barge-in pauseToAsk", force = true)
+        }
         var tries = 0
         fun attempt() {
             if (current == null) return
@@ -230,6 +264,7 @@ class VoiceLiveService : Service() {
     override fun onDestroy() {
         current?.stop()
         current = null
+        AiConsoleClient.removeLocalReplyListener(replyListener)
         super.onDestroy()
     }
 }

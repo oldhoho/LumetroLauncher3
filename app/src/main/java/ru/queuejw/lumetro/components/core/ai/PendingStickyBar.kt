@@ -123,13 +123,50 @@ object PendingStickyBar {
         }
     }
 
-    /** v8.61: 语音 final 文本直接在悬浮窗提交，并结束连续语音会话。 */
+    /** v8.63: 仅更新当前悬浮窗文本，不改变语音会话状态（供自检结果回显）。 */
+    @JvmStatic
+    fun showNoticeText(text: String) {
+        main.post {
+            if (container != null) questionView?.text = text
+        }
+    }
+
+    /** v8.65: 键盘语音大图标读取询问窗输入框当前文本。 */
+    @JvmStatic
+    fun currentInputText(): String = editView?.text?.toString().orEmpty()
+
+    /** v8.65: 键盘语音大图标提交询问窗输入框当前文本。 */
+    @JvmStatic
+    fun submitCurrent(ctx: Context) {
+        val text = editView?.text?.toString().orEmpty()
+        if (text.isNotBlank()) main.post { submit(ctx, text) }
+    }
+
+    /** v8.67: 询问窗作为键盘语音大图标的输入宿主。 */
+    private fun stickyVoiceHost(): KeyboardVoiceBubble.VoiceHost =
+        object : KeyboardVoiceBubble.VoiceHost {
+            override fun currentText(): String = currentInputText()
+            override fun submit(text: String) {
+                if (text.isNotBlank()) main.post { submit(appContext ?: return@post, text) }
+            }
+        }
+
+    /** v8.62: 语音 final 文本直接在悬浮窗提交，连续语音会话保持开启以接收下一轮。 */
     @JvmStatic
     fun submitLiveVoice(ctx: Context, text: String) {
         main.post {
             voiceLive = false
             submit(ctx, text)
-            endVoiceLive(ctx)
+        }
+    }
+
+    /** v8.62: 通知栏/对话窗一键切换连续语音对话（无需先弹出询问窗）。 */
+    @JvmStatic
+    fun toggleVoiceLive(ctx: Context) {
+        main.post {
+            val active = VoiceLiveService.toggle(ctx)
+            voiceLive = active
+            ExternalLogger.log(TAG, "toggleVoiceLive active=$active", force = true)
         }
     }
 
@@ -146,10 +183,6 @@ object PendingStickyBar {
         }
     }
 
-    private fun endVoiceLive(ctx: Context) {
-        try { VoiceLiveService.stop(ctx.applicationContext) } catch (_: Throwable) {}
-    }
-
     private fun accentColor(): Int = when (barMode) {
         "pause" -> 0xFFFF9EF01A.toInt()
         "followup" -> 0xFFFF6EE7B7.toInt()
@@ -157,7 +190,8 @@ object PendingStickyBar {
     }
 
     private fun headText(): String =
-        if (barHead.isNotBlank()) barHead
+        if (voiceLive) "🎧 语音实时对话 · 开口即可插话"
+        else if (barHead.isNotBlank()) barHead
         else if (barMode == "pause") "⏸ 任务已暂停 · 再点活动指示器强制停止"
         else if (barMode == "followup") "✅ 已完成 · 下一步？" else "❓ 等你补充 · 直接在此回答"
 
@@ -172,12 +206,12 @@ object PendingStickyBar {
         requested = false
         main.post {
             cancelWatch()
+            KeyboardVoiceBubble.hide()
+            KeyboardVoiceBubble.setHost(null)
             stopVoiceRecognition()
             releaseTts()
-            if (voiceLive) {
-                voiceLive = false
-                (appContext ?: ctx)?.let { endVoiceLive(it) }
-            }
+            // v8.62: 窗口隐藏不再结束连续语音会话，否则每轮提交都会杀掉语音服务
+            voiceLive = false
             val c = container ?: return@post
             val app = appContext ?: ctx ?: c.context.applicationContext
             val wm = app?.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
@@ -225,7 +259,12 @@ object PendingStickyBar {
             headView?.text = headText()
             questionView?.text = question.take(110).also { lastQuestionText = it }
             editView?.hint = hintText()
-            if (fresh) focusAndShowKeyboard(ctx, c)
+            if (fresh && !voiceLive) focusAndShowKeyboard(ctx, c)
+            if (!voiceLive) {
+                KeyboardVoiceBubble.setMode(KeyboardVoiceBubble.MODE_STICKY, 0)
+                KeyboardVoiceBubble.setHost(stickyVoiceHost())
+                KeyboardVoiceBubble.show(ctx)
+            }
             scheduleWatch(ctx)
             return
         }
@@ -244,7 +283,12 @@ object PendingStickyBar {
             root.post {
                 ExternalLogger.log(TAG, "measured w=${root.width} h=${root.height} y=${lp.y}", force = true)
             }
-            focusAndShowKeyboard(ctx, root)
+            if (!voiceLive) focusAndShowKeyboard(ctx, root)
+            if (!voiceLive) {
+                KeyboardVoiceBubble.setMode(KeyboardVoiceBubble.MODE_STICKY, 0)
+                KeyboardVoiceBubble.setHost(stickyVoiceHost())
+                KeyboardVoiceBubble.show(ctx)
+            }
             scheduleWatch(ctx)
         } catch (e: Exception) {
             requested = false
@@ -352,11 +396,8 @@ object PendingStickyBar {
         }
         editView = edit
 
-        // v8.59: 语音对话按钮——🎤 识别后直接发送，🔊 朗读当前询问文本
-        val mic = chip(ctx, "🎤 语音", accent, 58).apply {
-            setOnClickListener { startVoiceLive(ctx) }
-        }
-        micView = mic
+        // v8.67: 移除 🎤 语音 / 🔍 自检 chip，语音统一由键盘上沿大图标承担；
+        // 输入栏独立成行，操作按钮另起一行，避免挤在同一行导致输入框过窄。
         val speak = chip(ctx, "🔊 朗读", Color.parseColor("#FFC8D4DC"), 58).apply {
             setOnClickListener { speakQuestion(ctx) }
         }
@@ -377,16 +418,9 @@ object PendingStickyBar {
         }
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(edit, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(mic, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = dp(ctx, 6)
-            })
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
             addView(speak, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = dp(ctx, 5)
-            })
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(send, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 leftMargin = dp(ctx, 5)
@@ -412,6 +446,10 @@ object PendingStickyBar {
                 topMargin = dp(ctx, 5)
                 bottomMargin = dp(ctx, 7)
             })
+            addView(edit, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(ctx, 6)
+            })
             addView(row, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         }
@@ -432,33 +470,17 @@ object PendingStickyBar {
         }
     }
 
-    /** v8.61: 启动/停止原项目同款连续语音对话（支持 VAD 插话打断）。 */
+    /** v8.62: 启动/停止原项目同款连续语音对话（权限由 VoiceLiveService 统一申请）。 */
     private fun startVoiceLive(ctx: Context) {
-        if (VoiceLiveService.isActive) {
-            voiceLive = false
-            endVoiceLive(ctx)
+        val active = VoiceLiveService.toggle(ctx)
+        voiceLive = active
+        if (!active) {
             onVoiceLiveState("")
             questionView?.text = "已结束语音对话"
-            return
+        } else {
+            questionView?.text = "🎧 语音对话已开启，开口即可说话或插话"
         }
-        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            pendingMicRetry = true
-            questionView?.text = "正在申请麦克风权限…"
-            try {
-                ctx.startActivity(Intent(ctx, VoicePermissionActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            } catch (e: Exception) {
-                pendingMicRetry = false
-                questionView?.text = "麦克风权限申请失败，可直接打字输入"
-                ExternalLogger.log(TAG, "voice permission activity FAILED: ${e.message}", force = true)
-            }
-            return
-        }
-        voiceLive = true
-        VoiceLiveService.start(ctx)
-        ExternalLogger.log(TAG, "voice live start", force = true)
+        ExternalLogger.log(TAG, "voice live toggle active=$active", force = true)
     }
 
     private fun startVoiceRecognition(ctx: Context) {
@@ -626,10 +648,7 @@ object PendingStickyBar {
             return
         }
         ExternalLogger.log(TAG, "inline answer submit len=${ans.length} mode=$barMode q=${ans.take(40)}", force = true)
-        if (voiceLive) {
-            voiceLive = false
-            endVoiceLive(ctx)
-        }
+        if (voiceLive) voiceLive = false
         try {
             val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             editView?.let { imm?.hideSoftInputFromWindow(it.windowToken, 0) }
@@ -714,7 +733,7 @@ object PendingStickyBar {
         val r = object : Runnable {
             override fun run() {
                 try {
-                    if (!AiConsoleClient.isPending()) {
+                    if (!AiConsoleClient.isPending() && !voiceLive) {
                         hide(ctx)
                         return
                     }
