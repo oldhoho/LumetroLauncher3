@@ -464,6 +464,9 @@ public class BackendService extends Service {
 
             phase("准备 rootfs");
             Rootfs.prepare(this, rootfs, RuntimePayload.member(this, "rootfs.gztar"));
+            // v8.111: 可选外置 Codex CLI 扩展包（不集成进 APK）；无包时静默跳过，
+            // 直连 chat/secretary/device/custom(direct) 与米粒朗读完全不受影响。
+            CodexCliExtension.ensureOnBoot(this);
 
             // Drop any stale ready-state from a previous run so the UI cannot
             // open a page with an already-consumed token during restart.

@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><title>mili-tts bridge</title></head>
+<body>
+<script>
+/* mili-tts v0.3.7 WASM bridge (v8.109): segmented + backpressure streaming.
+ * Assets (glue.js / mili.wasm / yomi.gguf / trunk.gguf / 3 .film.gguf) are injected by
+ * MiliTts.kt as base64 — no fetch, no network, no module, no Worker.
+ * Native drives one segment at a time via __miliSpeak(..., seq, segIndex); JS emits PCM16LE
+ * chunks via MiliBridge.onChunk and pauses on high water until __miliResume(). */
+(function () {
+  let mili = null;
+  const handles = Object.create(null);
+  let activeSeq = -1;
+  let resumeWaiter = null;
+  const BR = () => window.MiliBridge;
+
+  const toBytes = (b64) => {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  };
+  const copyIntoWasm = (bytes) => {
+    const wb = window.__wb;
+    const at = wb.reserve(bytes.length);
+    new Uint8Array(wb.wasm_memory().buffer, at, bytes.length).set(bytes);
+  };
+  const b64Of = (bytes) => {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(s);
+  };
+  const pcm16Chunk = (f32, from, n) => {
+    const bytes = new Uint8Array(n * 2);
+    for (let j = 0; j < n; j++) {
+      const v = Math.round(Math.max(-1, Math.min(1, f32[from + j])) * 32767);
+      bytes[j * 2] = v & 0xFF;
+      bytes[j * 2 + 1] = (v >> 8) & 0xFF;
+    }
+    return b64Of(bytes);
+  };
+  const zeroChunk = (n) => b64Of(new Uint8Array(n * 2));
+  const waitResume = () => new Promise(resolve => { resumeWaiter = resolve; });
+  const resolveResume = () => {
+    const r = resumeWaiter;
+    resumeWaiter = null;
+    if (r) r();
+  };
+  const applyDict = (dict) => {
+    if (!mili) return;
+    mili.clear_user_dicts();
+    const d = dict || {};
+    if (d.zh && d.zh.trim()) mili.set_user_dict_zh(d.zh);
+    if (d.en && d.en.trim()) mili.set_user_dict_en(d.en);
+  };
+
+  /** 只取消指定 seq，避免上一次停止的异步 cancel 误杀紧接着开始的新朗读。 */
+  window.__miliCancelFor = (seq) => {
+    if (seq === undefined || seq === null || Number(seq) === activeSeq) {
+      activeSeq = -1;
+      resolveResume();
+    }
+  };
+  window.__miliCancel = () => {
+    activeSeq = -1;
+    resolveResume();
+  };
+  window.__miliResume = () => {
+    resolveResume();
+  };
+  window.__miliSetDict = (dict) => {
+    if (!mili) return 'engine not ready';
+    try {
+      applyDict(dict);
+      return 'ok';
+    } catch (e) {
+      return 'error:' + String(e && e.message ? e.message : e);
+    }
+  };
+
+  window.__miliInit = async () => {
+    try {
+      const wb = window.__wb;
+      const A = window.__miliAssets;
+      if (!wb || !A) throw new Error('assets not injected');
+      await wb(toBytes(A.wasm));
+      mili = new wb.Mili();
+      mili.load_yomi(toBytes(A.yomi));
+      copyIntoWasm(toBytes(A.trunk));
+      mili.load_trunk();
+      for (const name of Object.keys(A.adapters)) {
+        copyIntoWasm(toBytes(A.adapters[name]));
+        handles[name] = mili.load_adapter();
+      }
+      applyDict(A.dict);
+      BR().onReady('true', mili.sample_rate() + ':' + Object.keys(handles).join(','));
+    } catch (e) {
+      BR().onReady('false', String(e && e.message ? e.message : e));
+    }
+  };
+
+  /** Silence appended between two sentences, following the upstream web demo. */
+  const sentenceRest = (s, next, plain, sr) => {
+    if (!next || !s.symbol_spans) return 0;
+    const mark = s.symbols && s.symbols[s.symbols.length - 2];
+    let secs = /^[.!?…]$/.test(mark) ? 0.5 : /^[,;]$/.test(mark) ? 0.25 : 0;
+    const ends = (s.symbol_spans.slice().reverse().find(Boolean) || {}).utf16_end;
+    const begins = next.symbol_spans && next.symbol_spans.find(Boolean)?.utf16_start;
+    if (ends !== undefined && begins !== undefined && /[\n\r]/.test(plain.slice(ends, begins))) secs = 0.75;
+    return Math.min(12000, Math.round(secs * sr));
+  };
+
+  /** Adds silence until `seconds` after the last audible 10 ms window (upstream rested()). */
+  const rested = (audio, frames, sampleRate) => {
+    if (!frames) return audio;
+    const size = Math.round(sampleRate / 100);
+    let last = -1;
+    for (let at = 0; at < audio.length; at += size) {
+      const end = Math.min(audio.length, at + size);
+      let sum = 0;
+      for (let i = at; i < end; i++) sum += audio[i] * audio[i];
+      if (Math.sqrt(sum / (end - at)) * 4 > 0.04) last = at;
+    }
+    const hop = 256;
+    const add = Math.ceil((last + size + frames - audio.length) / hop) * hop;
+    if (add <= 0) return audio;
+    const out = new Float32Array(audio.length + add);
+    out.set(audio);
+    return out;
+  };
+
+  window.__miliSpeak = async (text, voice, speed, pitch, pitchRange, enRatio, restScale, seq, segIndex) => {
+    if (!mili) { BR().onError(String(seq), 'engine not ready'); return; }
+    activeSeq = seq;
+    try {
+      const plain = String(text || '').trim();
+      if (!plain) { BR().onSegmentDone(String(seq), String(segIndex), '0'); return; }
+      const handle = handles[voice];
+      if (handle === undefined) throw new Error('unknown voice ' + voice);
+      const sr = mili.sample_rate();
+      const sentences = JSON.parse(mili.read(plain));
+      let totalFrames = 0;
+      const CHUNK = 8192;
+      for (let i = 0; i < sentences.length; i++) {
+        if (activeSeq !== seq) { BR().onSegmentDone(String(seq), String(segIndex), '-1'); return; }
+        const s = sentences[i];
+        const langFactor = s.language === 'en' ? Number(enRatio || 1) : 1;
+        const effectiveSpeed = Math.min(4, Math.max(0.25,
+          Number(speed || 0.98) * (s.default_speed || 1) * langFactor));
+        const speech = mili.speak(s.symbols, Uint8Array.from(s.tones), handle,
+          effectiveSpeed, Number(pitch || 0), Number(pitchRange || 1), 0);
+        let audio = speech.audio();
+        speech.free();
+        const restFrames = Math.min(24000, Math.round(
+          sentenceRest(s, sentences[i + 1], plain, sr) * Number(restScale || 1)));
+        if (restFrames > 0) audio = rested(audio, restFrames, sr);
+        for (let off = 0; off < audio.length; off += CHUNK) {
+          if (activeSeq !== seq) { BR().onSegmentDone(String(seq), String(segIndex), '-1'); return; }
+          if (BR().isPaused(String(seq)) === 'true') {
+            // 1.5 s 自愈超时：即使原生 resume 回调丢失也绝不永久挂起。
+            await Promise.race([waitResume(), new Promise(r => setTimeout(r, 1500))]);
+            if (activeSeq !== seq) { BR().onSegmentDone(String(seq), String(segIndex), '-1'); return; }
+          }
+          const n = Math.min(CHUNK, audio.length - off);
+          BR().onChunk(String(seq), pcm16Chunk(audio, off, n));
+          totalFrames += n;
+        }
+      }
+      BR().onSegmentDone(String(seq), String(segIndex), String(totalFrames));
+    } catch (e) {
+      BR().onError(String(seq), String(e && e.message ? e.message : e));
+    }
+  };
+})();
+</script>
+</body></html>

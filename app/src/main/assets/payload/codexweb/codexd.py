@@ -2439,9 +2439,26 @@ def _screen_input_info(screen):
 _TIME_PAIR_RE = re.compile(r"(?:\d{1,2}:\d{2}|周[一二三四五六日]|昨天|星期[一二三四五六日])")
 
 
-def _screen_page_kind(screen):
-    """返回 'chat_thread'(会话页) / 'chat_list'(会话列表) / 'unknown'。纯本地。"""
+def _screen_page_kind(screen, pkg="", goal=""):
+    """返回 'chat_thread'(会话页) / 'chat_list'(会话列表) / 'unknown'。纯本地。
+
+    v8.80: 反馈包 17:47:10/17:47:52 实证——B站搜索页被误标「聊天会话页」，
+    诱导模型「直接在输入框输入并点发送」。三重否决：
+    ① 目标含播放/搜索/导航/返回等非聊天意图时直接 unknown；
+    ② 屏幕含搜索页/结果页特征（综合/番剧/热门歌曲/搜索发现等）直接 unknown；
+    ③ 视频时长 "11:06:41" 曾被 _TIME_PAIR_RE 匹配成聊天时间戳，先剥掉
+       "时:分:秒" 再判时间行，避免 B站/视频卡片伪装成聊天记录。
+    """
     s = _ZERO_WIDTH_RE.sub("", screen or "")
+    _g = _strip_quoted(goal)
+    if _g and (re.search(r"播放|听|看|搜索|搜|导航|返回|回到|回首页|上一页|打开|买|下单", _g)):
+        return "unknown"
+    if any(h in s for h in ("综合 番剧", "综合", "番剧", "搜索结果", "搜索发现",
+                            "大家都在搜", "猜你想搜", "热门歌曲", "全部结果")):
+        return "unknown"
+    if re.search(r"搜索 @\d+,\d+", s) and any(
+            h in s for h in ("综合", "直播", "热门", "推荐", "搜索发现")):
+        return "unknown"
     text_part = s.split("【可交互控件】")[0]
     rows = []   # (label, x, y)
     for ln in text_part.splitlines():
@@ -2461,13 +2478,14 @@ def _screen_page_kind(screen):
     # v6.52: "可按住转文字"是微信会话页输入框未聚焦时的常见提示文案（反馈包任务3），
     # 旧判据不认它、导致 input_marks 只有 1 而漏判会话页。纳入输入区特征。
     has_input_hint = any("按住转文字" in lab or "转文字" in lab for lab, _, _ in bottom)
-    # 聊天记录：时间戳成对出现在屏幕文字区
-    time_rows = [r for r in rows if _TIME_PAIR_RE.search(r[0])]
+    # 聊天记录：时间戳成对出现在屏幕文字区；先剔除 11:06:41 类视频时长。
+    time_rows = [r for r in rows if _TIME_PAIR_RE.search(
+        re.sub(r"\d{1,2}:\d{2}:\d{2}", "", r[0]))]
     # 会话列表：顶部有应用名/标题(y<260)，且>=3行"摘要+时间"时间散布在中段
     top = [r for r in rows if r[2] < 260]
     # v6.52: 放宽会话页判定——出现任一输入区特征(可按住转文字/输入框/+)且有聊天时间戳
     # 即判 chat_thread，不再强求 input_marks>=3。会话列表页底部是导航栏(最近用过/主屏幕/
-    # 返回)、无输入区特征，仍稳判 chat_list。判准95%场景，判不准保持 unknown 交回AI。
+    # 返回)、无输入区特征，仍稳判 chat_list。判不准保持 unknown 交回AI。
     if time_rows and (has_input_hint or has_plus or input_marks >= 1):
         return "chat_thread"
     list_times = [r for r in time_rows if 260 <= r[2] <= 2100]
@@ -3030,17 +3048,39 @@ PLAY_SUCCESS_SIGNALS = ("已为您定位", "已定位至")
 # 才允许用播放态短路；「返回一次」「打开淘宝」「导航到X」等操作指令绝不走播放判定。
 _PLAY_GOAL_INTENT_RE = re.compile(
     r"播放|听歌|听一|听首|听个|听下|听下|听《|听\"|听「|放首|放个|放一|"
-    r"看视频|看剧|看电影|看片|刷视频|刷剧|接着看|继续看|继续播|来首|来一曲")
+    r"看视频|看剧|看电影|看片|刷视频|刷剧|接着看|继续看|继续播|来首|来一曲|"
+    # v8.78: 「先从搜索框搜音乐」「搜歌」等泛音乐/内容目标虽无「播放」二字，
+    # 但系统媒体态「正在播放」就是完成证据；此前 _play_intent=False 使
+    # sense media 连续 6 次空转直到 passive_wait_stall（16:22 反馈包实证）。
+    r"音乐|歌曲|歌单|搜歌|找歌|来点歌|听音乐")
 _NON_PLAY_OP_RE = re.compile(
     r"^(?:返回|回退|后退|回到|上一页|下一步|打开|启动|进入|切到|切换|关闭|退出|"
     r"暂停|停止|结束|不需要|退下|导航|前往|去往|搜索|搜一下|搜个)")
 
 
 def _play_goal_intent(goal):
-    """目标是否确为播放/看内容类（纯本地零 token，宁可保守）。"""
+    """目标是否确为播放/看内容类（纯本地零 token，宁可保守）。
+    v8.77: 「打开B站听歌」「搜索音乐然后随机播放」这类以 打开/搜索 开头、
+    但同时带明确播放动词的目标，此前被 _NON_PLAY_OPRE 的 ^打开/^搜索 一刀否决，
+    导致 _play_intent=False、media_playing 永 False、sense media 空转 6 次
+    直到 passive_wait_stall（反馈包 13:12 / 15:57 / 15:59 三轮实证）。
+    现在仅「暂停/停止/结束/关闭/退出」开头与否定制胜词直接否决，其余按播放正则判定。
+    """
     s = str(goal or "").strip()
-    if (not s or _NON_PLAY_OP_RE.match(s)
-            or re.search(r"没有播放|没播放|不在播放|未播放|返回一下|重新选", s)):
+    if not s or re.search(r"没有播放|没播放|不在播放|未播放|返回一下|重新选", s):
+        return False
+    if re.match(r"^(?:暂停|停止|结束|关闭|退出)", s):
+        return False
+    # v8.81: 对 AI 的质疑/追问（「谁让你自动播放的？」）不是播放指令。
+    if _is_user_dialog(s):
+        return False
+    # v8.81: 用户只要「搜索音乐 / 搜首歌看看」时不是播放目标，禁止把搜索
+    # 硬编成「自动播放」。仅当同时含明确播放动词（播放/听/放一首/来一曲）才
+    # 允许搜索+播放的复合目标进入播放态判定。
+    _search_only = re.search(r"搜索|搜一下|搜个|搜搜|去搜|先搜|查找|找一下|在搜索栏", s)
+    _play_verb = re.search(r"播放|听歌|听一|听首|听个|听下|听《|听\"|听「|"
+                           r"放首|放个|放一|来首|来一曲|接着看|继续看|继续播", s)
+    if _search_only and not _play_verb:
         return False
     return bool(_PLAY_GOAL_INTENT_RE.search(s))
 
@@ -3123,6 +3163,28 @@ _GOAL_TRANSIENT_HINT = (
     "搜索结果", "相关搜索", "大家都在搜", "搜索发现", "猜你想搜", "为你推荐",
     "全部结果", "搜索历史", "历史搜索", "热门歌曲", "综合 番剧 直播",
 )
+
+# v8.80: 导航类指令豁免「内容消费类」达成/搜索页护栏。
+# 反馈包 17:47:52「返回到B站首页」、17:49:47「返回上一页」被 finish-reject
+# 误拦「当前仍在搜索结果页，尚未进入具体内容；请 tap_text 点进一条具体结果」
+# 并触发 back-limit；这类目标要的是返回，不是点进内容。
+_BACK_NAV_GOAL_RE = re.compile(
+    r"^(?:请|帮我|麻烦|再|帮我再|请再)?(?:返回|回到|回|后退|退回|回退)"
+    r"|返回.{0,12}(?:首页|主页|上一页|桌面|主界面)"
+    r"|回上一页|回到上一页|再返回一次|返回到",
+    re.I)
+
+
+def _is_back_nav_goal(goal):
+    """纯返回/导航类目标判定；复合目标（边播边返回）不豁免，纯本地零 token。"""
+    g = str(_strip_quoted(goal) or "").strip()
+    if not g or not _BACK_NAV_GOAL_RE.search(g):
+        return False
+    if _PLAY_GOAL_RE.search(g) or _SEARCH_GOAL_RE.search(g):
+        return False
+    if re.search(r"搜.{0,4}|点进|打开.*(?:播放|看)|选一(?:条|个)", g):
+        return False
+    return True
 
 
 def _strip_quoted(s):
@@ -3322,16 +3384,20 @@ def _delete_op_hint(goal):
 # 此前每轮都喂给模型属注意力稀释。词表刻意收窄——不用宽泛单字"看/刷/听"
 # （"看一下闹钟""看天气"会误命中），只认明确的播放动词短语或内容平台名。
 # 纯本地正则，普通任务恒返回 ''、零 token、零 user 段噪音。
+# v8.81: 移除旧版裸平台名/品类词（B站|音乐|视频|…）——只要提到平台或"音乐"
+# 就硬编「要点进一条具体内容并播放」，违背「用户只说搜索音乐」的真实意图。
+# 现在只认明确播放/观看动词，且纯搜索目标一律不注入播放要点，交回模型自行判断。
 _PLAY_INTENT_RE = re.compile(
-    r"播放|听歌|听音乐|看视频|看电影|看剧|看番剧|看小说|看直播|刷视频|刷抖音|"
-    r"B站|b站|哔哩哔哩|bilibili|抖音|快手|网易云|QQ音乐|酷狗|"
-    r"腾讯视频|爱奇艺|优酷|芒果TV|播客|音乐|视频")
+    r"播放|听歌|听音乐|听一|听首|听个|听下|放首|放个|放一|来首|来一曲|"
+    r"看视频|看电影|看剧|看番剧|看小说|看直播|刷视频|刷抖音|接着看|继续看|继续播")
 
 
 def _play_op_hint(goal):
     """播放/内容类任务返回"列表页vs详情页"提示；否则返回 ''（普通任务零影响）。"""
     s = str(goal or "")
     if not s or not _PLAY_INTENT_RE.search(s):
+        return ""
+    if re.search(r"搜索|搜一下|搜个|搜搜|去搜|先搜|查找|找一下|在搜索栏", s) and not _play_goal_intent(s):
         return ""
     return ("（播放/内容类任务要点：满屏标题/卡片/分类标签的是结果列表页，只是入口，"
             "要用 tap_text 点进一条具体内容而不是 finish——判断以屏幕实际状态为准，"
@@ -3450,6 +3516,32 @@ _UNCERTAIN_SAY_RE = re.compile(
     r"请告诉(?:我|用户)?(?:要|想|具体)|不确定(?:你|要|该)|无法确定(?:你|要|该)|"
     r"需要你(?:指定|告诉|确认|提供)|要搜(?:什么|哪个|哪首)|搜什么(?:歌|关键词|内容)?|"
     r"听什么(?:歌|内容)?|选哪(?:一|个|首|条)|请(?:明确|补充|指定)")
+# v8.81: 任务中途用户与 AI 的沟通/质疑/澄清，不得被本地槽位编排当成
+# 「缺关键词」挂起或塞进搜索框（反馈包 18:07:00「谁让你自动播放的？」被
+# 0-token 挂起、18:07:26「什么意思？」被当关键词搜索并中断模型解释）。
+# 命中即放行给模型对话回答，不执行设备控制；明确命令句仍走原编排流程。
+_USER_DIALOG_RE = re.compile(
+    r"谁让|什么意思|啥意思|为什么|为啥|干嘛|怎么回事|怎么了|你说(?:什么|呢|的)?|"
+    r"是不是|不是.{0,12}吗|凭什么|到底|解释(?:一下)?|说明一下|聊(?:聊|一下)|"
+    r"你好|在吗|谢谢|辛苦了|听不懂|没看懂|你是谁|你会|你能|能不能|可不可以|"
+    r"有没有搞错|搞什么|乱来|什么情况")
+_MUST_EXEC_RE = re.compile(
+    r"^(?:播放|搜索|搜一下|搜个|打开|返回|回到|去|帮我|给我|点|点击|设置|导航|"
+    r"关闭|退出|退下|结束|删除|发消息|发一句)")
+
+
+def _is_user_dialog(s):
+    """用户是在与 AI 沟通/质疑，而非下达设备控制指令。纯本地零 token。"""
+    t = str(s or "").strip()
+    if not t:
+        return False
+    if _USER_DIALOG_RE.search(t):
+        return True
+    if re.search(r"[？?]\s*$", t) and not _MUST_EXEC_RE.match(t):
+        return True
+    return False
+
+
 _PENDING_USER = {}          # 当前挂起的用户补充请求（进程内；v8.19 阶段常驻 TTL 30min）
 _PENDING_TTL = 1800.0
 
@@ -3472,6 +3564,9 @@ def _task_slot_state(goal, followup=False):
     重新选歌单等）一律不判缺槽位，避免把整句操作指令塞进 appsearch 当关键词。
     """
     s = str(goal or "")
+    # v8.81: 用户对 AI 的质疑/追问不是「缺关键词」，禁止挂起或当搜索词执行。
+    if _is_user_dialog(s):
+        return False, "", ""
     if followup or _EXPLICIT_OP_RE.match(s) or _EXPLICIT_OP_INLINE_RE.search(s):
         return False, "", ""
     # 用 _PLAY_GOAL_RE（含"听/播放/看…"动词），不用 _PLAY_INTENT_RE（含平台名，
@@ -3490,6 +3585,13 @@ def _task_slot_state(goal, followup=False):
     if (app_m and re.search(r"听歌|听音乐|放歌|播放音乐|随机播放|听小说|听书|有声书"
                             r"|听有声书|听相声|听广播|听播客", s)
             and not re.search(r"《|》|\"|「」", s)):
+        return False, "", ""
+    # v8.76: 「搜索音乐 / 在搜索栏搜索音乐 / 搜歌」已给出明确动作 + 泛品类，
+    # 在应用内搜索并本地掷骰子即可推进，不应零 token 连挂三轮追问具体内容
+    # （反馈包 13:48:46 / 13:49:01 / 13:49:16 实证）。
+    if (re.search(r"在搜索栏|点开搜索|打开搜索|搜一下|搜索|搜", s)
+            and re.search(r"音乐|歌曲|歌单|歌|视频|小说|有声书|相声|播客|内容", s)
+            and not re.search(r"什么|哪首|哪个|哪些|吗|？|\?", s)):
         return False, "", ""
     for m in _QUOTED_OBJ_RE.finditer(s):
         if m.group(1).strip() not in _GENERIC_OBJ:
@@ -3851,8 +3953,14 @@ def _stage_resume_note(goal):
     _page_line = ("当前页面：%s · %s" % (_label, _page)) if _page else ""
     if _sync_note:
         return _sync_note + ("；" + _page_line if _page_line else "") + tail
-    done = "；".join(_stage_sanitize_brief(x, 42) for x in (st.get("done") or [])[-2:])
-    brief = _stage_sanitize_brief(_stage_last_brief())
+    # v8.80: 阶段归档不得把「重试N次后仍与预期不符/已停止/暂停/失败」这类
+    # 失败或停止文案当成「已完成」带进新指令（反馈包 17:48:32 实证）。
+    _fail_mark = re.compile(r"重试\s*\d+\s*次|与预期不符|已停止|暂停|失败|未确认|止损|未成功")
+    _done_ok = [x for x in (st.get("done") or [])
+                if not _fail_mark.search(str(x or ""))]
+    done = "；".join(_stage_sanitize_brief(x, 42) for x in _done_ok[-2:])
+    _last_brief = _stage_last_brief()
+    brief = "" if _fail_mark.search(_last_brief) else _stage_sanitize_brief(_last_brief)
     parts = ["【阶段连贯·本地归档·零token】当前阶段 #%d（%s）已完成：%s"
              % (st["idx"], _label, done or "上一阶段动作")]
     if _page_line:
@@ -3872,6 +3980,17 @@ def _stage_on_task_done(goal, done_short, fg_pkg, usage=None, page="", ok=True):
     with _STAGE_LOCK:
         _stage_load()
         pkg = _stage_norm_pkg(fg_pkg) or _stage_goal_pkg(goal)
+        # v8.76: 纯打开新应用刚完成时前台可能仍是旧应用，done 里带「已打开 <新应用>」；
+        # 反查该应用包名并先归档旧阶段，禁止把新应用的文案追加进旧阶段 done
+        # （反馈包 13:12:54 B站归档混入「已打开 拼多多」实证）。
+        if ok:
+            _om = re.search(r"已打开\s*([\u4e00-\u9fa5A-Za-z0-9]{1,12})", str(done_short or ""))
+            if _om:
+                _ol = _om.group(1)
+                _tp = _stage_goal_pkg(_ol) or next(
+                    (p for p, l in _STAGE_APP_LABELS.items() if _ol == l or _ol in l), "")
+                if _tp and _STAGE_STATE.get("pkg") and _tp != _STAGE_STATE["pkg"]:
+                    pkg = _tp
         now = int(time.time())
         g, d = _stage_short(goal, 60), _stage_short(done_short, 80)
         p = _stage_short(page, 80)
@@ -5498,7 +5617,13 @@ def _match_flow_template(goal, screen=""):
                 return {"template": "play_on", "params": {"pkg": pkg, "kw": kw},
                         "steps": steps}
             return {"template": "open_search", "params": {"pkg": pkg, "kw": kw},
-                    "handoff": True, "steps": steps}
+                    "handoff": True,
+                    "handoff_note": (
+                        "【本地流程·搜索结果页·零token】已在%s搜索「%s」，结果页已显示。"
+                        "若目标含播放/点进具体内容，请基于当前结果页继续决定点哪条"
+                        "（不明确时询问用户选哪条，勿代猜）；若只是搜索，可直接 finish。"
+                        "禁止重复已执行的 openapp/输入/提交。" % (_stage_label(pkg), kw)),
+                    "steps": steps}
     # 纯打开 X
     if pkg and re.search(r"打开|启动|去|用", s) and not re.search(r"搜索|搜|播放|听|看|买|导航", s):
         return {"template": "pure_open", "params": {"pkg": pkg},
@@ -5790,8 +5915,16 @@ def compile_form_to_flow(form):
             _flow_step("s4", {"any_text": [kw]}, "tap_submit", "",
                        {"not_text": ["正在加载"], "any_text": [kw]}, "wait", 2),
         ]
+        # v8.80: 搜索模板执行完不再直接归档「已完成」截段，handoff 把结果页
+        # 交给模型决定「点进具体内容 / 询问选哪条 / 纯搜索直接 finish」。
         flow = {"template": "open_search", "params": {"pkg": app, "kw": kw},
                 "say": "已在%s搜索「%s」，结果页已显示，可直接查看。" % (_stage_label(app), kw),
+                "handoff": True,
+                "handoff_note": (
+                    "【本地流程·搜索结果页·零token】已在%s搜索「%s」，结果页已显示。"
+                    "若目标含播放/点进具体内容，请基于当前结果页继续决定点哪条"
+                    "（不明确时询问用户选哪条，勿代猜）；若只是搜索，可直接 finish。"
+                    "禁止重复已执行的 openapp/输入/提交。" % (_stage_label(app), kw)),
                 "steps": steps}
     elif tpl == "play_on" and app and kw:
         steps = [
@@ -6233,7 +6366,9 @@ def _run_flow(owner, job, flow, screen, usage_acc=None, prior_lines=None, keep_p
                         _mout = str((_mr or {}).get("out") or "")
                     except Exception:
                         pass
-                    if "正在播放" in _mout or screen_has_playback(ctx["screen"]):
+                    # v8.76: 只信系统媒体态；搜索结果页的「播放」字样曾让随机歌单假完成，
+                    # 用户下一轮质问「你播放了吗？怎么没播放呀？」（反馈包 13:11 实证）。
+                    if "正在播放" in _mout:
                         log("PlayRandom done chosen=%s" % _dice["chosen"][:48])
                         if isinstance(prior, list):
                             prior.append("已执行本地流程步骤 s5：🎲 掷骰子点选「%s」（媒体态确认播放）"
@@ -11018,6 +11153,9 @@ class Runner:
             _resume_n = 0
         _need_keyword, _slot_app, _slot_question = _task_slot_state(
             _goal_for_slot, followup=_followup)
+        # v8.81: 即使挂起续跑把对话句带进来，也不得当成「缺关键词」再追问/搜索。
+        if _is_user_dialog(goal) or _is_user_dialog(_goal_for_slot):
+            _need_keyword = False
         # v7.83: 导航消歧上下文（目的地 / 是否纠正 / 行政区划），纯本地零 token。
         _nd, _ncorr, _nregion = _nav_parse_detail(_goal_for_slot)
         _nav_ctx = ({"dest": _nd, "correction": _ncorr, "region": _nregion}
@@ -11239,6 +11377,7 @@ class Runner:
         # 说明完成依据。纯本地比较、零 token、不改 system 前缀/缓存。保守：只驳回一次。
         last_screen_sig = [""]                    # 最近一次 observe 的屏幕签名
         prev_screen_sig = [""]                    # 上一次 observe 的屏幕签名（双缓冲，用于停滞比对）
+        _ocr_skip_run = [0]                       # v8.79: 连续复用校验屏次数（上限 2，防坐标陈旧）
         stall_rejected = [0]                      # 停滞驳回次数（上限 1）
         interact_count = [0]                      # 本轮闭环真实交互动作数（tap/swipe/text/tap_text）
         # v6.5 通用目标达成校验状态：驳回上限 2 次（防 token 失控），
@@ -11513,6 +11652,10 @@ class Runner:
         _batch_queue = []
         _batch_sig = ""
         _batch_say = ""
+        # v8.80: 搜索提交后收到 pause 时给一次「结果页宽限」——先把结果页交给模型
+        # 决定点进哪条/询问用户，再在下一安全点响应暂停（pause 标志保留不丢失）。
+        _pause_grace_used = [False]
+        _last_submit_step = [0]
         # v8.55: 与主编排共用 _amap_navi_direct_once（v8.53/54 直达逻辑提为模块级），
         # 仅当主编排未提前截胡（如重试/非确定性路径）时在此补一次尝试。
         _uri_summary = _amap_navi_direct_once(
@@ -11527,11 +11670,21 @@ class Runner:
             # 保留原目标与阶段、不写失败归档；用户回复补充指令即可续跑，
             # 若再次点击活动指示器则走 stop 强制停止。
             if job.get("pause") is not None and job["pause"].is_set():
-                job["pause"].clear()
-                _pause_q = ("⏸ 任务已暂停（%s）｜可直接输入新指令继续，"
-                            "或再次点击底部活动指示器强制停止" % str(goal or "")[:40])
-                log("pause_user emitted step=%d goal=%s" % (step_no, str(goal or "")[:40]))
-                return _emit_pending(_pause_q, mode="pause")
+                # v8.80: 反馈包 17:49:18「播放2026年度top 100」在 T3 点 N9 搜索刚提交后
+                # 立刻命中 pause 安全点，模型没机会看结果页、更没机会点进具体内容。
+                # 仅对「上一轮刚提交搜索」宽限一轮，把结果页交模型决策；pause 不清零。
+                if (not _pause_grace_used[0] and step_no > 1
+                        and _last_submit_step[0] == step_no - 1
+                        and not _is_back_nav_goal(goal)
+                        and not job["stop"].is_set()):
+                    _pause_grace_used[0] = True
+                    log("pause grace step=%d 搜索结果页交模型决策一轮" % step_no)
+                else:
+                    job["pause"].clear()
+                    _pause_q = ("⏸ 任务已暂停（%s）｜可直接输入新指令继续，"
+                                "或再次点击底部活动指示器强制停止" % str(goal or "")[:40])
+                    log("pause_user emitted step=%d goal=%s" % (step_no, str(goal or "")[:40]))
+                    return _emit_pending(_pause_q, mode="pause")
             if job["stop"].is_set():
                 emit_vstep("stop", "", True, "用户已停止")
                 break
@@ -11790,7 +11943,10 @@ class Runner:
             # 纯本地零 token、只首轮一次、不进 system 前缀/五符号/缓存。判不准不注入。
             page_context_line = ""
             if step_no == 1 and not page_context_done[0]:
-                _pkind = _screen_page_kind(screen)
+                _pkind = _screen_page_kind(
+                    screen,
+                    pkg=str(getattr(self, "_va_fg_pkg", "") or ""),
+                    goal=str(goal_for_agent or ""))
                 _ptarget = _chat_target_from_goal(goal_for_agent)
                 if _pkind == "chat_thread":
                     page_context_line = ("\n\n【页面识别·本地】当前已在聊天会话页"
@@ -12279,6 +12435,18 @@ class Runner:
                             pass
                     _batch_queue.clear()
                     _batch_sig = ""
+                    # v8.79: 若当前帧已是「控制槽自身界面」，再刷新重抓只会连续拍到
+                    # 同一无效帧并把模型拖进空转（17:04:57 open workbuddy 7 次 observe 实证）。
+                    # 直接本地止损，交由用户在下一步用真实包名 openapp 重开。
+                    if _is_console_self_screen(screen):
+                        emit_vstep("policy-stop", "stale_console_frame", False,
+                                   "已拍到控制槽自身界面，停止重复识屏空转")
+                        log("policy_stop job=%s reason=stale_console_frame step=%d"
+                            % (job.get("id"), step_no))
+                        self._va_goal_unconfirmed = True
+                        return ("已执行 %d 步，当前拍到的是本控制槽自身界面、目标应用不在前台；"
+                                "已停止重复识屏与空转，请用执行历史里已成功打开过的真实包名重新打开。"
+                                % step_no)
                     emit_vstep("frame-refresh", arg[:60], True,
                                "决策帧已切换，本地识屏刷新后重选（不计点击失败）")
                     history_lines.append("   -> 【本地·未耗token·帧刷新】" + _rreject +
@@ -12537,6 +12705,9 @@ class Runner:
                         if "media" in str(arg or "") and _play_intent:
                             if "正在播放" in _sout:
                                 _media_pause_streak[0] = 0
+                                # v8.76: 本地消化的 sense media 必须同步强信号，
+                                # 否则后续轮继续 sense 空转到 passive_wait_stall（反馈包 13:12 实证）。
+                                media_playing[0] = True
                             elif "已暂停" in _sout or "未播放" in _sout:
                                 _media_pause_streak[0] += 1
                         emit_vstep("sense", arg, True, _sout or "本地系统状态")
@@ -12547,6 +12718,13 @@ class Runner:
                     except Exception:
                         pass
                     log("vision passive local action=%s count=%d" % (action, _local_passive[0]))
+                    # v8.76: 本地 sense media 已确认「正在播放」立即零 token 就地收尾，
+                    # 不再回模型反复确认把已播放状态点掉或烧到 passive_wait_stall。
+                    if _play_intent and media_playing[0] and (not _dice_need or _dice_hit):
+                        if _need_keyword:
+                            return _emit_pending(_slot_question)
+                        emit_vstep("finish", "", True, "系统媒体确认正在播放，就地确认完成")
+                        return "已完成：已进入播放页并开始播放。" + (("（" + say + "）") if say else "")
                     # 本轮 user 观察回滚，保持 agent_messages 严格 user/assistant 交替；
                     # 下轮重新观察当前屏并 append 新的 user，前缀字节稳定。
                     try:
@@ -12627,7 +12805,10 @@ class Runner:
                 or (action in ("tap_text", "tap") and arg and _slot_in_results)))
             _ask_user = bool(_UNCERTAIN_SAY_RE.search(say)
                              and action in ("wait", "none", "sense"))
-            if not _SINGLE_STEP_MODE and (_guess_kw or _ask_user or (wants_finish and _need_keyword)):
+            # v8.80: 导航类目标不做「缺关键词挂起 / 内容消费校验」。
+            _back_nav = _is_back_nav_goal(goal)
+            if not _SINGLE_STEP_MODE and not _back_nav and (
+                    _guess_kw or _ask_user or (wants_finish and _need_keyword)):
                 _q = (_slot_question if _resume_n >= 1 else
                       ((_UNCERTAIN_SAY_RE.search(say) and say) or _slot_question))
                 return _emit_pending(_q)
@@ -12662,7 +12843,7 @@ class Runner:
                 # （反馈包 1797503511959 任务1 实证：轮1 已正确 finish 却被驳回多绕 4 轮）。
                 # 播放/听/看类 _is_search_goal=False，护栏照常生效，不影响听歌/看剧场景。
                 if (not _SINGLE_STEP_MODE and looks_search and not _play_ok
-                        and not _is_search_goal
+                        and not _is_search_goal and not _back_nav
                         and finish_rejected[0] < 1):
                     finish_rejected[0] += 1
                     emit_vstep("finish-reject", "", False,
@@ -12670,10 +12851,12 @@ class Runner:
                                "请 tap_text 点进一条具体结果")
                     history_lines.append("   -> 驳回提前结束：仍在搜索结果页"
                                          "（第%d次）" % finish_rejected[0])
-                    # 驳回后本地刷新一次屏幕（零 token），给 AI 加载后的完整页面。
-                    refreshed = observe()
-                    if refreshed:
-                        screen = refreshed
+                    # v8.79: 驳回仅注入本地提示，不重复抓屏——上一动作后的校验屏
+                    # 已是最新的同一帧，直接作为下一轮决策地基（省 1 次全屏 OCR + 0 token）。
+                    if not screen:
+                        refreshed = observe()
+                        if refreshed:
+                            screen = refreshed
                     continue
                 # v6.4 P0-1: 结果验证——"原地打转假成功"拦截。
                 # 条件苛刻以守低误判：本轮有真实交互(>=1) + 最近连续两屏完全相同
@@ -12681,7 +12864,7 @@ class Runner:
                 # 再次 finish 就相信（不无限驳回）。纯本地、零 token、不动 system 前缀。
                 _stalled = (interact_count[0] > 0
                             and prev_screen_sig[0] and prev_screen_sig[0] == last_screen_sig[0]
-                            and not _play_ok
+                            and not _play_ok and not _back_nav
                             and stall_rejected[0] < 1)
                 if not _SINGLE_STEP_MODE and _stalled:
                     stall_rejected[0] += 1
@@ -12697,7 +12880,8 @@ class Runner:
                 # 本轮若已被搜索页/停滞护栏驳回过则跳过，避免一次 finish 连驳多次。
                 _already_rejected = (finish_rejected[0] + stall_rejected[0]) > 0
                 _verdict = "unknown"
-                if not _SINGLE_STEP_MODE and not _already_rejected and goal_reject_count[0] < 2:
+                if (not _SINGLE_STEP_MODE and not _already_rejected
+                        and goal_reject_count[0] < 2 and not _back_nav):
                     _verdict, _why = goal_achieved(goal, screen, media_playing[0], confirm_seen=delete_confirm_seen[0], did_text=did_text[0])
                     if _verdict == "not_yet":
                         goal_reject_count[0] += 1
@@ -13173,6 +13357,14 @@ class Runner:
                 if (_play_intent and action == "sense" and ok
                         and "系统媒体状态：正在播放" in out):
                     media_playing[0] = True
+                    # v8.78: 模型往返 sense media 已拿到系统播放强证据后必须就地收尾，
+                    # 不再把问题交回模型反复「确认是否播放」烧到 passive_wait_stall
+                    # （16:22「。先从搜索框搜音乐」T7..T12 连续 6 次 sense 实证）。
+                    if (not _dice_need or _dice_hit) and not job["stop"].is_set():
+                        if _need_keyword:
+                            return _emit_pending(_slot_question)
+                        emit_vstep("finish", "", True, "系统媒体确认正在播放，就地确认完成")
+                        return "已完成：已进入播放页并开始播放。" + (("（" + say + "）") if say else "")
             # v160: 导航/点击类动作后给页面一点渲染时间再 observe（零 token）。
             # v6.6.10: 反馈包 FILE_1797293202575 显示每步固定 1.2s 空等偏长——
             # 删除确认框这类弹窗是瞬时弹出的，1.2s 纯浪费；而 observe 自身 OCR 已
@@ -13233,17 +13425,27 @@ class Runner:
                                         _fgot, arg))
                     except Exception:
                         pass
-            # v8.10 大胆提速：同屏确定组合（点输入框→输入、输入→点发送/提交/回车）
-            # 跳过中间全屏 OCR（1.3~3.8s/次），只在批次最后一步或跳转/失败时观察一次；
-            # 信息量不降（最终屏仍完整识别），单步动作行为逐字节不变。
+            # v8.10 大胆提速 + v8.79 校验屏复用：完成一个动作抓到的校验屏直接作为
+            # 下一个同屏动作的地基，不再重复全屏 OCR（1.3~3.8s/次）。
+            # 仅当动作成功、下一动作是同屏定位/输入类、当前非加载态、提交类动作不跳过、
+            # 且连续复用 <=2 次时生效，杜绝陈旧坐标与漏看跳转。
             _next_step = _batch_queue[0] if _batch_queue else None
-            _same_screen_pair = (
-                ok and _next_step is not None and
-                ((action in ("tap_node", "tap_text", "tap") and
-                  _next_step.get("action") == "text") or
-                 (action == "text" and
-                  _next_step.get("action") in ("tap_node", "tap_text", "tap", "key")))
+            _na79 = str((_next_step or {}).get("action") or "")
+            _narg79 = str((_next_step or {}).get("arg") or "")
+            _submit_next79 = (_na79 == "key" and _narg79.strip().upper() == "ENTER") or (
+                _na79 in ("tap_node", "tap_text", "tap") and
+                any(k in _narg79 for k in ("搜索", "提交", "确定", "发送", "GO")))
+            _same_screen_pair = bool(
+                ok and _next_step is not None and _ocr_skip_run[0] < 2
+                and not _is_loading_screen(screen) and not _submit_next79
+                and (
+                    (action in ("tap_node", "tap_text", "tap") and
+                     _na79 in ("text", "tap_node", "tap_text", "tap")) or
+                    (action == "text" and
+                     _na79 in ("tap_node", "tap_text", "tap", "key"))
+                )
             )
+            _ocr_skip_run[0] = (_ocr_skip_run[0] + 1) if _same_screen_pair else 0
             # v8.25: 标记提交类动作（待首帧 OCR 若未离开旧屏则本地 0.5s 步进等待）
             # 与「点开了结果条目」（媒体态本地确认 finish，省掉多轮 sense 模型往返）。
             _is_submit_act = ok and (
@@ -13251,6 +13453,8 @@ class Runner:
                 (action == "key" and str(arg).strip().upper() == "ENTER") or
                 (action in ("tap_node", "tap_text", "tap") and
                  any(k in str(arg) for k in ("搜索", "提交", "确定", "发送", "GO"))))
+            if _is_submit_act and ok:
+                _last_submit_step[0] = step_no
             if _is_submit_act and not _same_screen_pair:
                 _submit_wait[0] = 2
                 _submit_wait[1] = _screen_signature(screen)

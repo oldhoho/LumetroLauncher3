@@ -410,12 +410,14 @@ class ShortcutBindingEditor(private val context: Context) {
             "🔒 隐藏并锁定（「隐藏/锁定」键长按）",
             "屏幕取字",
             "剪贴板取字",
-            "📌 Pin 池"
+            "📌 Pin 池",
+            "🚗 驾驶模式开关"
         )
         val vals = arrayOf(
             B.FROZEN_LIST, B.UNFROZEN_LIST, B.ALL_LIST,
             B.ONE_KEY_FREEZE, B.POWER_SAVE, B.LOCK_MODE,
-            B.SCREEN_CONTENT, B.CLIPBOARD_CONTENT, B.PIN_POOL
+            B.SCREEN_CONTENT, B.CLIPBOARD_CONTENT, B.PIN_POOL,
+            B.DRIVE_MODE
         )
         MenuAlphaBuilder(context)
             .setTitle("九键长按动作")

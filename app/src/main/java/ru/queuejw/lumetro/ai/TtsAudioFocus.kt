@@ -53,8 +53,11 @@ object TtsAudioFocus {
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> notifyLost()
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> notifyLost()
+            // v8.88: CAN_DUCK 的语义是「允许继续播放、仅临时压低音量」。此前把它与
+            // LOSS 同等对待直接停止朗读，vivo 上输入法/语音输入/系统提示音频繁触发
+            // duck，会把刚起播的 LtVox瞬间掐断，表现为「有 PCM 却完全没声音」。
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {}
             // AUDIOFOCUS_GAIN 不自动恢复朗读，见类注释
         }
     }
@@ -77,6 +80,10 @@ object TtsAudioFocus {
             .getSystemService(Context.AUDIO_SERVICE) as? AudioManager).also { audioManager = it }
             ?: return false
 
+        // 同一朗读者重复申请（例如 AiSpeaker 与LtVox 引擎共用焦点）直接幂等返回，
+        // 避免覆盖 focusRequest 造成前一个焦点请求泄漏、后续朗读拿不到焦点。
+        if (this.owner === owner && onLost != null) return true
+
         // 切换朗读者（例如自动朗读中点了一条消息的「朗读」）：先让旧的停下。
         // 注意这里不恢复媒体——旧的暂停标记要由接管的新朗读者在结束时统一恢复。
         if (this.owner != null && this.owner !== owner) notifyLost()
@@ -88,7 +95,8 @@ object TtsAudioFocus {
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        // v8.86: 与 LtVox AudioTrack 同为 USAGE_MEDIA，避免 ROM 独立助手音量流静音
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )

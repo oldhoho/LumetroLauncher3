@@ -89,11 +89,6 @@
             android:exported="true"
             android:windowSoftInputMode="adjustResize" />
 
-        <activity
-            android:name=".ai.CodexHubActivity"
-            android:theme="@style/Theme.AppCompat.NoActionBar"
-            android:exported="false" />
-
         <!-- WebView 版 CodexWeb 运行时：内置 proot 后端的页面壳。
              v6.87: HOME 归属从本 AI 窗迁回空白 MainActivity——按 HOME 键回到真正的空白桌面；
              本主界面（悬浮面板）改由工作台左侧搜索键 / 工作台上滑随时呼出（显式 Intent）。

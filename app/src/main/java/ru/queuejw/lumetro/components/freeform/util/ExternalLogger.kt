@@ -65,6 +65,10 @@ object ExternalLogger {
         }
         log("ExternalLogger", "device=${Build.MANUFACTURER} ${Build.MODEL} android=${Build.VERSION.RELEASE} api=${Build.VERSION.SDK_INT}")
 
+        // v8.70: 无 Java 堆栈的 native/系统级进程重启检测——上次心跳距今 <90s 即疑似异常重启，
+        // 强制落盘 [FATAL]，避免反馈包再次出现「只有 a11y connected 却无崩溃点」的盲区。
+        checkUnexpectedRestart(context)
+
         if (!crashHandlerInstalled) {
             crashHandlerInstalled = true
             val previous = Thread.getDefaultUncaughtExceptionHandler()
@@ -82,6 +86,31 @@ object ExternalLogger {
                 previous?.uncaughtException(thread, throwable)
             }
         }
+    }
+
+    private const val LIVENESS_PREFS = "lumetro_liveness"
+    private const val KEY_LAST_BEAT = "last_beat_ms"
+
+    /** 关键动作心跳（零 I/O 负担，仅写 SharedPreferences）。 */
+    fun beat() {
+        val ctx = appContext ?: return
+        try {
+            ctx.getSharedPreferences(LIVENESS_PREFS, Context.MODE_PRIVATE).edit()
+                .putLong(KEY_LAST_BEAT, System.currentTimeMillis()).apply()
+        } catch (_: Throwable) {}
+    }
+
+    private fun checkUnexpectedRestart(context: Context) {
+        try {
+            val sp = context.applicationContext.getSharedPreferences(LIVENESS_PREFS, Context.MODE_PRIVATE)
+            val last = sp.getLong(KEY_LAST_BEAT, 0L)
+            val now = System.currentTimeMillis()
+            val gap = now - last
+            if (last > 0L && gap in 1..90_000L) {
+                log("FATAL", "suspected native/system process restart: gap=${gap}ms since last beat", force = true)
+            }
+            sp.edit().putLong(KEY_LAST_BEAT, now).apply()
+        } catch (_: Throwable) {}
     }
 
     /** 单条追加日志。线程安全，任何异常都吞掉，绝不影响业务。 */

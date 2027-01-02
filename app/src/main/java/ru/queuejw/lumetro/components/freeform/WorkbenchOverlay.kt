@@ -1051,16 +1051,6 @@ cachedAppsHash = apps.hashCode()
     onPowerSaveRequested = {
     showDimOverlay()
 },
-    // v3.2.18: 竖屏用原生 AI 窗取代九键面板
-    useAiWindow = true,
-    onAiAppQuery = { q ->
-        // 输入即进入搜索模式；匹配为零（空串）时恢复工作台常驻应用
-        isSearchMode = q.isNotEmpty()
-        preCreatedAppListPanel?.matchAppsFromAiQuery(q)
-        // v5.4: 清空输入框 → 工作台复位（分页归零 + 恢复默认槽位）
-        if (q.isEmpty()) resetWorkbench()
-    },
-    aiWindowBoundsProvider = { computeAiWindowBounds() }
 )
 
 
@@ -1538,27 +1528,6 @@ fun showAppsList(keepFloat: Boolean = false, filterOverride: String = "") {
         }
     }
 
-    /** v3.2.18: AI 窗取代九键面板，沿用同一套面板尺寸/位置参数（宽/高比 + 垂直偏移）。 */
-    private fun computeAiWindowBounds(): android.graphics.Rect {
-        val sw = context.resources.displayMetrics.widthPixels
-        val sh = context.resources.displayMetrics.heightPixels
-        val widthRatio = settings.appListWidthRatio.coerceIn(0.5f, 1.0f)
-        // v3.2.21: 上限从 2.0 压到 1.0，窗口不得高于可用区，避免盖住底部手势条
-        val heightRatio = settings.appListHeightRatio.coerceIn(0.1f, 1.0f)
-        val verticalOffset = settings.appListVerticalOffset.coerceIn(-400, 400).dpToPx()
-        val appsWidth = (sw * widthRatio).toInt()
-        val workbenchHeight = settings.height.dpToPx()
-        // 底部给系统手势条留安全区（约 32dp），窗口底边不得超过它
-        val gestureSafeBottom = sh - 32.dpToPx()
-        val availableHeight = (gestureSafeBottom - workbenchHeight).coerceAtLeast(1)
-        val appsHeight = (availableHeight * heightRatio).toInt().coerceAtLeast(1)
-        val topMargin = ((availableHeight - appsHeight) / 2) + verticalOffset
-        val left = ((sw - appsWidth) / 2).coerceAtLeast(0)
-        // top 上限钳制：窗口底边不越过手势安全区
-        val top = topMargin.coerceIn(0, (gestureSafeBottom - appsHeight).coerceAtLeast(0))
-        return android.graphics.Rect(left, top, left + appsWidth, top + appsHeight)
-    }
-
     private fun showPreCreatedAppList(pendingFilter: String = "", displayApps: List<App> = emptyList()) {
         val startTime = System.currentTimeMillis()
         perfLog("showPreCreatedAppList START")
@@ -1839,14 +1808,6 @@ if (snapFB.isEmpty()) {
     onPowerSaveRequested = {
     showDimOverlay()
 },
-    useAiWindow = true,
-    onAiAppQuery = { q ->
-        isSearchMode = q.isNotEmpty()
-        preCreatedAppListPanel?.matchAppsFromAiQuery(q)
-        // v5.4: 清空输入框 → 工作台复位（分页归零 + 恢复默认槽位）
-        if (q.isEmpty()) resetWorkbench()
-    },
-    aiWindowBoundsProvider = { computeAiWindowBounds() }
 )
             preCreatedAppListPanel = panel
 
@@ -1904,13 +1865,8 @@ if (snapFB.isEmpty()) {
         }
     }
 
-    /**
-     * 跳上层 Activity（设置/Web/控制台）前收起所有瞬时浮层。
-     * 竖屏 AI 窗是独立浮窗、不走 isAppsPanelShowing，必须显式隐藏；
-     * 运行日志浮层与 AI 窗会盖在新开的 Activity 上，一并收起。
-     */
+    /** 跳上层 Activity（设置/Web/控制台）前收起所有瞬时浮层。 */
     private fun hideTransientOverlays() {
-        runCatching { preCreatedAppListPanel?.hideAiWindow() }
         runCatching { hideAppsList() }
         runCatching { ru.queuejw.lumetro.components.core.ai.AiLogOverlay.hideActive() }
     }
@@ -1961,26 +1917,7 @@ if (snapFB.isEmpty()) {
     }
 
     fun toggleAppsList() {
-        // v7.02: 应用列表/AI 窗属于悬浮窗外动作，先收起悬浮窗。
-        hideFloatForOutsideAction()
-        // v3.2.18: 竖屏——九键面板已被原生 AI 窗取代，toggle AI 窗；横屏仍走九键面板。
-        if (portraitAiMode) {
-            val panel = preCreatedAppListPanel
-            if (panel?.isAiWindowVisible() == true) {
-                panel.hideAiWindow()
-                // 收起 AI 窗后清空匹配、恢复工作台常驻应用
-                isSearchMode = false
-                appSlots.clear()
-                appSlots.addAll(workbenchAppSlots)
-                currentPage = 0
-                refreshAppSlots()
-                updatePageIndicator()
-            } else {
-                AiConsoleClient.init(context)
-                panel?.showAiWindow()
-            }
-            return
-        }
+        // v8.84: 废弃的独立 AI 窗分支已清理；竖屏 AI 入口统一由 showAppsList → WebConsoleActivity 承担。
         if (isAppsPanelShowing) {
             hideAppsList()
         } else {
@@ -2125,10 +2062,8 @@ private inner class GestureContainer(
     override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
         when (event.action) {
             MotionEvent.ACTION_DOWN -> {
-                // 工作台被触摸 = AI 窗外的操作，主动收起 AI 窗
-                // （工作台是更高层的 ACCESSIBILITY_OVERLAY，AI 窗收不到外部触摸）
-                ru.queuejw.lumetro.ai.NativeAiChatWindow.hideActive()
-                ru.queuejw.lumetro.web.WebAiChatWindow.hideActive()
+                // 工作台被触摸 = AI 窗外的操作（真机 AI 窗 = WebConsoleActivity 浮层，
+                // 由 ACCESSIBILITY_OVERLAY 窗口快照差集负责让出）
                 touchStartX = event.x
                 touchStartY = event.y
                 touchStartRawX = event.rawX

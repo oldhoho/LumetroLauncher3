@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -41,6 +42,66 @@ import kotlin.math.roundToInt
 // v8.41 P2-9: 收键盘节流，规避 Android 16 InputMethodManager.hideSoftInputFromWindow
 // 与 ViewGroup.hasWindowInsetsAnimationCallback 的竞态 NPE（反馈包 20:07:11）。
 private var lastHideImeMs = 0L
+// v8.71: 反馈包实证「结束」按钮在一次操作中 16~22ms 内被连发 3 次，
+// 随后紧接无 Java 堆栈的进程重启；对结束/朗读开关做去重防抖。
+private var lastEndClickMs = 0L
+private var lastSpeakClickMs = 0L
+
+/**
+ * v8.95: 询问窗双层退出识别（本地零 token，不碰 codexd.py 红线）。
+ *
+ * 后端 `_END_SESSION_RE` 仅整句匹配有限口令，口语化表达（「那我退下啦」「先这样吧」
+ * 「没别的事了」「不用麻烦了」等）会漏过并让模型回一句「那我退下啦，有事情再告诉我」。
+ * 这里user 侧扩展匹配 + model 侧告别语兜底，任一命中即关闭询问窗并清挂起态。
+ */
+private val EXIT_DEVICE_ACTION_RE = Regex(
+    """退出(?:导航|播放|音乐|视频|应用|程序|微信|账号|登录)|"""
+    + """结束(?:导航|播放|音乐|视频|任务执行)|"""
+    + """关闭(?:导航|播放|音乐|视频|应用|程序|窗口|页面|蓝牙|WiFi|Wi-Fi)"""
+)
+private val EXIT_NEGATE_RE = Regex(
+    """(?:不要|别|暂不|先别)(?:退出|退下|结束|关闭|停)|还要|继续(?:做|执行|播放|打开|搜)"""
+)
+private val EXIT_USER_STRICT_RE = Regex(
+    """^(?:那)?\s*(?:我|你)?\s*(?:就)?\s*"""
+    + """(?:不需要(?:了|啦|了啦)?|不用(?:了|啦|了吧|了啦|麻烦了|帮我了|了谢谢|谢谢|谢谢啦)?|"""
+    + """不必(?:了)?|没事(?:了|啦|吧)?|没别的事(?:了|啦)?|没(?:别的)?了|够了|"""
+    + """就这样(?:吧|哈|了|了哈)?|先这样(?:吧|哈|了)?|到此为止|算了(?:吧|了)?|"""
+    + """不弄(?:了|啦)?|不搞(?:了|啦)?|别弄(?:了|啦)?|别做(?:了|啦)?|停(?:吧|了|下|下吧)?|"""
+    + """退下(?:吧|了|啦|了啦)?|我退(?:下|了)|你退(?:下|吧)|撤(?:吧|了)?|下线(?:吧)?|"""
+    + """结束(?:吧|了|任务(?:了)?|会话(?:了)?|对话(?:了)?)?|"""
+    + """关闭(?:吧|会话|对话)?|退出(?:吧|会话|对话)?|"""
+    + """拜拜|再见|886|bye|done|finish|ok(?:了|啦)?|好(?:了|吧|啦|了哈)|行(?:了|吧|啦)|"""
+    + """得嘞|妥了|可以了|谢谢(?:啦|了)?(?:不用|不用了)?|不用啦|不用了哈)"""
+    + """\s*[。！？!?~～，,、\s]*$""",
+    RegexOption.IGNORE_CASE
+)
+private val EXIT_USER_PHRASE_RE = Regex(
+    """(?:那我退下|(?:我|你)退下(?:啦|了|吧)|不用(?:了|啦|麻烦|帮我)|不需要(?:了|啦)|"""
+    + """先这样(?:吧|哈)|没别的事|没事了|有事情再告诉我|有需要再叫我)|"""
+    + """(?:结束|关闭|退出)(?:本次|当前)?(?:会话|对话)""",
+    RegexOption.IGNORE_CASE
+)
+/** 模型/编排层表达「收工告别」时的措辞，命中即认定会话已收束。 */
+private val EXIT_MODEL_REPLY_RE = Regex(
+    """(?:退下(?:啦|了|吧)|有(?:什么|事情|事|需要|需要我)?(?:再|随时|另行)?(?:告诉|叫|喊|找|吩咐)(?:我)?|"""
+    + """那我先(?:退下|走|歇|不打扰)|不打扰(?:你|您)了|我(?:先)?歇着(?:了|吧)|"""
+    + """随时(?:叫|喊|找)我|等你(?:吩咐|需要)|(?:会话|任务)(?:已|已经)?(?:关闭|结束))"""
+)
+
+private fun isExitUserIntent(raw: String): Boolean {
+    val s = raw.trim()
+    if (s.isEmpty()) return false
+    if (EXIT_NEGATE_RE.containsMatchIn(s)) return false
+    if (EXIT_DEVICE_ACTION_RE.containsMatchIn(s) && !EXIT_USER_STRICT_RE.matches(s)) return false
+    return EXIT_USER_STRICT_RE.matches(s) || EXIT_USER_PHRASE_RE.containsMatchIn(s)
+}
+
+private fun isExitModelReply(raw: String): Boolean {
+    val s = raw.trim()
+    if (s.isEmpty() || EXIT_NEGATE_RE.containsMatchIn(s)) return false
+    return EXIT_MODEL_REPLY_RE.containsMatchIn(s)
+}
 
 /**
  * v7.79: 挂起态专用顶层内联问答条，独立于无障碍服务与 AiLogOverlay 生命周期。
@@ -57,6 +118,22 @@ object PendingStickyBar {
     private const val TAG = "PendingBar"
 
     private val main = Handler(Looper.getMainLooper())
+
+    init {
+        DriveModeController.setListener(object : DriveModeController.Listener {
+            override fun onAutoReadChanged(enabled: Boolean) {
+                main.post { refreshSpeakChip() }
+            }
+            override fun onDriveModeChanged(enabled: Boolean) {
+                main.post {
+                    // v8.90: 退出驾驶模式只收光条视觉层，进行中的语音判停/自动发送照常闭环
+                    if (!enabled) KeyboardVoiceBubble.hideVisualOnly()
+                    KeyboardVoiceBubble.refreshAppearance()
+                    refreshSpeakChip()
+                }
+            }
+        })
+    }
     @Volatile
     private var container: LinearLayout? = null
     @Volatile
@@ -80,7 +157,6 @@ object PendingStickyBar {
     private var recognizing = false
     private var voicePulse: ValueAnimator? = null
     private var pendingMicRetry = false
-    private var tts: TextToSpeech? = null
 
     /** 是否已挂上或已请求挂载（供 AiLogOverlay 让位，避免 post 时序竞争造成双条）。 */
     @JvmStatic
@@ -142,12 +218,31 @@ object PendingStickyBar {
         if (text.isNotBlank()) main.post { submit(ctx, text) }
     }
 
-    /** v8.67: 询问窗作为键盘语音大图标的输入宿主。 */
+    /** v8.67 / v8.68: 询问窗作为键盘语音大图标的输入宿主。 */
     private fun stickyVoiceHost(): KeyboardVoiceBubble.VoiceHost =
         object : KeyboardVoiceBubble.VoiceHost {
             override fun currentText(): String = currentInputText()
             override fun submit(text: String) {
                 if (text.isNotBlank()) main.post { submit(appContext ?: return@post, text) }
+            }
+            override fun clearText() {
+                main.post { editView?.setText("") }
+            }
+            /** v8.89: 把半透明光效精确覆盖在询问窗原生 EditText 上层。 */
+            override fun inputRect(): Rect? {
+                val e = editView ?: return null
+                if (e.width <= 0 || e.height <= 0) return null
+                val loc = IntArray(2)
+                e.getLocationOnScreen(loc)
+                return Rect(loc[0], loc[1], loc[0] + e.width, loc[1] + e.height)
+            }
+            /** v8.90: 右侧热区只占输入行尾部，承载点按说话/长按驾驶模式。 */
+            override fun hotRect(): Rect? {
+                val r = inputRect() ?: return null
+                val e = editView ?: return null
+                val w = minOf((e.context.resources.displayMetrics.density * 82).roundToInt(),
+                    (r.width() * 0.30f).toInt().coerceAtLeast((e.context.resources.displayMetrics.density * 48).roundToInt()))
+                return Rect(r.right - w, r.top, r.right, r.bottom)
             }
         }
 
@@ -189,17 +284,32 @@ object PendingStickyBar {
         else -> 0xFF9EFFB0.toInt()
     }
 
-    private fun headText(): String =
-        if (voiceLive) "🎧 语音实时对话 · 开口即可插话"
-        else if (barHead.isNotBlank()) barHead
-        else if (barMode == "pause") "⏸ 任务已暂停 · 再点活动指示器强制停止"
-        else if (barMode == "followup") "✅ 已完成 · 下一步？" else "❓ 等你补充 · 直接在此回答"
-
-    private fun hintText(): String = when (barMode) {
-        "pause" -> "输入或说出新指令继续"
-        "followup" -> "输入或说出下一步指令"
-        else -> "输入或说出关键词"
+    /** v8.76: 像人与人对话一样只留极短抬头，彻底隐藏「阶段 N · 已归档 M 阶段」机器抬头。 */
+    private fun headText(): String = when {
+        voiceLive -> "🎧 语音对话中"
+        barMode == "pause" -> "⏸ 已暂停"
+        barMode == "followup" -> "接下来？"
+        else -> "请说"
     }
+
+    /** v8.72: 像人与人对话一样简短，只留一句核心结果，不堆阶段/页面元素/提示尾巴。 */
+    private fun compactQuestion(raw: String): String {
+        var s = raw.trim()
+        val pageIdx = s.indexOf("当前页面：")
+        if (pageIdx >= 0) {
+            val end = s.indexOf('。', pageIdx)
+            s = (if (end > pageIdx) s.substring(end + 1) else s.substring(pageIdx)).trim()
+        }
+        val cut = listOf("阶段内继续下指令", "请继续下指令", "还需要做什么").firstOrNull { s.contains(it) }
+        if (cut != null) s = s.substring(0, s.indexOf(cut)).trim()
+        s = s.replace("✅", "").replace("✔", "").replace("✨", "").trim()
+        val dot = s.indexOf('。')
+        if (dot in 6..40) s = s.substring(0, dot).trim()
+        if (s.length > 32) s = s.take(32).trimEnd() + "…"
+        return s.ifBlank { raw.take(24) }
+    }
+
+    private fun hintText(): String = "说点什么…"
 
     @JvmStatic
     fun hide(ctx: Context? = null) {
@@ -245,6 +355,14 @@ object PendingStickyBar {
     }
 
     private fun attach(ctx: Context, rawQuestion: String) {
+        // v8.95: 模型/编排层已给出告别语（如「那我退下啦，有事情再告诉我」），
+        // 说明会话已收束，直接关掉询问窗，不再让用户手动点结束。
+        if (isExitModelReply(rawQuestion)) {
+            ExternalLogger.log(TAG, "model farewell -> close bar q=${rawQuestion.take(60)}", force = true)
+            try { AiConsoleClient.clearPending() } catch (_: Throwable) {}
+            hide(ctx)
+            return
+        }
         val question = splitStage(rawQuestion)
         if (!voiceLive && !AiConsoleClient.isPending()) {
             hide(ctx)
@@ -256,14 +374,23 @@ object PendingStickyBar {
             val fresh = question != lastQuestion
             lastQuestion = question
             applyAccent(c)
-            headView?.text = headText()
-            questionView?.text = question.take(110).also { lastQuestionText = it }
+            headView?.visibility = View.GONE
+            questionView?.text = compactQuestion(question).also { lastQuestionText = it }
             editView?.hint = hintText()
-            if (fresh && !voiceLive) focusAndShowKeyboard(ctx, c)
+            if (fresh && !voiceLive) {
+                focusAndShowKeyboard(ctx, c)
+                onFreshQuestion(ctx)
+            }
             if (!voiceLive) {
                 KeyboardVoiceBubble.setMode(KeyboardVoiceBubble.MODE_STICKY, 0)
                 KeyboardVoiceBubble.setHost(stickyVoiceHost())
                 KeyboardVoiceBubble.show(ctx)
+                KeyboardVoiceBubble.bringToFront(true)
+                // v8.89: 驾驶模式开启时，每次打开询问窗默认激活语音输入；
+                // 自动朗读开启的情况由 onFreshQuestion 在播报结束后激活，避免抢麦。
+                if (DriveModeController.isDriveMode() && !DriveModeController.isAutoRead(ctx)) {
+                    KeyboardVoiceBubble.autoStartVoice(ctx)
+                }
             }
             scheduleWatch(ctx)
             return
@@ -274,20 +401,31 @@ object PendingStickyBar {
             root.alpha = 0f
             root.translationY = -dp(ctx, 16).toFloat()
             wm.addView(root, lp)
+            // v8.90: 新询问窗 addView 后排在光条之上，立即把两层语音浮层提级到最上层
+            KeyboardVoiceBubble.bringToFront(true)
             root.animate().alpha(1f).translationY(0f)
                 .setDuration(240).setInterpolator(DecelerateInterpolator()).start()
             appContext = ctx
             container = root
             lastQuestion = question
-            ExternalLogger.log(TAG, "addView OK pos=TOP x=${lp.x} y=${lp.y} mode=$barMode type=${lp.type} h=${lp.height} w=${lp.width} q=${question.take(60)}", force = true)
+            ExternalLogger.log(TAG, "addView OK pos=TOP x=${lp.x} y=${lp.y} mode=$barMode type=${lp.type} h=${lp.height} w=${lp.width} shown=${compactQuestion(question)} rawLen=${question.length}", force = true)
             root.post {
                 ExternalLogger.log(TAG, "measured w=${root.width} h=${root.height} y=${lp.y}", force = true)
             }
-            if (!voiceLive) focusAndShowKeyboard(ctx, root)
+            if (!voiceLive) {
+                focusAndShowKeyboard(ctx, root)
+                onFreshQuestion(ctx)
+            }
             if (!voiceLive) {
                 KeyboardVoiceBubble.setMode(KeyboardVoiceBubble.MODE_STICKY, 0)
                 KeyboardVoiceBubble.setHost(stickyVoiceHost())
                 KeyboardVoiceBubble.show(ctx)
+                KeyboardVoiceBubble.bringToFront(true)
+                // v8.89: 驾驶模式开启时，每次打开询问窗默认激活语音输入；
+                // 自动朗读开启的情况由 onFreshQuestion 在播报结束后激活，避免抢麦。
+                if (DriveModeController.isDriveMode() && !DriveModeController.isAutoRead(ctx)) {
+                    KeyboardVoiceBubble.autoStartVoice(ctx)
+                }
             }
             scheduleWatch(ctx)
         } catch (e: Exception) {
@@ -301,6 +439,29 @@ object PendingStickyBar {
         (c.background as? GradientDrawable)?.setStroke(dp(c.context, 1), accentColor())
         (headView?.background as? GradientDrawable)?.setColor(
             (accentColor() and 0x00FFFFFF) or 0x22000000)
+    }
+
+    /** v8.68: 「🔊 朗读」单次动作 → 「🔊 自动朗读」持久化开关。 */
+    private fun refreshSpeakChip() {
+        val v = speakView ?: return
+        val on = DriveModeController.isAutoRead(v.context)
+        v.text = if (on) "🔊 自动朗读" else "🔊 朗读"
+        v.setTextColor(Color.parseColor(if (on) "#FF6EE7B7" else "#FFC8D4DC"))
+        (v.background as? GradientDrawable)?.apply {
+            setColor(Color.parseColor(if (on) "#FF173A2D" else "#FF262A2E"))
+            setStroke(dp(v.context, 1), Color.parseColor(if (on) "#FF6EE7B7" else "#FF454A50"))
+        }
+    }
+
+    /** 新问题出现：自动朗读开关 ON 时本地 TTS 播报；驾驶模式在播报后自动开语音。 */
+    private fun onFreshQuestion(ctx: Context) {
+        if (DriveModeController.isAutoRead(ctx)) {
+            speakQuestion(ctx) {
+                if (DriveModeController.isDriveMode()) KeyboardVoiceBubble.autoStartVoice(ctx)
+            }
+        } else if (DriveModeController.isDriveMode()) {
+            KeyboardVoiceBubble.autoStartVoice(ctx)
+        }
     }
 
     /** 原项目 AiChatOverlay 风格 chip 按钮：深色圆角描边 + 强调色文字。 */
@@ -323,6 +484,8 @@ object PendingStickyBar {
     private fun buildView(ctx: Context, question: String): LinearLayout {
         val accent = accentColor()
         val head = TextView(ctx).apply {
+            // v8.72: 去掉「阶段 N · 已归档 M 阶段」抬头，对话更简洁
+            visibility = View.GONE
             text = headText()
             textSize = 12f
             setTextColor(accent)
@@ -366,8 +529,8 @@ object PendingStickyBar {
         }
         headView = head
         val q = TextView(ctx).apply {
-            text = question.take(110).also { lastQuestionText = it }
-            textSize = 11.5f
+            text = compactQuestion(question).also { lastQuestionText = it }
+            textSize = 14f
             setTextColor(Color.parseColor("#FFE8E8E8"))
             maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -399,9 +562,24 @@ object PendingStickyBar {
         // v8.67: 移除 🎤 语音 / 🔍 自检 chip，语音统一由键盘上沿大图标承担；
         // 输入栏独立成行，操作按钮另起一行，避免挤在同一行导致输入框过窄。
         val speak = chip(ctx, "🔊 朗读", Color.parseColor("#FFC8D4DC"), 58).apply {
-            setOnClickListener { speakQuestion(ctx) }
+            setOnClickListener {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastSpeakClickMs < 400L) return@setOnClickListener
+                lastSpeakClickMs = now
+                val next = !DriveModeController.isAutoRead(ctx)
+                DriveModeController.setAutoRead(ctx, next)
+                refreshSpeakChip()
+                if (next) {
+                    speakQuestion(ctx) {
+                        if (DriveModeController.isDriveMode()) KeyboardVoiceBubble.autoStartVoice(ctx)
+                    }
+                } else {
+                    releaseTts()
+                }
+            }
         }
         speakView = speak
+        refreshSpeakChip()
         val send = chip(ctx, "发送", Color.parseColor("#FF101010"), 56).apply {
             (background as? GradientDrawable)?.apply {
                 setColor(accent)
@@ -411,7 +589,15 @@ object PendingStickyBar {
         }
         val done = chip(ctx, "结束", Color.parseColor("#FFE8E8E8"), 52).apply {
             setOnClickListener {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastEndClickMs < 600L) {
+                    ExternalLogger.log(TAG, "inline end button ignored: debounce ${now - lastEndClickMs}ms", force = true)
+                    return@setOnClickListener
+                }
+                lastEndClickMs = now
+                isEnabled = false
                 ExternalLogger.log(TAG, "inline end button click", force = true)
+                DriveModeController.exitDriveMode(ctx)
                 hide(ctx)
                 try { AiConsoleClient.endSession() } catch (_: Throwable) {}
             }
@@ -554,12 +740,17 @@ object PendingStickyBar {
             }
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
+        val drive = DriveModeController.isDriveMode()
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            // B 层：系统 ASR 可用时的端点参数调优（官方注明部分识别器可能忽略，仅作辅助）
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                if (drive) 800L else 1200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
         }
         try {
             sr.startListening(intent)
@@ -604,44 +795,44 @@ object PendingStickyBar {
         micView?.scaleY = 1f
     }
 
-    private fun speakQuestion(ctx: Context) {
-        val raw = questionView?.text?.toString()?.trim().orEmpty()
-        if (raw.isBlank()) return
-        val plain = raw.replace(Regex("[\\[\\]()*#`|]"), "").take(180)
-        if (tts == null) {
-            tts = TextToSpeech(ctx.applicationContext) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    tts?.setLanguage(Locale.CHINESE)
-                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {}
-                        override fun onDone(utteranceId: String?) { TtsAudioFocus.abandon(PendingStickyBar) }
-                        override fun onError(utteranceId: String?) { TtsAudioFocus.abandon(PendingStickyBar) }
-                    })
-                    main.post { doSpeak(plain) }
-                } else {
-                    ExternalLogger.log(TAG, "TTS init failed status=$status", force = true)
-                }
-            }
-        } else doSpeak(plain)
+    private var ttsFinishCallback: (() -> Unit)? = null
+
+    private fun fireTtsFinish() {
+        val cb = ttsFinishCallback
+        ttsFinishCallback = null
+        if (cb != null) main.post { cb() }
     }
 
-    private fun doSpeak(text: String) {
-        val engine = tts ?: return
-        val ctx = appContext ?: return
-        if (!TtsAudioFocus.request(ctx, PendingStickyBar) { engine.stop() }) return
-        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "pending_ask")
-        ExternalLogger.log(TAG, "TTS speak len=${text.length}", force = true)
+    private fun speakQuestion(ctx: Context, onFinished: (() -> Unit)? = null) {
+        ttsFinishCallback = onFinished
+        val raw = questionView?.text?.toString()?.trim().orEmpty()
+        if (raw.isBlank()) {
+            fireTtsFinish()
+            return
+        }
+        val plain = raw.replace(Regex("[\\[\\]()*#`|]"), "").take(180)
+        AiSpeaker.speak(ctx, PendingStickyBar, plain) { fireTtsFinish() }
     }
 
     private fun releaseTts() {
-        if (TtsAudioFocus.isHeldBy(PendingStickyBar)) TtsAudioFocus.abandon(PendingStickyBar)
-        try { tts?.stop() } catch (_: Throwable) {}
+        ttsFinishCallback = null
+        AiSpeaker.stop(PendingStickyBar)
     }
 
     /** 在悬浮窗内直接提交回答：立即关窗、清挂起、复用后端续跑，不跳转 AI 窗、不打断进程。 */
     private fun submit(ctx: Context, raw: String) {
         val ans = raw.trim()
         if (ans.isBlank()) return
+        // v8.95: 口语化退出本地零 token 立即生效，不再送给模型多耗一轮并等它回「那我退下啦」
+        if (isExitUserIntent(ans)) {
+            ExternalLogger.log(TAG, "local exit intent -> close bar q=${ans.take(60)}", force = true)
+            hide(ctx)
+            try { AiConsoleClient.clearPending() } catch (_: Throwable) {}
+            ru.queuejw.lumetro.utils.FloatToast.show(
+                ctx, "已结束会话", android.widget.Toast.LENGTH_SHORT
+            )
+            return
+        }
         if (!AiConsoleClient.canSubmit()) {
             ExternalLogger.log(TAG, "submit deferred: previous job still running", force = true)
             questionView?.text = "上一条仍在执行，请稍候再发「${ans.take(40)}」"

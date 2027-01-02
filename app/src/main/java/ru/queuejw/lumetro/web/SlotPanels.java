@@ -3272,6 +3272,7 @@ public final class SlotPanels {
                 String name;
                 String longLabel;
                 String key;
+                TextView view;
                 Runnable click;
                 Runnable longClick;
                 Item(String n, String lng, String key) { name = n; longLabel = lng; this.key = key; }
@@ -3312,6 +3313,24 @@ public final class SlotPanels {
                 };
                 items.add(it);
             }
+            // v8.87: 「驾驶模式」开关固定在「快捷」tab 快捷键首位，点按即切，不收起 AI 悬浮窗
+            final Item[] driveItem = new Item[1];
+            final String driveLabelOn = "🚗 驾驶模式：开";
+            final String driveLabelOff = "🚗 驾驶模式";
+            driveItem[0] = new Item(
+                    ru.queuejw.lumetro.components.core.ai.DriveModeController.isDriveMode()
+                            ? driveLabelOn : driveLabelOff,
+                    "", "sc:builtin_drive_mode");
+            driveItem[0].click = () -> {
+                bumpClick(sp, "sc:builtin_drive_mode");
+                ru.queuejw.lumetro.components.core.sidebar.AppListPanel.executeBuiltin(c,
+                        ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BuiltinAction.DRIVE_MODE);
+                boolean now = ru.queuejw.lumetro.components.core.ai.DriveModeController.isDriveMode();
+                if (driveItem[0].view != null) driveItem[0].view.setText(now ? driveLabelOn : driveLabelOff);
+            };
+            driveItem[0].longClick = driveItem[0].click;
+            items.add(driveItem[0]);
+
             // 自由快捷（无限）
             for (final ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding b : kb.listFree()) {
                 final ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.Binding lb = b.getLongBinding();
@@ -3374,6 +3393,7 @@ public final class SlotPanels {
                 key.setBackground(keycapBg.getConstantState() != null
                         ? keycapBg.getConstantState().newDrawable().mutate() : keycapBg);
                 TextView main = label(c, it.name, style.getFunctionTextSizeSp(), textColor);
+                it.view = main;
                 main.setGravity(Gravity.CENTER);
                 main.setMaxLines(2);
                 main.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -3411,7 +3431,7 @@ public final class SlotPanels {
             final boolean keepFloat = b.getType()
                     == ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BindingType.BUILTIN
                     && ru.queuejw.lumetro.components.core.sidebar.KeyboardKeyBindings.BuiltinAction
-                            .isListAction(b.getValue());
+                            .isKeepFloatAction(b.getValue());
             if (!keepFloat) {
                 try { WebConsoleActivity.collapseFloat(); } catch (Throwable ignored) {}
             }

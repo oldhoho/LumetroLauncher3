@@ -15,6 +15,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import ru.queuejw.lumetro.components.core.ai.AiSpeaker
 import java.net.URLEncoder
 import java.util.Locale
 
@@ -49,7 +50,6 @@ class MessageActionSheet(
     private val turnId: String = "",
     private val ts: Long = 0L,
 ) {
-    private var tts: TextToSpeech? = null
     private var speakCell: TextView? = null
     private var favCell: TextView? = null
     private var cardView: LinearLayout? = null
@@ -414,44 +414,12 @@ class MessageActionSheet(
 
     private fun startSpeak(content: String) {
         if (content.isBlank()) { toast("空消息"); return }
-        // 先申请音频焦点：拿不到说明此刻有更重要的声音（音乐/通话/语音输入），不朗读。
-        // 回调里 stopSpeak 停读并复原 UI；两个朗读入口共用管理器，自动朗读会被这里挤停。
-        if (!TtsAudioFocus.request(ctx, this) { stopSpeakFromFocusLoss() }) {
-            toast("当前有其他声音在播放，暂不朗读")
-            return
-        }
         isSpeaking = true
         refreshCells()
         toast("开始朗读，再点一次可停止")
-        val appCtx = ctx.applicationContext
-        tts = TextToSpeech(appCtx) { status ->
-            // 用户可能在引擎初始化期间点了停止，或这期间焦点已被抢占
-            val current = tts
-            if (!isSpeaking || current == null ||
-                !TtsAudioFocus.isHeldBy(this@MessageActionSheet)
-            ) { shutdownTts(); return@TextToSpeech }
-            if (status == TextToSpeech.SUCCESS) {
-                val r = current.setLanguage(Locale.CHINA)
-                if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    toast("当前系统不支持中文朗读")
-                    finishSpeak()
-                } else {
-                    current.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(id: String?) {}
-                        override fun onDone(id: String?) = finishSpeak()
-                        override fun onError(id: String?) = finishSpeak()
-                    })
-                    current.speak(MarkdownText.plain(content), TextToSpeech.QUEUE_FLUSH, null, "msg")
-                }
-            } else {
-                toast("语音引擎初始化失败")
-                finishSpeak()
-            }
-        }
+        // v8.85: 统一走 AiSpeaker（系统 TTS 缺中文数据时自动回退轻语 LtVox 离线 TTS）。
+        AiSpeaker.speak(ctx, this, MarkdownText.plain(content)) { finishSpeak() }
     }
-
-    /** 焦点被媒体/来电/通话/语音输入抢占：停读并复原「朗读」图标（不弹提示，避免打断用户） */
-    private fun stopSpeakFromFocusLoss() = finishSpeak()
 
     /** TTS 回调可能不在 UI 线程，回到主线程更新图标 */
     private fun finishSpeak() {
@@ -459,18 +427,15 @@ class MessageActionSheet(
         if (cell != null) cell.post {
             isSpeaking = false
             refreshCells()
-            shutdownTts()
         } else {
             isSpeaking = false
-            shutdownTts()
+            refreshCells()
         }
     }
 
     private fun shutdownTts() {
-        TtsAudioFocus.abandon(this)
-        val t = tts
-        tts = null
-        runCatching { t?.stop(); t?.shutdown() }
+        AiSpeaker.stop(this)
+        AiSpeaker.abandon(this)
     }
 
     private fun openUrl(url: String) {

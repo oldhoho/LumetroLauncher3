@@ -2,6 +2,10 @@ package ru.queuejw.lumetro.web;
 
 import ru.queuejw.lumetro.R;
 import ru.queuejw.lumetro.components.freeform.util.ExternalLogger;
+import ru.queuejw.lumetro.components.core.ai.KeyboardVoiceBubble;
+import ru.queuejw.lumetro.components.core.ai.AiSpeaker;
+import ru.queuejw.lumetro.components.core.ai.DriveModeController;
+import ru.queuejw.lumetro.components.core.ai.TtsSettingsSheet;
 import ru.queuejw.lumetro.ai.AiConsoleClient;
 
 import android.app.Activity;
@@ -150,6 +154,93 @@ public class WebConsoleActivity extends Activity {
             new java.util.IdentityHashMap<>();               // v7.13: 次级菜单/控制台背景原值缓存
     private boolean aiFloatShown = false;                    // 浮层是否已 addView
     private static final String TAG_AI_FLOAT = "AiFloat";
+    // v8.84: 真机 AI 窗（本类浮层）的语音浮层宿主与输入框镜像
+    private volatile String promptTextMirror = "";
+    // v8.90: 当前活动槽 WebView 输入区(.composer)与输入行(#prompt)的屏幕矩形，
+    // 由运行时 JS 以 CSS px 上报，原生按 density 换算为物理像素，精确覆盖输入框上层
+    private volatile android.graphics.Rect promptRect = null;
+    private volatile android.graphics.Rect promptHotRect = null;
+    private volatile int promptRectSlot = -1;
+    private final KeyboardVoiceBubble.VoiceHost aiVoiceHost = new KeyboardVoiceBubble.VoiceHost() {
+        @Override public String currentText() { return promptTextMirror; }
+        @Override public void submit(String text) {
+            if (text == null || text.trim().isEmpty() || web == null) return;
+            promptTextMirror = "";
+            String js = "window.__cxVoiceSubmit && window.__cxVoiceSubmit("
+                    + JSONObject.quote(text) + ")";
+            try { web.evaluateJavascript(js, null); } catch (Throwable ignored) {}
+            logD(TAG_AI_FLOAT, "voice submit len=" + text.length());
+        }
+        @Override public void clearText() {
+            promptTextMirror = "";
+            if (web != null) {
+                try {
+                    web.evaluateJavascript("(function(){var e=document.getElementById('prompt');"
+                            + "if(e){e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));}})();", null);
+                } catch (Throwable ignored) {}
+            }
+        }
+        @Override public android.graphics.Rect inputRect() {
+            android.graphics.Rect r = promptRect;
+            return r == null || promptRectSlot != activeSlot ? null : new android.graphics.Rect(r);
+        }
+        @Override public android.graphics.Rect hotRect() {
+            android.graphics.Rect r = promptHotRect;
+            return r == null || promptRectSlot != activeSlot ? null : new android.graphics.Rect(r);
+        }
+        @Override public void refreshInputRect() {
+            WebView w = web;
+            if (w != null) {
+                try { w.evaluateJavascript("window.__cxPromptRect && window.__cxPromptRect()", null); }
+                catch (Throwable ignored) {}
+            }
+        }
+    };
+
+    /** v8.91: 槽0「快捷」原生输入栏宿主——光条精确贴合原生 EditText，不再用键盘上沿兜底偏高矩形。 */
+    private final KeyboardVoiceBubble.VoiceHost searchVoiceHost = new KeyboardVoiceBubble.VoiceHost() {
+        private android.widget.EditText edit() {
+            return searchPanel == null ? null : searchPanel.input();
+        }
+        @Override public String currentText() {
+            android.widget.EditText e = edit();
+            return e == null || e.getText() == null ? "" : e.getText().toString();
+        }
+        @Override public void submit(String text) {
+            if (text == null || text.trim().isEmpty()) return;
+            ui.post(() -> {
+                android.widget.EditText e = edit();
+                if (e == null) return;
+                e.setText(text);
+                e.setSelection(e.length());
+                // 走原生输入框既有的键盘发送动作，与手动点「发送」行为完全一致
+                try { e.onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_SEND); }
+                catch (Throwable ignored) {}
+                logD(TAG_AI_FLOAT, "voice submit(native) len=" + text.length());
+            });
+        }
+        @Override public void clearText() {
+            ui.post(() -> {
+                android.widget.EditText e = edit();
+                if (e != null) e.setText("");
+            });
+        }
+        @Override public android.graphics.Rect inputRect() {
+            android.widget.EditText e = edit();
+            if (e == null || e.getWidth() <= 0 || e.getHeight() <= 0) return null;
+            int[] loc = new int[2];
+            e.getLocationOnScreen(loc);
+            return new android.graphics.Rect(loc[0], loc[1], loc[0] + e.getWidth(), loc[1] + e.getHeight());
+        }
+        @Override public android.graphics.Rect hotRect() {
+            android.graphics.Rect r = inputRect();
+            if (r == null) return null;
+            float d = getResources().getDisplayMetrics().density;
+            int hotW = Math.min((int) (d * 82), Math.max((int) (d * 48), (int) (r.width() * 0.30f)));
+            return new android.graphics.Rect(r.right - hotW, r.top, r.right, r.bottom);
+        }
+        @Override public void refreshInputRect() {}
+    };
     // v6.97: 同进程静态弱引用——工作台（无障碍服务）据此只重挂/收起浮层，
     // 不再靠 startActivity 拉起 Activity 到前台（那会 moveTaskToBack 露出主页）。
     private static WeakReference<WebConsoleActivity> sInstance = new WeakReference<>(null);
@@ -560,6 +651,10 @@ public class WebConsoleActivity extends Activity {
     private TextView consoleLog;
     private boolean showingConsole = false;
 
+    // v8.98: 会话对话下方「朗读/重读/停止」按钮状态，打断后仍可重新朗读
+    private volatile String speakingKey = "";
+    private volatile boolean speakingBusy = false;
+
     // Android WebView file chooser. We deliberately cancel WebView's own
     // FileList and stage the picked content under filesDir, then expose it to
     // the page in base64 chunks via CXFileBridge. This works on Android 7+
@@ -908,7 +1003,7 @@ public class WebConsoleActivity extends Activity {
                     // v6.21: 主 WebView 首次加载也优先用可复用 cxkey（launch_key）。
                     // 旧版用一次性 token：被消费后一旦 401，前端 api() 会清掉
                     // cx.launchKey 并弹 PIN（用户报"AI对话模式需要 PIN"）。cxkey 不消费、
-                    // 可复用、不弹 PIN，正是浮窗 WebAiChatWindow 已验证的通道。
+                    // 可复用、不弹 PIN，本机浮层 AI 窗已验证的通道。
                     String key = BackendService.extract(state, "launch_key");
                     String cred = (key != null && !key.isEmpty())
                             ? ("cxkey=" + key) : ("token=" + token);
@@ -1023,6 +1118,8 @@ public class WebConsoleActivity extends Activity {
             aiFloatPanel = new android.widget.FrameLayout(this);
             aiFloatPanel.addView(ui, new android.widget.FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            // v8.85: 回归最初方案——独立浮窗大按钮覆盖 AI 窗，入口只在侧栏汉堡栏
+            attachAiVoiceBubble();
             aiFloatRoot.addView(aiFloatPanel);
 
             // TYPE_APPLICATION_OVERLAY：系统浮层，盖在前台应用上方、不影响其运行。
@@ -1568,6 +1665,64 @@ public class WebConsoleActivity extends Activity {
      * 面板 gravity=BOTTOM：仅加大 bottomMargin 会让整个面板（含顶边）上移；
      * 现改为同时缩短 height（顶边不动、底边上抬到键盘之上），输入框随底边抬升露出。
      */
+    /**
+     * v8.89: 半透明长方形炫酷语音光条覆盖在 AI 窗 #prompt 上层（视觉穿透、右侧热区可点）；
+     * 驾驶模式开启时每次打开 AI 窗默认激活语音输入。
+     */
+    private void attachAiVoiceBubble() {
+        try {
+            if (ru.queuejw.lumetro.components.core.ai.PendingStickyBar.isShown()) return;
+            KeyboardVoiceBubble.prepare(this);
+            KeyboardVoiceBubble.setMode(KeyboardVoiceBubble.MODE_STICKY, 0);
+            KeyboardVoiceBubble.setHost(activeSlot == 0 ? searchVoiceHost : aiVoiceHost);
+            KeyboardVoiceBubble.show(this);
+            KeyboardVoiceBubble.bringToFront(true);
+            aiVoiceHost.refreshInputRect();
+            if (ru.queuejw.lumetro.components.core.ai.DriveModeController.isDriveMode()) {
+                KeyboardVoiceBubble.autoStartVoice(this);
+            }
+        } catch (Throwable t) {
+            logD(TAG_AI_FLOAT, "attachAiVoiceBubble err=" + t);
+        }
+    }
+
+    /**
+     * v8.91: 驾驶模式开启时切换页面会更换输入框、IME 重绑导致语音输入终止。
+     * 按用户建议「切页时重新弹出键盘顺带触发语音输入」：先复位旧录音态、收掉旧键盘，
+     * 再对新输入框强制弹出键盘并自动重新激活语音（幂等、带 IME 就绪重试）。
+     */
+    private void restartKeyboardAndDriveVoice(String tag) {
+        if (!ru.queuejw.lumetro.components.core.ai.DriveModeController.isDriveMode()) return;
+        if (!aiFloatShown || ru.queuejw.lumetro.components.core.ai.PendingStickyBar.isShown()) return;
+        KeyboardVoiceBubble.resetVoiceForPageSwitch();
+        try {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null && aiFloatRoot != null) {
+                imm.hideSoftInputFromWindow(aiFloatRoot.getWindowToken(), 0);
+            }
+        } catch (Throwable ignored) {}
+        ui.postDelayed(() -> {
+            if (!ru.queuejw.lumetro.components.core.ai.DriveModeController.isDriveMode()
+                    || !aiFloatShown) return;
+            if (activeSlot == 0) {
+                if (searchPanel != null && searchPanel.input() != null) {
+                    focusAndForceImeFloat(searchPanel.input());
+                }
+            } else if (web != null) {
+                focusPromptAndShowKeyboard(0);
+            }
+            attachAiVoiceBubble();
+            ui.postDelayed(() -> {
+                if (ru.queuejw.lumetro.components.core.ai.DriveModeController.isDriveMode()) {
+                    attachAiVoiceBubble();
+                    KeyboardVoiceBubble.autoStartVoice(this);
+                }
+            }, 420L);
+            logD(TAG_AI_FLOAT, "drive page-switch IME restart slot=" + activeSlot + " from=" + tag);
+        }, 200L);
+    }
+
     private void applyKeyboardLift(int kb) {
         if (aiFloatPanel == null || aiPanelBaseHeight < 0) return;
         android.widget.FrameLayout.LayoutParams pp =
@@ -1588,6 +1743,15 @@ public class WebConsoleActivity extends Activity {
         }
         logD(TAG_AI_FLOAT, "lift kb=" + kb + " h=" + newH
                 + " bottom=" + (aiPanelBaseBottom + lift));
+        // v8.89: 键盘弹出即对齐 #prompt 覆盖半透明光条；驾驶模式开启时默认激活语音输入。
+        if (!ru.queuejw.lumetro.components.core.ai.PendingStickyBar.isShown()) {
+            if (kb > 0) {
+                attachAiVoiceBubble();
+                if (ru.queuejw.lumetro.components.core.ai.DriveModeController.isDriveMode()) {
+                    KeyboardVoiceBubble.autoStartVoice(this);
+                }
+            } else KeyboardVoiceBubble.hideBubbleOnly();
+        }
     }
 
     /** v6.94: 只收起系统浮层本身，绝不触碰 Activity task（下方界面保持原样）。 */
@@ -1603,6 +1767,9 @@ public class WebConsoleActivity extends Activity {
             try { moveTaskToBack(true); } catch (Throwable ignored) {}
             return;
         }
+        // v8.97: AI 窗每次真正隐藏后标记「对话」槽下次进入需开新会话；
+        // 旧会话不删除，仍在后端历史会话里按原样打开。
+        chatNewSessionOnOpen = true;
         // 浮层是独立系统窗口，底下可能是微信/桌面，也可能是刚从浮层里点开的
         // 「启动器设置」等普通 Activity。此处若调 moveTaskToBack，会把整个 task
         // （含这些界面）一起退后台 —— 即「外部操作连设置界面一起隐藏」。
@@ -1628,6 +1795,10 @@ public class WebConsoleActivity extends Activity {
             logD(TAG_AI_FLOAT, "removeView err=" + t);
         }
         aiFloatShown = false;
+        // v8.85: 浮层收起时收掉独立浮窗大按钮与朗读面板，停掉正在播报的朗读
+        TtsSettingsSheet.close(aiFloatPanel);
+        KeyboardVoiceBubble.hide();
+        AiSpeaker.stop(this);
         notifyFloatYieldClear();
         // v7.46: 关闭 AI 窗后所有界面状态复位（tab 回「快捷」、新闻回主页、清空输入/抽屉/滚动）
         try { if (searchPanel != null) searchPanel.resetOnCollapse(); } catch (Throwable ignored) {}
@@ -1841,6 +2012,14 @@ public class WebConsoleActivity extends Activity {
             }
             aiWm.addView(aiFloatRoot, aiFloatLp);
             aiFloatShown = true;
+            // v8.97: 若重开时直接停在「对话」槽，同样按隐藏→重开策略开启新会话
+            if (chatNewSessionOnOpen && activeSlot == 1) {
+                chatNewSessionOnOpen = false;
+                ui.postDelayed(() -> rotateChatSlotSession(1), 260);
+            }
+            // v8.90: 新 AI 窗浮层排在光条之上，先强制提级两层语音浮窗，再挂宿主
+            KeyboardVoiceBubble.bringToFront(true);
+            attachAiVoiceBubble();
             // v7.52: 重挂后主动请求 insets，确保 insets 通道立即恢复（不依赖回落 500ms 轮询）
             try { aiFloatRoot.requestApplyInsets(); } catch (Throwable ignored) {}
             // v7.27/v7.46: 重挂浮层后整体复位，确保开启 AI 窗固定落在「快捷」界面
@@ -2668,10 +2847,40 @@ public class WebConsoleActivity extends Activity {
      * v4.1: 真隔离——每槽一个独立 WebView，切槽仅可见性切换，不 reload、不中断后台任务。
      * v4.3: 默认槽改为 0（本机搜索）。
      */
+    /** v8.97: AI 窗隐藏后，再次打开并进入「对话」槽时需要开启新会话。 */
+    private volatile boolean chatNewSessionOnOpen = false;
+
     private volatile int activeSlot = 0; // v4.3 默认本机搜索槽
     // v4.3: 槽1锁 chat、槽2锁 device、槽3改 custom（完整 Web，名字可自定义）。
     // 槽0 无 WebView（原生面板），mode 占位不生效。
     private static final String[] SLOT_MODES = {"chat", "chat", "device", "custom"};
+
+    /**
+     * v8.97: AI 窗隐藏后再次打开并进入「对话」槽时创建新会话。
+     * 只调用前端闭包内 newSession()（POST /api/sessions + 清屏 + meta），
+     * 旧会话保留在后端历史会话列表中，用户可自行从历史会话打开。
+     * 不影响「手机控制」「模式」槽与正在进行中的任务。
+     */
+    private void rotateChatSlotSession(final int slot) {
+        if (slot != 1 || !aiFloatShown) return;
+        if (ru.queuejw.lumetro.components.core.ai.PendingStickyBar.isShown()) return;
+        if (!AiConsoleClient.INSTANCE.canSubmit()) return;
+        WebView w = slotWebs[slot];
+        if (w == null) return;
+        try {
+            w.evaluateJavascript("(async function(){try{"
+                    + "if(typeof newSession!=='function')return;"
+                    + "await newSession();"
+                    + "if(session){"
+                    + "localStorage.setItem('cx.slot.sid.1',session);"
+                    + "try{CXNative.cxSlotSid(1,session);}catch(e){}"
+                    + "}"
+                    + "}catch(e){}})()", null);
+            logD(TAG_AI_FLOAT, "chat slot new session after AI float reopen");
+        } catch (Throwable t) {
+            logD(TAG_AI_FLOAT, "rotateChatSlotSession err=" + t.getMessage());
+        }
+    }
 
     private void switchSlot(int idx) {
         if (idx < 0 || idx >= SLOT_COUNT || idx == activeSlot) return;
@@ -2704,6 +2913,25 @@ public class WebConsoleActivity extends Activity {
             // 切回对话槽时重新聚焦输入并弹键盘（真隔离下各槽 DOM 已就绪）。
             revealWeb();   // v4.3: 后台预载槽 alpha=0，切到即淡入，避免短暂黑屏。
             ui.postDelayed(() -> focusPromptAndShowKeyboard(0), 80);
+        }
+        // v8.92: 驾驶模式关闭时切页也必须重绑宿主并重新测量输入区，
+        // 否则残留旧槽矩形会掉到 fallbackInputRect（截图中光条压到工具行/底栏的错位根因）。
+        if (aiFloatShown && !ru.queuejw.lumetro.components.core.ai.PendingStickyBar.isShown()) {
+            if (idx == 0) {
+                promptRect = null;
+                promptHotRect = null;
+                promptRectSlot = -1;
+                KeyboardVoiceBubble.hideBubbleOnly();
+            } else {
+                attachAiVoiceBubble();
+                aiVoiceHost.refreshInputRect();
+            }
+            restartKeyboardAndDriveVoice("switchSlot");
+        }
+        // v8.97: AI 窗隐藏过、本次是重开后第一次切到「对话」槽 → 新会话；旧会话留在历史会话
+        if (idx == 1 && chatNewSessionOnOpen) {
+            chatNewSessionOnOpen = false;
+            ui.postDelayed(() -> rotateChatSlotSession(1), 320);
         }
         logD("WebConsole", "switchSlot " + prev + " -> " + idx + " " + slotLabel(idx)
                 + " (visibility swap, no reload)");
@@ -3101,6 +3329,9 @@ public class WebConsoleActivity extends Activity {
                 injectSlotBinding(view, slotIdx, 0);
                 injectPrefill(view, 0);
                 injectNativeShortcuts(view, 0);
+                injectVoiceSubmitHook(view, 0);
+                injectAutoSpeakHook(view, 0);
+                injectReadAloudButtons(view, 0);
                 // v4.3: 槽1锁chat/槽2锁device/槽3锁custom——隐藏模式切换入口 +
                 // 精简界面（移除与本槽无关的工具按钮），纯运行时 JS，不改 index.html。
                 injectSlotChrome(view, slotIdx, 0);
@@ -3435,6 +3666,188 @@ public class WebConsoleActivity extends Activity {
         @JavascriptInterface
         public void openNativeConsole() {
             ui.post(WebConsoleActivity.this::showConsole);
+        }
+
+        /** v8.84: 侧栏「🗣 朗读引擎」：打开系统/轻语 LtVox 离线 TTS 设置面板。 */
+        @JavascriptInterface
+        public void openTtsSettings() {
+            ui.post(() -> {
+                try {
+                    ViewGroup host = aiFloatShown && aiFloatPanel != null ? aiFloatPanel : (ViewGroup) consoleRootView;
+                    if (host != null) TtsSettingsSheet.show(WebConsoleActivity.this, host);
+                } catch (Throwable t) {
+                    logD(TAG_AI_FLOAT, "openTtsSettings err=" + t);
+                }
+            });
+        }
+
+        /** v8.85: 侧栏「自动朗读」状态与切换。 */
+        @JavascriptInterface
+        public boolean autoReadState() {
+            return DriveModeController.isAutoRead(WebConsoleActivity.this);
+        }
+
+        @JavascriptInterface
+        public void toggleAutoRead() {
+            ui.post(() -> {
+                boolean on = !DriveModeController.isAutoRead(WebConsoleActivity.this);
+                DriveModeController.setAutoRead(WebConsoleActivity.this, on);
+                if (!on) AiSpeaker.stop(null);
+                refreshAutoReadShortcut();
+                ru.queuejw.lumetro.utils.FloatToast.show(
+                        WebConsoleActivity.this, on ? "自动朗读：开" : "自动朗读：关",
+                        android.widget.Toast.LENGTH_SHORT);
+                logD(TAG_AI_FLOAT, "autoRead toggled=" + on);
+            });
+        }
+
+        /** v8.85/v8.98: AI 回复完成后由运行时 MutationObserver 回传，受自动朗读开关控制。 */
+        @JavascriptInterface
+        public void aiAutoSpeak(String text, String key) {
+            ui.post(() -> {
+                if (text == null || text.trim().isEmpty()) return;
+                if (!DriveModeController.isAutoRead(WebConsoleActivity.this)) return;
+                logD(TAG_AI_FLOAT, "autoSpeak len=" + text.length() + " key=" + key);
+                startAiSpeak(key, text.trim());
+            });
+        }
+
+        /** v8.98: 会话对话下方「朗读 / 重读 / 停止」，重复点当前条目即停止，停后可随时重读。 */
+        @JavascriptInterface
+        public void aiSpeakMessage(String key, String text) {
+            ui.post(() -> {
+                if (text == null || text.trim().isEmpty()) return;
+                String k = key == null ? "" : key;
+                if (speakingBusy && k.equals(speakingKey)) {
+                    AiSpeaker.stop(WebConsoleActivity.this);
+                    return;
+                }
+                startAiSpeak(k, text.trim());
+            });
+        }
+
+        @JavascriptInterface
+        public void aiStopSpeak() {
+            ui.post(() -> {
+                AiSpeaker.stop(WebConsoleActivity.this);
+                speakingBusy = false;
+                speakingKey = "";
+                refreshReadAloudButtons();
+            });
+        }
+
+        /** v8.98: 供 Web 侧同步按钮状态：activeMessageKey|busy(0/1)。 */
+        @JavascriptInterface
+        public String aiSpeakState() {
+            return speakingKey + "|" + (speakingBusy ? "1" : "0");
+        }
+
+        private void startAiSpeak(String key, String text) {
+            speakingKey = key == null ? "" : key;
+            speakingBusy = true;
+            markSpokeAndRefresh(speakingKey);
+            AiSpeaker.speak(WebConsoleActivity.this, WebConsoleActivity.this, text, () -> {
+                ui.post(() -> {
+                    speakingBusy = false;
+                    refreshReadAloudButtons();
+                    onAiSpeakFinished();
+                });
+                return kotlin.Unit.INSTANCE;
+            });
+        }
+
+        private void markSpokeAndRefresh(String key) {
+            if (web == null) return;
+            try {
+                String k = key == null ? "" : key;
+                web.evaluateJavascript("(function(){var k=" + JSONObject.quote(k) + ";"
+                    + "if(k){var bs=document.querySelectorAll('[data-cx-read-btn]');"
+                    + "for(var i=0;i<bs.length;i++){if(bs[i].getAttribute('data-cx-read-btn')===k){"
+                    + "var m=bs[i].closest('.msg');if(m)m.setAttribute('data-cx-spoke','1');break;}}}"
+                    + "if(window.__cxReadBtnSync)window.__cxReadBtnSync();})()", null);
+            } catch (Throwable ignored) {}
+        }
+
+        private void refreshReadAloudButtons() {
+            if (web == null) return;
+            try {
+                web.evaluateJavascript("(function(){if(window.__cxReadBtnSync)window.__cxReadBtnSync();})()", null);
+            } catch (Throwable ignored) {}
+        }
+
+        /** v8.93: 朗读结束后对焦当前输入栏并呼出键盘；驾驶模式下补一次自动开麦。 */
+        private void onAiSpeakFinished() {
+            if (isFinishing() || isDestroyed() || !aiFloatShown || showingConsole
+                    || ru.queuejw.lumetro.components.core.ai.PendingStickyBar.isShown()) return;
+            if (activeSlot == 0) {
+                if (searchPanel != null && searchPanel.input() != null) {
+                    focusAndForceImeFloat(searchPanel.input());
+                }
+            } else if (web != null) {
+                focusPromptAndShowKeyboard(0);
+            }
+            attachAiVoiceBubble();
+            if (DriveModeController.isDriveMode()) {
+                ui.postDelayed(() -> {
+                    if (DriveModeController.isDriveMode()) {
+                        KeyboardVoiceBubble.autoStartVoice(WebConsoleActivity.this);
+                    }
+                }, 420L);
+            }
+            logD(TAG_AI_FLOAT, "autoSpeak done -> refocus input slot=" + activeSlot);
+        }
+
+        /** v8.84: 语音浮层文本端点判停用的 #prompt 实时镜像。 */
+        @JavascriptInterface
+        public void aiPromptText(String s) {
+            promptTextMirror = s == null ? "" : s;
+        }
+
+        /**
+         * v8.90: WebView 前端以 CSS px 上报输入区(.composer)与输入行(#prompt)矩形。
+         * 前端 viewport=device-width，1 CSS px = 1 dp，必须乘 density 才是屏幕物理像素；
+         * v8.89 漏乘 density 导致光条缩小到 1/density 并严重错位。
+         * 仅接受当前活动槽的上报，避免后台槽 WebView 覆盖矩形。
+         */
+        @JavascriptInterface
+        public void aiInputGeometry(int slot, int boxL, int boxT, int boxW, int boxH,
+                                    int taL, int taT, int taW, int taH) {
+            if (slot != activeSlot || boxW <= 0 || boxH <= 0) return;
+            ui.post(() -> {
+                WebView w = web;
+                if (w == null || slot != activeSlot) return;
+                try {
+                    float d = w.getResources().getDisplayMetrics().density;
+                    int[] loc = new int[2];
+                    w.getLocationOnScreen(loc);
+                    int bl = loc[0] + Math.round(boxL * d);
+                    int bt = loc[1] + Math.round(boxT * d);
+                    int br = bl + Math.round(boxW * d);
+                    int bb = bt + Math.round(boxH * d);
+                    promptRect = new android.graphics.Rect(bl, bt, br, bb);
+                    if (taW > 0 && taH > 0) {
+                        int tl = loc[0] + Math.round(taL * d);
+                        int tt = loc[1] + Math.round(taT * d);
+                        int tw = Math.round(taW * d);
+                        int th = Math.round(taH * d);
+                        int hotW = Math.min((int) (d * 82), Math.max((int) (d * 48), tw / 3));
+                        promptHotRect = new android.graphics.Rect(
+                                Math.max(bl, tl + tw - hotW), tt,
+                                Math.min(br, tl + tw), tt + th);
+                    } else {
+                        int hotW = Math.min((int) (d * 82), Math.max((int) (d * 48), (br - bl) / 3));
+                        promptHotRect = new android.graphics.Rect(br - hotW, bt, br, bb);
+                    }
+                    promptRectSlot = slot;
+                } catch (Throwable ignored) {}
+            });
+        }
+
+        /** v8.89: 兼容旧调用，#prompt 矩形 → 换算屏幕坐标。 */
+        @JavascriptInterface
+        public void aiPromptRect(int left, int top, int width, int height) {
+            aiInputGeometry(activeSlot, left, top, width, height,
+                    left, top, width, height);
         }
 
         /**
@@ -4539,10 +4952,29 @@ public class WebConsoleActivity extends Activity {
                             // v7.83: 同帧重复行去重（去掉时间戳后内容相同只保留最新一条），
                             // 防止 AiLogOverlay 单帧高频重复把 PendingBar / nav_disambig 挤出反馈包。
                             java.util.LinkedHashMap<String, String> hits = new java.util.LinkedHashMap<>();
+                            // v8.76: [A11yWake] 每几秒一条、内容各不相同，会把 [WebAI]/[KeyboardVoice]/
+                            // [DriveMode]/[FATAL] 慢慢挤出 200 条主窗口；单独限额保留最近 6 条。
+                            java.util.ArrayDeque<String> a11yTail = new java.util.ArrayDeque<>();
+                            // v8.77: AiLogOverlay/Layer 高频重复刷屏（反馈包 189/200 条），
+                            // 且 v8.76 去重正则只认 YYYY-MM-DD，实际日志是 MM-DD HH:mm:ss.SSS，
+                            // 导致 diagDedup=0、[WebAI]/[KeyboardVoice] 全被挤出主窗口。
+                            // 这两类单独限额保留最近 30 条，主 200 条专留关键链路日志。
+                            java.util.ArrayDeque<String> overlayTail = new java.util.ArrayDeque<>();
                             final int[] dup = {0};
                             java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(dbg));
                             String ln;
                             while ((ln = br.readLine()) != null) {
+                                if (ln.contains("[A11yWake]")) {
+                                    a11yTail.addLast(ln);
+                                    if (a11yTail.size() > 6) a11yTail.removeFirst();
+                                    continue;
+                                }
+                                if (ln.contains("[AiLogOverlay]") || ln.contains("[AiLogLayer]")
+                                        || ln.contains("[AiLogBridge]") || ln.contains("[TaskNotice]")) {
+                                    overlayTail.addLast(ln);
+                                    if (overlayTail.size() > 30) overlayTail.removeFirst();
+                                    continue;
+                                }
                                 if (((ln.contains("AiLogLayer") || ln.contains("AiLogOverlay") || ln.contains("AiLogBridge")
                                         || ln.contains("TaskNotice") || ln.contains("PendingBar"))
                                         && (ln.contains("pending") || ln.contains("onState") || ln.contains("addView")
@@ -4552,15 +4984,21 @@ public class WebConsoleActivity extends Activity {
                                             || ln.contains("service connected")))
                                         || ln.contains("[LiveMobile]") || ln.contains("[LMLiveBridge]")
                                         || ln.contains("[OcrSkip]") || ln.contains("[OcrCost]")
-                                        || ln.contains("[OcrEngineInit]") || ln.contains("[A11yWake]")
+                                        || ln.contains("[OcrEngineInit]")
                                         || ln.contains("[A11yFirst]") || ln.contains("[A11yFallback]")
                                         || ln.contains("[OcrStructure]")
                                         || ln.contains("[VoiceSelfTest]") || ln.contains("[VoiceLive]")
                                         || ln.contains("[VoiceLiveSvc]") || ln.contains("[PendingBar]")
-                                        || ln.contains("[KeyboardVoice]")
+                                        || ln.contains("[KeyboardVoice]") || ln.contains("[WebAI]")
+                                        || ln.contains("[DriveMode]") || ln.contains("[LvdouTTS]")
+                                        || ln.contains("[AiSpeaker]") || ln.contains("[TtsSheet]")
+                                        || ln.contains("autoSpeak len=") || ln.contains("autoRead toggled=")
+                                        || ln.contains("[FATAL]")
+                                        || ln.contains("[CrashLogger]") || ln.startsWith("\tat ")
+                                        || ln.contains("Caused by:")
                                         || ln.contains("[DeviceCmd]") || ln.contains("ocr_skip batch_pair")
                                         || ln.contains("openapp_launch_fail") || ln.contains("openapp_fail_unverified")) {
-                                    String key = ln.replaceFirst("^\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?\\s*", "");
+                                    String key = ln.replaceFirst("^[\\d-]{8,10}\\s+\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?\\s*", "");
                                     if (hits.containsKey(key)) {
                                         hits.remove(key);
                                         dup[0]++;
@@ -4574,9 +5012,28 @@ public class WebConsoleActivity extends Activity {
                                 }
                             }
                             br.close();
-                            sb.append("diagHits=").append(hits.size()).append(" diagDedup=").append(dup[0]).append("\n");
+                            // v8.79: 实时状态自证——每次导出都明确写出 AI 窗与大按钮宿主/几何，
+                            // 不再因 200 条日志窗口未覆盖打开 AI 窗时刻而无法证伪。
+                            sb.append("[DIAG] webConsole=").append("aiFloatShown=").append(aiFloatShown)
+                                    .append(" panel=").append(aiFloatPanel != null ? aiFloatPanel.getHeight() : -1)
+                                    .append(" voiceBubble=").append(ru.queuejw.lumetro.components.core.ai.KeyboardVoiceBubble.debugState())
+                                    .append(" pendingBar=").append(ru.queuejw.lumetro.components.core.ai.PendingStickyBar.isShown())
+                                    .append(" tts=").append(AiSpeaker.debugState())
+                                    .append(" autoRead=").append(DriveModeController.isAutoRead(WebConsoleActivity.this))
+                                    .append("\n");
+                            sb.append("diagHits=").append(hits.size() + a11yTail.size() + overlayTail.size())
+                                    .append(" diagDedup=").append(dup[0]).append("\n");
                             for (String h : hits.values()) sb.append(h).append("\n");
+                            for (String h : overlayTail) sb.append(h).append("\n");
+                            for (String h : a11yTail) sb.append(h).append("\n");
                         } else {
+                            sb.append("[DIAG] webConsole=").append("aiFloatShown=").append(aiFloatShown)
+                                    .append(" panel=").append(aiFloatPanel != null ? aiFloatPanel.getHeight() : -1)
+                                    .append(" voiceBubble=").append(ru.queuejw.lumetro.components.core.ai.KeyboardVoiceBubble.debugState())
+                                    .append(" pendingBar=").append(ru.queuejw.lumetro.components.core.ai.PendingStickyBar.isShown())
+                                    .append(" tts=").append(AiSpeaker.debugState())
+                                    .append(" autoRead=").append(DriveModeController.isAutoRead(WebConsoleActivity.this))
+                                    .append("\n");
                             sb.append("diagHits=0 (no debug log file)\n");
                         }
                         // v8.15: OCR 诊断独立限量文件，避免被 2MB 主日志清空冲掉
@@ -4761,6 +5218,59 @@ public class WebConsoleActivity extends Activity {
         ui.postDelayed(this::revealWeb, 300);
     }
 
+    /** v8.84/v8.90: 语音光条与真机 AI 窗「对话」WebView 的提交/文本镜像/几何桥（纯运行时 JS，不改 HTML）。 */
+    private void injectVoiceSubmitHook(final WebView view, final int attempt) {
+        int slot = -1;
+        for (int i = 0; i < slotWebs.length; i++) if (slotWebs[i] == view) { slot = i; break; }
+        final int slotIdx = slot;
+        String js = "(function(){"
+                + "if(window.__cxVoiceSubmitHook)return true;"
+                + "var el=document.getElementById('prompt');"
+                + "if(!el)return false;"
+                + "window.__cxVoiceSubmitHook=true;"
+                // v8.91: 让微信/系统软键盘把换行键显示为「发送」，回车直接发送
+                + "el.setAttribute('enterkeyhint','send');"
+                + "el.addEventListener('keydown',function(ev){"
+                + "try{if(ev.key==='Enter'&&!ev.shiftKey&&!ev.isComposing&&ev.keyCode!==229&&!ev.defaultPrevented){"
+                + "ev.preventDefault();var b=document.getElementById('btnSend');"
+                + "if(b&&!b.disabled)b.click();else if(typeof send==='function')send();"
+                + "}}catch(err){}});"
+                + "function push(){try{var e=document.getElementById('prompt');"
+                + "if(e&&window.CXNative&&typeof CXNative.aiPromptText==='function')"
+                + "CXNative.aiPromptText(e.value||'');}catch(err){}}"
+                + "el.addEventListener('input',push);el.addEventListener('compositionupdate',push);"
+                + "el.addEventListener('compositionend',function(){setTimeout(push,0);});push();"
+                + "window.__cxPromptRect=function(){try{var e=document.getElementById('prompt');"
+                + "if(!e||!window.CXNative||typeof CXNative.aiInputGeometry!=='function')return;"
+                + "var box=e.closest('.composer')||e.closest('.composerWrap')||e.parentElement||e;"
+                + "var r=box.getBoundingClientRect(),t=e.getBoundingClientRect();"
+                + "if(r.width>0&&r.height>0)CXNative.aiInputGeometry(" + slotIdx + ","
+                + "Math.round(r.left),Math.round(r.top),Math.round(r.width),Math.round(r.height),"
+                + "Math.round(t.left),Math.round(t.top),Math.round(t.width),Math.round(t.height));"
+                + "}catch(err){}};"
+                + "window.addEventListener('resize',window.__cxPromptRect);"
+                + "window.addEventListener('scroll',window.__cxPromptRect,true);"
+                + "el.addEventListener('focus',window.__cxPromptRect);"
+                + "el.addEventListener('input',window.__cxPromptRect);"
+                + "if(window.visualViewport)window.visualViewport.addEventListener('resize',window.__cxPromptRect);"
+                + "try{if(window.MutationObserver){new MutationObserver(function(){"
+                + "setTimeout(window.__cxPromptRect,0);}).observe(el.parentElement,"
+                + "{attributes:true,childList:true,subtree:true});}}catch(err){}"
+                + "window.__cxPromptRect();"
+                + "window.__cxVoiceSubmit=function(t){try{"
+                + "var e=document.getElementById('prompt');if(!e)return;"
+                + "e.value=t||'';e.dispatchEvent(new Event('input',{bubbles:true}));"
+                + "if(window.CXNative&&typeof CXNative.aiPromptText==='function')CXNative.aiPromptText(t||'');"
+                + "var b=document.getElementById('btnSend');"
+                + "if(b&&!b.disabled)b.click();else if(typeof send==='function')send();"
+                + "}catch(err){}};"
+                + "return true;})()";
+        view.evaluateJavascript(js, value -> {
+            if ("true".equals(value)) return;
+            if (attempt < 20) ui.postDelayed(() -> injectVoiceSubmitHook(view, attempt + 1), 300);
+        });
+    }
+
     /** 把启动器入口带来的文本注入前端输入框；最多重试若干次等待 #prompt 就绪。 */
     /**
      * 在 Web 端侧栏「系统」组注入两个原生入口：控制台 / 启动器设置。
@@ -4789,10 +5299,139 @@ public class WebConsoleActivity extends Activity {
                 + "}"
                 + "sys.appendChild(mk('启动器设置',function(){CXNative.openLauncherSettings();}));"
                 + "sys.appendChild(mk('控制台',function(){CXNative.openNativeConsole();}));"
+                + "sys.appendChild(mk('🗣 朗读引擎',function(){CXNative.openTtsSettings();}));"
+                + "var ab=mk('🔊 自动朗读',function(){CXNative.toggleAutoRead();});"
+                + "ab.setAttribute('data-cx-auto-read','1');"
+                + "ab.textContent=(CXNative.autoReadState()?'🔊 自动朗读：开':'🔊 自动朗读：关');"
+                + "sys.appendChild(ab);"
                 + "return true;})()";
         view.evaluateJavascript(js, value -> {
             if ("true".equals(value)) return;
             if (attempt < 20) ui.postDelayed(() -> injectNativeShortcuts(view, attempt + 1), 300);
+        });
+    }
+
+    /** 同步侧栏「自动朗读」按钮文案（不改任何前端 HTML）。 */
+    private void refreshAutoReadShortcut() {
+        if (web == null) return;
+        boolean on = DriveModeController.isAutoRead(this);
+        String js = "(function(){var b=document.querySelector('[data-cx-auto-read]');"
+                + "if(b)b.textContent=" + JSONObject.quote(on ? "🔊 自动朗读：开" : "🔊 自动朗读：关")
+                + ";})()";
+        try { web.evaluateJavascript(js, null); } catch (Throwable ignored) {}
+    }
+
+    /**
+     * v8.85/v8.98: AI 窗自动朗读钩子——运行时 MutationObserver 监听 #chatLog 中最新助手回复，
+     * 停止输出 1.2s 后回传原生朗读，并携带该条消息的 key 以联动下方朗读按钮。
+     * 仅监听 DOM，不改 2 个红线 HTML，不碰后端。
+     */
+    private void injectAutoSpeakHook(final WebView view, final int attempt) {
+        String js = "(function(){"
+                + "if(window.__cxAutoSpeakHook)return true;"
+                + "var log=document.getElementById('chatLog');"
+                + "if(!log)return false;"
+                + "window.__cxAutoSpeakHook=true;"
+                + "var timer=null,lastText='',lastKey='';"
+                + "function flush(){"
+                + "  var el=log.querySelector('.msg.assistant:last-child .md');"
+                + "  if(!el)return;"
+                + "  var t=(el.innerText||el.textContent||'').trim();"
+                + "  var msg=el.closest('.msg.assistant');"
+                + "  var k=(msg&&window.__cxReadKey)?window.__cxReadKey(msg):'';"
+                + "  if(t.length<2||(t===lastText&&k===lastKey))return;"
+                + "  lastText=t;lastKey=k;"
+                + "  if(window.CXNative&&typeof CXNative.aiAutoSpeak==='function')"
+                + "    CXNative.aiAutoSpeak(t.slice(0,600),k);"
+                + "}"
+                + "new MutationObserver(function(){clearTimeout(timer);timer=setTimeout(flush,1200);})"
+                + "  .observe(log,{childList:true,subtree:true,characterData:true});"
+                + "return true;})()";
+        view.evaluateJavascript(js, value -> {
+            if ("true".equals(value)) return;
+            if (attempt < 20) ui.postDelayed(() -> injectAutoSpeakHook(view, attempt + 1), 300);
+        });
+    }
+
+    /**
+     * v8.98: 会话中每条助手回复下方补「🔊 朗读 / ⏹ 停止 / 🔊 重读」按钮。
+     * 运行时注入 DOM，不改 2 个红线 HTML；朗读被自动朗读接管、手动停止、
+     * 音频焦点抢占或窗口收起打断后，按钮自动回到可重读状态。
+     */
+    private void injectReadAloudButtons(final WebView view, final int attempt) {
+        String js = "(function(){"
+                + "if(window.__cxReadBtnHook)return true;"
+                + "var log=document.getElementById('chatLog');"
+                + "if(!log)return false;"
+                + "window.__cxReadBtnHook=true;"
+                + "var css=document.createElement('style');"
+                + "css.textContent='.cxReadBtn{width:auto!important;height:34px!important;"
+                + "padding:0 10px!important;border-radius:9px!important;border:1px solid rgba(110,231,183,.42)!important;"
+                + "background:rgba(110,231,183,.14)!important;color:#a6f0d3!important;font-size:11px!important;"
+                + "font-weight:600!important;white-space:nowrap!important}"
+                + ".cxReadBtn.cxReading{border-color:rgba(255,122,122,.6)!important;"
+                + "background:rgba(255,122,122,.2)!important;color:#ffc3c3!important}';"
+                + "document.head.appendChild(css);"
+                + "window.__cxReadKey=function(el){"
+                + "  if(!el.dataset.cxReadKey){"
+                + "    var base=el.dataset.msgId||el.dataset.turnId||'m';"
+                + "    var n=Array.prototype.indexOf.call(log.querySelectorAll('.msg.assistant'),el);"
+                + "    el.dataset.cxReadKey=base+':'+n;"
+                + "  }"
+                + "  return el.dataset.cxReadKey;"
+                + "};"
+                + "function state(){"
+                + "  var s=(window.CXNative&&CXNative.aiSpeakState)?CXNative.aiSpeakState():'|0';"
+                + "  var p=s.indexOf('|');"
+                + "  return {key:p>=0?s.slice(0,p):'',busy:p>=0?s.slice(p+1)==='1':false};"
+                + "}"
+                + "function textOf(el){"
+                + "  var md=el.querySelector('.md');"
+                + "  return (((md&&(md.innerText||md.textContent))||'')+' ').replace(/\\s+/g,' ').trim().slice(0,2000);"
+                + "}"
+                + "window.__cxReadBtnSync=function(){"
+                + "  var st=state(),msgs=log.querySelectorAll('.msg.assistant');"
+                + "  for(var i=0;i<msgs.length;i++){(function(el){"
+                + "    var ops=el.querySelector('.msgOps');"
+                + "    if(!ops)return;"
+                + "    var key=window.__cxReadKey(el),b=ops.querySelector('[data-cx-read-btn]');"
+                + "    if(!b){"
+                + "      b=document.createElement('button');"
+                + "      b.type='button';b.className='msgOp cxReadBtn';"
+                + "      b.setAttribute('data-cx-read-btn',key);"
+                + "      b.title='朗读这条回复（被打断后可重读）';"
+                + "      b.onclick=function(){"
+                + "        var cur=state();"
+                + "        if(cur.busy&&cur.key===key){"
+                + "          if(window.CXNative&&CXNative.aiStopSpeak)CXNative.aiStopSpeak();"
+                + "        }else{"
+                + "          el.setAttribute('data-cx-spoke','1');"
+                + "          if(window.CXNative&&CXNative.aiSpeakMessage)CXNative.aiSpeakMessage(key,textOf(el));"
+                + "        }"
+                + "        window.__cxReadBtnSync();"
+                + "      };"
+                + "      ops.insertBefore(b,ops.firstChild);"
+                + "    }"
+                + "    var active=st.busy&&st.key===key;"
+                + "    var label=active?'⏹ 停止':(el.getAttribute('data-cx-spoke')==='1'?'🔊 重读':'🔊 朗读');"
+                + "    if(b.textContent!==label)b.textContent=label;"
+                + "    if(b.classList.contains('cxReading')!==active)b.classList.toggle('cxReading',active);"
+                + "  })(msgs[i]);}"
+                + "};"
+                + "var lastState='';"
+                + "new MutationObserver(function(){window.__cxReadBtnSync();})"
+                + "  .observe(log,{childList:true,subtree:true});"
+                + "window.setInterval(function(){"
+                + "  var s=state();"
+                + "  if(s.busy||lastState!==(s.key+'|'+s.busy)){"
+                + "    lastState=s.key+'|'+s.busy;window.__cxReadBtnSync();"
+                + "  }"
+                + "},500);"
+                + "window.__cxReadBtnSync();"
+                + "return true;})()";
+        view.evaluateJavascript(js, value -> {
+            if ("true".equals(value)) return;
+            if (attempt < 20) ui.postDelayed(() -> injectReadAloudButtons(view, attempt + 1), 300);
         });
     }
 
@@ -6207,6 +6846,8 @@ public class WebConsoleActivity extends Activity {
             if (web != null && !showingConsole) {
                 // v4.1: 槽绑定/九键 hook 已在各自 WebView 的 onPageFinished 注入，无需重复。
                 injectNativeShortcuts(web, 0);
+                injectAutoSpeakHook(web, 0);
+                injectReadAloudButtons(web, 0);
                 updateSlotUi(activeSlot);
                 revealWeb();
                 focusPromptAndShowKeyboard(0);

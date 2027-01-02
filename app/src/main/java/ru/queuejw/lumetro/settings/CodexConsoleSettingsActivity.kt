@@ -17,6 +17,7 @@ import ru.queuejw.lumetro.ai.CodexUi.row
 import ru.queuejw.lumetro.ai.CodexUi.section
 import ru.queuejw.lumetro.ai.CodexUi.status
 import ru.queuejw.lumetro.ai.CodexUi.title
+import ru.queuejw.lumetro.web.CodexCliExtension
 import ru.queuejw.lumetro.web.PayloadUpdater
 import ru.queuejw.lumetro.web.WebConsoleActivity
 
@@ -41,9 +42,13 @@ class CodexConsoleSettingsActivity : AppCompatActivity() {
     private var prepared: PayloadUpdater.Prepared? = null
     private var updateMsg = ""
     private var updateGood = true
+    private var preparedExt: CodexCliExtension.Prepared? = null
+    private var extMsg = ""
+    private var extGood = true
 
     companion object {
         private const val REQ_PICK_UPDATE = 2331
+        private const val REQ_PICK_CODEX_EXT = 2332
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -54,8 +59,29 @@ class CodexConsoleSettingsActivity : AppCompatActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQ_PICK_UPDATE || resultCode != RESULT_OK) return
+        if (resultCode != RESULT_OK) return
         val uri: Uri = data?.data ?: return
+        if (requestCode == REQ_PICK_CODEX_EXT) {
+            toast("正在复制并校验 Codex CLI 扩展包（约 145 MB）…")
+            Thread {
+                val msg = try {
+                    val zip = CodexCliExtension.importUri(this, uri)
+                    val p = CodexCliExtension.prepare(this, zip)
+                    preparedExt = p
+                    extMsg = "已校验：${p.entries.size} 个二进制（%.1f MB）".format(zip.length() / 1048576.0)
+                    extGood = true
+                    "扩展包校验通过，点「应用并重启」生效"
+                } catch (e: Throwable) {
+                    preparedExt = null
+                    extMsg = "扩展包无效：${e.message}"
+                    extGood = false
+                    extMsg
+                }
+                runOnUiThread { toast(msg); render() }
+            }.start()
+            return
+        }
+        if (requestCode != REQ_PICK_UPDATE) return
         try {
             val zip = PayloadUpdater.importUri(this, uri)
             val p = PayloadUpdater.prepare(this, zip)
@@ -141,6 +167,39 @@ class CodexConsoleSettingsActivity : AppCompatActivity() {
                             render()
                         } catch (e: Throwable) {
                             toast("应用失败：${e.message}")
+                        }
+                    }
+                }
+            }
+
+            section("可选 Codex CLI 扩展包（不占安装包体积）") {
+                hint("APK 内只集成精简 rootfs；非直连 codex exec 模式所需的两个二进制单独放在 codex-cli-ext.zip（约 145 MB），可直接拷到手机 /sdcard/Android/data/ru.queuejw.lumetro/files/ 下，或在此选包导入。DeepSeek 直连与米粒朗读无需此包。")
+                status(CodexCliExtension.status(this@CodexConsoleSettingsActivity))
+                status(if (extMsg.isBlank()) "尚未选择扩展包" else extMsg, extGood)
+                row {
+                    button("选择扩展包") {
+                        val pick = Intent(Intent.ACTION_GET_CONTENT).apply {
+                            type = "*/*"
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                        }
+                        startActivityForResult(pick, REQ_PICK_CODEX_EXT)
+                    }
+                    button("应用并重启") {
+                        val p = try {
+                            preparedExt ?: CodexCliExtension.prepare(this@CodexConsoleSettingsActivity)
+                        } catch (e: Throwable) {
+                            toast(e.message ?: "扩展包无效")
+                            return@button
+                        }
+                        try {
+                            val n = CodexCliExtension.apply(this@CodexConsoleSettingsActivity, p)
+                            PayloadUpdater.restartBackend(this@CodexConsoleSettingsActivity)
+                            extMsg = "已注入 $n 个二进制，后端重启中"
+                            extGood = true
+                            toast("已注入 $n 个二进制并重启后端")
+                            render()
+                        } catch (e: Throwable) {
+                            toast("注入失败：${e.message}")
                         }
                     }
                 }

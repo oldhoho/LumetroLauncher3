@@ -29,8 +29,6 @@ import net.sourceforge.pinyin4j.format.HanyuPinyinCaseType
 import net.sourceforge.pinyin4j.format.HanyuPinyinOutputFormat
 import net.sourceforge.pinyin4j.format.HanyuPinyinToneType
 import net.sourceforge.pinyin4j.format.HanyuPinyinVCharType
-import ru.queuejw.lumetro.ai.NativeAiChatWindow
-import ru.queuejw.lumetro.web.WebAiChatWindow
 import ru.queuejw.lumetro.ai.AiConsoleActivity
 import ru.queuejw.lumetro.ai.AiConsoleClient
 import ru.queuejw.lumetro.ai.AiTaskBar
@@ -74,14 +72,6 @@ class AppListPanel(
     private val onPowerSaveRequested: (() -> Unit)? = null,
     // 横屏工作台不显示 AI 栏（竖屏默认 true 保持原样）
     private val showAiBar: Boolean = true,
-    // v3.2.18: 竖屏用原生 AI 窗取代九键；横屏保持九键（false）
-    private val useAiWindow: Boolean = false,
-    // v3.2.18: AI 窗输入拼音回调，宿主负责把匹配应用送到工作台网格
-    private val onAiAppQuery: ((String) -> Unit)? = null,
-    // v3.2.18: AI 窗独立浮窗的尺寸/位置（沿用面板参数）
-    private val aiWindowBounds: android.graphics.Rect? = null,
-    // v3.2.21: show 时实时计算 AI 窗边界的回调（设置改后能立即生效），非空优先于 aiWindowBounds
-    private val aiWindowBoundsProvider: (() -> android.graphics.Rect)? = null,
 ) {
 
     private val perfLogEnabled = false
@@ -136,7 +126,6 @@ class AppListPanel(
 
     private var t9Input = StringBuilder()
     private var aiTaskBar: AiTaskBar? = null
-    private var aiChatOverlay: WebAiChatWindow? = null
     private var isT9Mode = false
 
     private val clearHandler = Handler(Looper.getMainLooper())
@@ -535,31 +524,9 @@ class AppListPanel(
             )
         }
 
-        // v3.2.18: 竖屏用原生 AI 窗取代九键——隐藏九键容器；横屏保留九键。
-        val keyboardContainer = createKeyboardView()
-        if (!useAiWindow) {
-            rootContainer.addView(keyboardContainer)
-        }
         outer.addView(rootContainer)
-
-        // AI 对话浮层是独立 WindowManager 窗口（由 AiChatOverlay 自行 add/remove），
-        // 竖屏按面板参数定位尺寸，并把输入框的拼音串回调给宿主匹配应用。
-        try {
-            // 用 service context（effectiveOverlayContext）而非 application context，
-            // WebView 延迟到 show() 主线程创建，构造期只建轻量壳，绝不会因 WebView 失败。
-            aiChatOverlay = WebAiChatWindow(
-                ctx = effectiveOverlayContext,
-                windowBounds = if (useAiWindow) aiWindowBounds else null,
-                boundsProvider = if (useAiWindow) aiWindowBoundsProvider else null,
-                onAppQuery = if (useAiWindow) { q -> onAiAppQuery?.invoke(q) } else null,
-            )
-            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
-                "AppListPanel", "AI window constructed OK (ctx=${effectiveOverlayContext.javaClass.simpleName})")
-        } catch (t: Throwable) {
-            ru.queuejw.lumetro.components.freeform.util.ExternalLogger.log(
-                "AppListPanel", "AI window construct FAILED: ${t.message}")
-        }
-
+        // v8.84: 废弃的独立 AI 窗系列已清理；
+        // 真机 AI 窗为 WebConsoleActivity 的 TYPE_APPLICATION_OVERLAY 浮层，拼音匹配走 AiConsoleClient sink。
         return outer
     }
 
@@ -2069,7 +2036,7 @@ class AppListPanel(
     private fun launchBinding(binding: KeyboardKeyBindings.Binding) {
         // v7.39: 「已冻结 / 未冻结 / 全部列表」保持 AI 悬浮窗常驻，其余先收起（只收浮层、不动 task）
         val keepFloat = binding.type == KeyboardKeyBindings.BindingType.BUILTIN &&
-            KeyboardKeyBindings.BuiltinAction.isListAction(binding.value)
+            KeyboardKeyBindings.BuiltinAction.isKeepFloatAction(binding.value)
         if (!keepFloat) {
             try { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat() } catch (e: Exception) {}
         }
@@ -2464,16 +2431,9 @@ class AppListPanel(
         }
     }
 
-    /** v3.2.18: 竖屏由宿主调用，弹出/收起取代九键的原生 AI 窗 */
-    fun showAiWindow() { aiChatOverlay?.show() }
-    fun hideAiWindow() { aiChatOverlay?.hide() }
-    fun isAiWindowVisible(): Boolean = aiChatOverlay?.isVisible() == true
-
     fun clearSearch() {
         clearT9Input()
         searchEditTextRef?.get()?.text = ""
-        // 面板收起时关闭 AI 对话独立窗口，避免浮层残留在桌面上
-        if (aiChatOverlay?.isVisible() == true) aiChatOverlay?.hide()
     }
 
     private fun showFrozenApps() {
@@ -2592,7 +2552,6 @@ class AppListPanel(
     }
 
     fun clearResources() {
-        aiChatOverlay?.hide()
         searchHandler.removeCallbacksAndMessages(null)
         searchRunnable = null
         loadIconJob?.cancel()
@@ -2624,7 +2583,7 @@ class AppListPanel(
         fun executeBindingForShortcut(ctx: android.content.Context, binding: KeyboardKeyBindings.Binding) {
             // v7.39: 「已冻结 / 未冻结 / 全部列表」保持 AI 悬浮窗常驻，其余快捷键先收起
             val keepFloat = binding.type == KeyboardKeyBindings.BindingType.BUILTIN &&
-                KeyboardKeyBindings.BuiltinAction.isListAction(binding.value)
+                KeyboardKeyBindings.BuiltinAction.isKeepFloatAction(binding.value)
             if (!keepFloat) {
                 try { ru.queuejw.lumetro.web.WebConsoleActivity.collapseFloat() } catch (e: Exception) {}
             }
@@ -2754,6 +2713,22 @@ class AppListPanel(
                     } else {
                         ru.queuejw.lumetro.utils.FloatToast.show(ctx, "请先打开工作台", Toast.LENGTH_SHORT)
                     }
+                }
+                B.DRIVE_MODE -> {
+                    // v8.87: 「快捷」tab 驾驶模式开关——自动朗读 + 自动语音输入，保持 AI 悬浮窗常驻
+                    val on = !ru.queuejw.lumetro.components.core.ai.DriveModeController.isDriveMode()
+                    ru.queuejw.lumetro.components.core.ai.DriveModeController.toggleDriveMode(ctx)
+                    if (on) {
+                        ru.queuejw.lumetro.components.core.ai.KeyboardVoiceBubble.autoStartVoice(ctx)
+                    } else {
+                        ru.queuejw.lumetro.components.core.ai.AiSpeaker.stop(null)
+                        ru.queuejw.lumetro.components.core.ai.KeyboardVoiceBubble.hide()
+                    }
+                    ru.queuejw.lumetro.utils.FloatToast.show(
+                        ctx,
+                        if (on) "🚗 驾驶模式：开（自动朗读 + 自动语音）" else "🚗 驾驶模式：关",
+                        Toast.LENGTH_SHORT
+                    )
                 }
             }
         }

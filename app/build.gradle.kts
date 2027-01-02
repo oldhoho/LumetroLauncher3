@@ -35,8 +35,8 @@ android {
         applicationId = "ru.queuejw.lumetro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 393
-        versionName = "8.67-ime-voice-two-stage"
+        versionCode = 437
+        versionName = "8.111-codex-cli-external"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

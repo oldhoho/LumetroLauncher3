@@ -1,5 +1,499 @@
 # 工作日志
 
+## 2027-01-02 22:34 · v8.111-codex-cli-external（Codex CLI 改为可选外置扩展包注入）
+
+**用户需求**：「拆除的部分能单独以其他形式注入吗？我不想集成在包里」。
+
+**实现**：
+1. `tools/pack_codex_cli.py`：从完整 rootfs 提取 `/opt/codex/codex` 与 `codex-code-mode-host`，生成带 `manifest.json`（md5 + 长度）的 `codex-cli-ext.zip`（144.92 MB，未压缩 363.8 MB），不进 APK。
+2. `web/CodexCliExtension.kt`：扫描 `getExternalFilesDir(null)/codex-cli-ext.zip`（无需存储权限），或 SAF 选包 `importUri()` 复制；`prepare()` 按白名单 + md5 + 大小全量校验；`apply()` 流式解压到 `files/rootfs/opt/codex/` 并 chmod 0755；标记 `.codex-cli-ext-applied` 绑定 `RuntimePayload.VERSION + rootfs stamp + zip md5`，rootfs 重建或换包时自动重应用；失败只记日志不阻断后端启动。
+3. `BackendService.boot()` 在 `Rootfs.prepare()` 之后调用 `CodexCliExtension.ensureOnBoot(this)`；`codexd.py` 无需改动，`CODEX_BIN` 自动探测 `/opt/codex/codex`。
+4. `settings/CodexConsoleSettingsActivity.kt` 新增「可选 Codex CLI 扩展包（不占安装包体积）」区块：状态显示、SAF 选包（后台线程复制校验）、「应用并重启」。
+5. `build.gradle.kts` 升 versionCode 437 / `8.111-codex-cli-external`，`README.md`、`tools/verify_redline.py` 同步（新增外置扩展与 rootfs < 30MB 断言）。
+
+**验证**：外置包 2 个二进制 md5 与完整 rootfs 逐字节 SHA-256 一致；APK 内 `rootfs.gztar` 14.09 MB、无 codex 二进制；`verify_redline.py` ALL PASS（缓存 5 符号 + 2 HTML 零改动）。
+
+**产物**：`/workspace/Lumetro-v8.111-codex-cli-external.apk`（69 MB，MD5 `8f70ed3f088bd1aa2d499da8c2a59173`，versionCode 437，签名 `d1bb29c2…`）+ `/workspace/codex-cli-ext.zip`（144.92 MB，按需单独放置）。旧 v8.110 已归档至 `/workspace/.archive-apks/`。
+
+## 2027-01-02 22:24 · v8.110-mili-slim-hardened（朗读中断加固 + 剔除未用 Codex CLI，214MB→69MB）
+
+**用户需求**：「读到『鞋底开裂』就停了」→ 修复中段停读；随后「我们每次都维护二百多兆的安装包，能不能把那什么用不到的部分先不集成」。
+
+**停读定位**：用截图《补鞋匠的针》全文在真实 bridge + WASM 逐段复现，2 段全部完整合成（1,619,456 帧、`onSegmentDone` 一致、无错误），说明模型与分段逻辑无错，中断来自原生侧运行时竞态/卡滞。
+
+**加固实现**：
+1. `bridge.html`：`__miliCancelFor(seq)` 与 `__miliCancel` 区分代际取消，修复旧代取消误杀新会话；`findLast` 兼容替换；`waitResume` 背压超时自愈（避免播放端恢复通知丢失时永久挂起）。
+2. `MiliTts.kt`：高/低水位 96/32、容量 256；段级 `stallCheck` 巡检（无新 chunk 且无回调时自愈重派当前段）、AudioTrack `write` 零写入/异常容错、取消时按 seq 隔离与细粒度进度日志；`debugState()` 增加卡滞/代际信息。
+3. **安装包瘦身**：分析 214 MB 构成，`assets/payload/rootfs.gztar` 占 159.15 MB，其中 `/opt/codex/codex`（294.88 MB 未压缩）与 `/opt/codex/codex-code-mode-host`（68.93 MB）仅在非直连 `codex exec` 模式使用；DeepSeek 直连 `chat`/`secretary`、`device` 与 `custom(direct)` 完全不走（`codexd.py:13971`）。从 rootfs 剔除这 2 个二进制，rootfs.gztar 160 MB → 14.09 MB，APK 214 MB → 69 MB；原包备份于 `/workspace/.archive-rootfs/rootfs-full-v8.109.gztar`。OCR 识屏与米粒 TTS 全部保留。
+4. `build.gradle.kts` 升 versionCode 436 / `8.110-mili-stream-hardening`，`README.md`、`tools/verify_redline.py` 同步。
+
+**验证**：故事全文复现 2/2 段、1,619,456 帧零误差；3000 字分段背压仿真 20 段 / 2058 块 / 15,770,368 帧、48 次暂停恢复、0 丢帧 PASS；`verify_redline.py` ALL PASS（缓存 5 符号 + 2 HTML 零改动）。
+
+**产物**：`/workspace/Lumetro-v8.110-mili-slim-hardened.apk`，69 MB，MD5 `2a4802420b1e5b517935c09a03d67bcf`，versionCode 436，签名 `d1bb29c2…`（v2，覆盖安装会按新 stamp 重建 rootfs）；旧 v8.109 已归档至 `/workspace/.archive-apks/`。
+
+## 2027-01-02 21:50 · v8.109-mili-stream-knobs（分段背压流式朗读 + 6 项声学调节 + 用户发音词典）
+
+**用户需求**：「这个有长度上限吗？能不能分段加载朗读，这样既快又不受长度限制。另外它的调节项这么少吗？」→ 确认后「可以，直接改完出签名 APK」。
+
+**根因实测**（真实 bridge + WASM + GGUF）：
+- 引擎本身无全文上限：`web/wasm/src/bilingual.rs` 仅限制单句 60 汉字 / 120 混排 / 180 英文字符，超长自动分句；官方 web demo 的 `maxlength=400` 只是输入框 UI 限制。
+- v8.108 接入的真实缺陷：一次 `__miliSpeak` 全量 `mili.read` + 同步合成，`pcmQueue` 仅 512 块（8192 帧/块，约 175 s 音频），合成 22× 实时。3000 字实测产出 1924 块 / 610 s 音频、全量合成 27.3 s，播放仅消耗约 80 块，约 1300 块被 `poll()` 丢旧帧，长文本跳读/截断。
+- 官方 demo Speak 模式也只有音色 + 语速 0.6–1.6 + 音高 ±6 半音；但 Rust `Options` 还有 `pitch_range`（0–3，语调起伏，导出 WASM 写死 1.0）与 `set_user_dict_zh/en`（v0.3.3 运行时发音词典），`bridge.html` 的句间停顿 `(s.rest || 0)` 恒为 0（官方用 `rested()` 按标点补静音）。`seed=0/7/42` 实测 PCM 逐样本一致，不作为旋钮。
+
+**实现**：
+1. **重编 WASM**：在 `/tmp/mili-tts/web/wasm/src/lib.rs` 新增 `synthesize_with_adapter_range` 并让 `Mili::speak` 暴露 `pitch_range`，`+simd128` 编译 + `wasm-bindgen 0.2.130 --target no-modules` 生成 glue（4.6 MB + 30 KB，体积不变，GGUF 权重零改动）。
+2. **分段背压流式**（`bridge.html` + `MiliTts.kt`）：`splitSegments()` 按句末标点/逗号/字数切成 ≤180 字符段且不拆英文单词，原生逐段 `__miliSpeak(..., seq, segIndex)`；PCM 队列容量 256 块，高水位 64 块置 `backpressure`，播放线程消费至低水位 24 块触发 `window.__miliResume()`；`isPaused()` 由 JS 在每个 chunk 后查询；`onSegmentDone()` 推进下一段，最后一段入队终止哨兵；`__miliCancel()` 立即解阻塞并退出旧循环。内联官方 `rest()` / `rested()` 按标点补句间静音。
+3. **6 项声学调节 + 词典 + 预设扩展**：语速 0.6–1.6×、音调 ±6 半音、语调起伏 0.4–2.0×、音量增益 1.0–3.0×（tanh 软限幅）、句间停顿 0–2.0×、英文相对语速 0.7–1.3×；中/英 TSV 用户发音词典通过 `set_user_dict_zh/en` 热更新；预设保存全部 6 项；`AiSpeaker` 看门狗按字数自适应（45 s + 250 ms/字）避免长文本误超时。
+4. **持久缓存 CRC32 校验**：`ensureCache()` 逐文件比对 assets 与 `filesDir/mili_cache` 的 CRC32，覆盖安装仅更新变化的 bridge/WASM，未变的 GGUF 权重不重拷；解决 v8.108 缓存复用导致新 WASM 不生效的问题。
+5. `TtsSettingsSheet.kt` 增加 3 个新旋钮与中/英词典编辑面板；`build.gradle.kts` 升 versionCode 435、versionName `8.109-mili-stream-knobs`；`README.md`、`tools/verify_redline.py` 同步。
+
+**验证**：
+- 真实 bridge 参数敏感性：`pitch_range` 0.4→2.0 RMS 3203→2635；`restScale` 0→2 帧 +12032（0.5 s）；`enRatio` 0.7→1.3 英文帧 111872→60160；中英词典设置并朗读成功；init 212 ms。
+- 3000 字分段背压仿真：切 20 段（最长 170 字符），2058 块 / 15,770,368 帧（657 s 音频），48 次背压暂停/恢复，**0 丢帧**，各段 `onSegmentDone` 帧数与实收精确一致，PASS。
+- `verify_redline.py` ALL PASS（缓存 5 符号 + 2 HTML 零改动）。
+
+**产物**：`/workspace/Lumetro-v8.109-mili-stream-knobs.apk`，214 MB，MD5 `7f6c01625b46d9c2cadd94b957a18c12`，versionCode 435，签名 `d1bb29c2…`（v2，可直接覆盖安装）；旧 v8.108 已归档至 `/workspace/.archive-apks/`。
+
+
+
+**用户需求**：「找到一个更好的 tts，把当前的清除然后换成 https://github.com/kevinzhow/mili-tts.git，记得将模型做进缓存免得我每次覆盖安装都要重下」。
+
+**选型与实测**：mili-tts v0.3.7（Apache-2.0），4.5M 参数，纯 Rust 中英双语前端 + `mili-yomi-zh` 多音字/停顿模型 + `zh-en-l1-1` 冻结双语 trunk + 3 支 126 KiB FiLM 音色适配器（苏晴/林溪女声、陆川男声），24 kHz 输出，官方 CER 1.49–1.70%，浏览器 29–31× 实时。全部必需权重仅 **7.43 MB**（yomi Q4_1 1.88 MiB + trunk Q8_0 4.83 MiB + 3×126 KiB），加 WASM 4.6 MB 共约 12 MB，可直接随 APK 内置，彻底不需要下载。
+
+**实现**：
+- 工具链：安装 `wasm32-unknown-unknown` target 与 `wasm-bindgen 0.2.130`，用 `web/build.mjs` 从官方源码编译 `+simd128` WASM，再以 `--target no-modules` 生成无 ES module 依赖的 30 KB glue，规避 Android WebView 的模块/跨域限制。
+- `app/src/main/assets/mili/`：`bridge.html`、`glue.js`、`mili.wasm`、`yomi.gguf`、`trunk.gguf`、`{suqing,linxi,luchuan}.film.gguf`、`LICENSE`、`NOTICE`。
+- `MiliTts.kt`：首次初始化从 APK assets 复制 8 份资源到 `filesDir/mili_cache` 持久缓存（覆盖安装保留、零联网、零重下），以 base64 分文件注入离屏 WebView；JS 桥回传 24 kHz PCM16LE，`AudioTrack` 播放，复用 `TtsAudioFocus`；3 音色 + 语速 0.6–1.6× + 音调 ±6 半音 + 音量增益 1.0–3.0×（默认 1.5×，tanh 软限幅）+ 独立预设；45 s 总看门狗与重初始化保留。
+- `AiSpeaker.kt` 改为唯一 `MiliTts` 分流（可选系统 TTS，缺失中文数据自动回退米粒）；`TtsSettingsSheet.kt` 重写为米粒面板与 10 条中英测试示例；逐条朗读/重读按钮原样保留。
+- **彻底清除**：归档并删除 `LvdouTts.kt`、`LvdouElocution.kt`、`LtVoxTts.kt`、`assets/lvdou/`、`assets/ltvox/` 与旧许可（备份 `/workspace/.archive-tts-v8.107/`），全仓零残留引用。
+
+**验证**：真实 `assets/mili/bridge.html` + `glue.js` + `mili.wasm` + 全部 GGUF 端到端 3/3 PASS（init 205 ms，三音色输出 49408–89344 帧 PCM16，RMS 3189–4310，峰值 15575–28448，`onDone` 帧数与实收字节精确一致）；WASM 直测 6 组中英/多音字/语速/音调用例零 NaN、22–32× 实时；`verify_redline.py` ALL PASS。
+
+## 2027-01-02 20:36 · v8.107-ltvox-gain-boost（LtVox 音量增益 1×–4×，默认 3×）
+
+**用户需求**：「轻语的音量太小了，能不能调节？至少可以三倍调节」。
+
+**实测基线**：真实 LtVox WASM 输出「你好，今天天气真不错。Good morning, teacher.」共 57200 帧 PCM16，RMS 2493（约 -22.4 dBFS）、峰值 12826；`AudioTrack.setVolume` 上限 1.0 无法再推，因此必须在 PCM 数据上做增益。
+
+**实现**：
+- `LtVoxTts.kt`：`KEY_GAIN = "ttvox_gain"`、`MIN_GAIN=1.0f / MAX_GAIN=4.0f / DEFAULT_GAIN=3.0f`；`gain()/setGain()`；`applyGain(src, g)` 对 PCM16LE 做 `32767 * tanh(v * g / 32767)` 软限幅，小信号近似线性、大信号不硬削波；`startPlayback` 在 `track.write` 前应用 `playbackGain`，`AudioTrack play` 日志带 gain；「恢复默认」重置增益；预设新增 `gain` 字段，保存/套用/旧预设兼容。
+- `TtsSettingsSheet.kt`：LtVox 区新增「🔊 音量增益」滑杆（1.0×–4.0× 连续）+ `1× / 2× / 3× / 4×` 快捷档，默认 3×。
+
+**验证**：真实源码切片 Kotlin 独立编译测 `gain()` 默认/限幅与 `applyGain()`；真实 WASM 57200 帧 PCM 套同一公式：1× RMS 2493 峰值 12826，2× RMS 4841（1.94×）峰值 22244，3× RMS 6952（2.79×）峰值 27708，4× RMS 8791（3.53×）峰值 30454，四档均 0 硬削波；`verify_redline.py` ALL PASS。
+
+## 2027-01-02 20:16 · v8.106-ltvox-engine-selectable（修复「轻语 LtVox」无法选中）
+
+**用户反馈**：v8.105 推送后「轻语选不到了」，怀疑改坏。
+
+**根因**：并非 v8.105 新增代码导致。`LtVoxTts.engine()` 中 v8.98 统一绿豆时留下的迁移守卫写成 `when (v) { ENGINE_SYSTEM -> ENGINE_SYSTEM; else -> ENGINE_HYBRID }`，把用户显式写入的 `ENGINE_LTVOX = "ltvox"` 也强制改回 `ENGINE_HYBRID`。设置面板点「🌐 轻语 LtVox · 英文原读」后 `setEngine` 写入 `ltvox`，但 `refresh()` 读回 `hybrid`，chip 立即弹回绿豆统一，LtVox 声线/语气/8 档调节/混音对区全部隐藏。
+
+**修复**：`LtVoxTts.engine()` 改为 `ENGINE_SYSTEM, ENGINE_LTVOX, ENGINE_HYBRID -> v`，仅把更早的遗留旧值（如 `lvdou`/`mixed`/空值）迁移到 `ENGINE_HYBRID`。
+
+**验证**：真实源码切片 Kotlin 独立编译，6/6 PASS（`ltvox→ltvox`、`hybrid→hybrid`、`system→system`、`lvdou/mixed/""→hybrid`）；`verify_redline.py` ALL PASS。
+
+## 2027-01-02 20:05 · v8.105-ltvox-express-mix（LtVox 5 项表现力细调 + 自由混音声线对）
+
+**用户需求**：在保持 v8.104 绿豆统一默认方案的前提下，为「轻语 LtVox」增加更强大的真实调节项。先出构建签名，暂不推送。
+
+**引擎调研与实测**（真实 `assets/ltvox/bridge.html` + WASM 逐参数扫描）：
+- 上游 `lotsbiss/ltvox-esp32c3` 协议定义 6 语气之外的 `[e/c/w/j/b/f]` 表现力标签；WASM 版实测 `[e]` 表现力、`[c]` 语调节奏、`[w]` 时值摆动、`[j]` 愉悦、`[b]` 明亮均真实生效（RMS / 采样数 / ZCR / 峰值可复现变化），`[f]` 柔和 `[f0]` 与 `[f10]` 逐样本一致、未启用，不做假旋钮。
+- `settings()` 混音参数要求 `a < b`：`a=2`（b=2）与 `b=1`（a=1）返回 `settings -1`；三组配对 `01+02 / 01+03 / 02+03` 均有效且声学差异明显（ZCR 0.156 / 0.104 / 0.095）。
+- 句内 `[02]` 换声标签与 `settings()` 第 10 参数在 WASM 版无效，不开放。
+
+**实现**：
+1. `LtVoxTts.kt`：`KNOB_SPECS` 从 3 项扩至 8 项（新增 e/c/w/j/b，0–10 默认 5）；新增 `VOICE_PAIRS`、`voicePair()`/`setVoicePair()`；`inlineTags()` 仅对非默认 5 的旋钮生成 `[eX]...` 前缀标签，`speak()` 拼在正文前；`paramsJson()` 只序列化 bridge 实际读取的键，修复新增明亮度 key `"b"` 覆盖混音声线 b 的冲突；预设增补 `pair`/`tune` 字段并兼容旧预设。
+2. `TtsSettingsSheet.kt`：LtVox 区标题改为「8 档 + 5 项表现力」，声线「4」下新增「🎚 混合声线对」3 选 1 与动态比例文案，8 条滑杆由 `KNOB_SPECS` 自动渲染。
+3. `tools/verify_redline.py`、`app/build.gradle.kts`（vc431 / v8.105）、README 徽章同步。
+
+**验证**：真实 bridge + WASM 端到端 7/7 PASS（默认 / 表现力全高 / 全低 / 三组混音对 / 英中混合，表现力全高 vs 全低峰值 14310 vs 10491）；Kotlin 源码切片独立编译实测 `default tags='' params={"mode":1,"a":1,"b":2,...}`、`custom tags='[e9][c0][w10][j2][b10]' params={"mode":4,"a":2,"b":3,"ratio":70,...}`；`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…`（v2）；versionCode=431；包内 dex 确认「表现力 · 音高起伏」「混合声线对（3 声线任选两支）」「ttvox_pair」「5 项表现力」在场；MD5 `e06e029be556d64e31756a9b50c94c5b`；v8.104 已归档。按用户要求先出构建签名，暂不推送分享卡。
+
+## 2027-01-02 18:40 · v8.104-lvdou-en-pinyin-2x（英文拼音读音段默认 2 倍速，中文与占位保持原速）
+
+**用户需求**：用单词级拼音方式处理的英文默认 2 倍速播放。
+
+**实现**：
+1. `assets/lvdou/bridge.html`：以 `mixedBlocks()` 替代旧 `mixedReading()`，将一句按「⟦pinyin⟧ 快速段 / 中文与占位段原速」切块并合并相邻同速块，句末 `_` 停顿留在末块；`sayBlocks()` 分块调用 `E.say`，拼音块 `speed = voice.speed × enSpeed`（缺省 2×，限 1–3×），中文块不改速，块间 40ms 微停顿防粘连，最终合并 PCM 保持单声线。删除旧 `mixedReading` 死代码。
+2. `LvdouTts.kt`：新增 `DEFAULT_EN_SPEED = 2.0f`、`enSpeed(ctx)` / `setEnSpeed(ctx, v)`（限 1–3×），`knobsJson()` 附带 `enSpeed` 下发 bridge，`resetKnobs()` 同步恢复默认 2×。
+3. `TtsSettingsSheet.kt`：绿豆区新增「🔤 英文拼音读音倍速」行（1× / 1.5× / 2× / 2.5×，默认 2×），示例说明同步；`tools/verify_redline.py`、`app/build.gradle.kts`（vc430 / v8.104）、README 徽章同步。
+
+**验证**：真实 `bridge.html` + `g2p.wasm`/`lvdou.wasm` 端到端实测：纯英文拼音 `⟦gu4 de5⟧⟦mo4 ning5⟧⟦ti1 che4 er4⟧` 1×=38400 帧 → 2×=19200 帧（精确 2.00×）；中英混合 `⟦gu4 de5⟧⟦mo4 ning5⟧什么` 40640→28352 帧（仅英文段提速，中文占位不变）；纯中文 55296→55296 帧（1.00×，完全不受影响）；缺省 `knobs={}` 即 `enSpeed=2`。`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…` v2；versionCode=430；包内 bridge.html MD5 与源码一致，dex 确认 `英文拼音读音倍速`/`knob_en_pinyin_speed`/`enSpeed` 在场；旧 v8.103 包移入 `.archive-apks`。
+**交付**：`/workspace/Lumetro-v8.104-lvdou-en-pinyin-2x.apk`，MD5 `22fce32124ebbda5e771ff8ced7842f2`。
+**待真机验收**：点按 `good morning teacher` / `good morning zorblax`，确认英文拼音读音明显加快而中文占位原速；设置面板「🔤 英文拼音读音倍速」可切 1× / 1.5× / 2× / 2.5×。
+
+## 2027-01-02 18:15 · v8.103-lvdou-word-pinyin-passthrough（英文整词拼音读音 + 未命中整词含糊占位 + 修复英文静音根因）
+
+**用户反馈**：v8.102 真机实测英文直接不读；随后明确「应以**单词为单位**：`good morning teacher` 中 good / morning / teacher 各是一个单词，会的词用拼音代替读音，不会的词就像口语含糊带过读『什么』，不能拆字母」。
+
+**根因（真实代码复现）**：`AiSpeaker → LvdouElocution.rewrite` 产出的 `⟦e1⟧` 直出拼音标记，在 `LvdouTts.speak` 的 `normalizeForG2p()` 中被 `spellEnglishLetters()` 把所有 `[A-Za-z]` 替换成中文谐音并补空格，实际送进 bridge 的变成 `⟦ 衣 1⟧`；`bridge.html` 的 `mixedReading` 提取出的 reading 成了「衣 1 艾勒 爱 1 …」，`tts_plan` 无法解析，英文段整段静音（仅剩中文，复现样本只输出「你好」16128 帧）。v8.102 的 Node 验证直接喂 `rewrite` 结果，绕过 `normalizeForG2p`，漏掉了这一环。
+
+**改动**：
+1. `LvdouTts.kt`：新增 `PY_TOKEN_RE` 分段保护，`normalizeForG2p()` 仅对 `⟦...⟧` 外的文本做原归一化，拼音标记原样透传给 bridge；段内数学/百分比/字母谐音替换一律不碰。
+2. `LvdouElocution.kt`：改为**单词级**处理——`lookup()` 移除 `LETTERS` 回退，未命中词绝不拆字母硬拼，整词只读一个占位词（「什么/那个/嗯/这个」轮转）；连续未命中 1–2 逐词占位、≥3 合并、≥5 降级「这里有一段英文」；`forceLetter` 仅用于 `A B C` / `XYZ` 这类连续大写单字母列举。词典新增 `teacher` 及 student/school/class/lesson/english/chinese/language/speak/listen/learn/teach/study 等 16 个高频教学词。
+3. `TtsSettingsSheet.kt`、`AiSpeaker.kt`：文案同步单词级规则；测试示例前新增 `good morning teacher`、`good morning zorblax`、`My zorblax teacher`。
+4. `tools/verify_redline.py` 升级 v8.103 断言；`app/build.gradle.kts` vc429 / v8.103；README 徽章同步。
+
+**验证**：用真实 Kotlin 编译器编译 `LvdouElocution.kt` + 从 `LvdouTts.kt` 抽取的真实归一化函数跑 10 条用例，10/10 拼音标记完整且 `⟦⟧` 外零拉丁字母：`good morning teacher → ⟦gu4 de5⟧⟦mo4 ning5⟧⟦ti1 che4 er4⟧`、`good morning zorblax → ⟦gu4 de5⟧⟦mo4 ning5⟧什么`、`My zorblax teacher → ⟦mai1⟧那个⟦ti1 che4 er4⟧`、`XXXXX YYYYY ZZZZZ → 这个`；真实 `bridge.html` + `g2p.wasm`/`lvdou.wasm` 端到端跑 6 条，reading 与拼音段逐字对齐，输出 14592–38400 帧 24kHz PCM。`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…` v2；versionCode=429；包内 bridge.html MD5 与源码一致，dex 确认 `ti1 che4 er4` / `good morning teacher` / `⟦` / `这里有一段英文` 在场；旧 v8.102 包移入 `.archive-apks`。
+**交付**：`/workspace/Lumetro-v8.103-lvdou-word-pinyin-passthrough.apk`，MD5 `602537792febed7ec577d34aa71d706d`。
+**待真机验收**：点按面板前三条 `good morning teacher` / `good morning zorblax` / `My zorblax teacher`，确认命中词读近似拼音、未命中词整词读「什么/那个」且英文不再静音。
+
+## 2027-01-02 16:45 · v8.102-lvdou-pinyin-pron-dict（英文不翻译，小型常用拼音读音字典直出）
+
+**用户需求**：英文不再翻译成中文语义词，改用拼音近似英文读音，做一个小型常用读音字典。
+
+**实现**：
+- 重写 `LvdouElocution.kt`：374 条小型常用读音字典（`LETTERS` 26 字母 + `PRON` 缩写/品牌/高频词），值为**带声调汉语拼音**而非中文译词；命中输出 `⟦pinyin⟧` 直出标记，未命中仍走「什么/那个/嗯/这个」占位与连续未命中限流（1–2 逐词 / ≥3 合并 / ≥5 降级「这里有一段英文」）；保留原 token 切分、标点原样保留、大小写归一、词干化；新增连续大写单字母序列按字母名读音（`A B C` → `ei1 bi1 si1`，而 `A little bird` 的冠词 A → `e1`）；日志仅检查 `⟦⟧` 外是否残留拉丁字母。
+- `assets/lvdou/bridge.html`：新增 `mixedReading`，按 `⟦⟧` 切分，拼音段直接作为 reading 送入绿豆 `tts_plan`（绕过「谐音汉字→二次 G2P」失真），中文/占位段走 G2P；顺带用独立 G2P 实例 + 每次 `g2p_convert` 前 `wasm_mark()`，修复原版 `engine.js` 同实例多句连读时前句拼音串入后句的隐藏 bug。
+- `TtsSettingsSheet.kt`：引擎更名「🫛 绿豆统一 · 英文拼音读音」，示例说明与 Toast（「拼音 N · 占位 N · 合并 N 词」）同步；`AiSpeaker.kt` 注释同步。
+- `tools/verify_redline.py` 升级 v8.102 断言；`app/build.gradle.kts` vc428 / v8.102；README 徽章同步。
+
+**验证**：374 条拼音值逐音节通过标准汉语拼音表校验；真实 Kotlin 编译器跑 13 条用例（基准句 `A little bird lived in a tree` → `⟦e1⟧ ⟦li1 tou4⟧ ⟦be4 de5⟧ ⟦li1 fu4 de5⟧ ⟦yin4⟧ ⟦e1⟧ ⟦chui1⟧`）；用 bridge.html 真实 `mixedReading` 代码 + 真实 `g2p.wasm`/`lvdou.wasm` 跑 13 条改写文本，13/13 生成有效 24kHz PCM、无 NaN、零串音、标点与 `_` 停顿对齐；bridge JS `node --check` 通过。`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…` v2；versionCode=428；包内绿豆 6 份资源、LtVox bridge 与缓存红线 3 文件 MD5 与源码逐字节一致，dex 确认拼音读音字典与逐条朗读按钮在场。旧 v8.101 包移入 `.archive-apks`。
+
+**交付**：`/workspace/Lumetro-v8.102-lvdou-pinyin-pron-dict.apk`，MD5 `14ee66957e5f62cd6aec6f6a90e8a341`。
+**待真机验收**：点按 8 条示例，确认英文近似读音的自然度与中英衔接；高频未收录词可继续补 `PRON` 表。
+
+## 2027-01-02 16:15 · v8.101-lvdou-fuzzy-en2zh（英→中逐 token 模糊替换预处理层，按用户基准重写含糊规则）
+
+**用户澄清**：v8.100 把「含糊」误做成整句跳过 +「巴拉巴拉」口吻；用户真实要求是给 TTS 做「英→中模糊替换」逐 token 预处理层：词典命中读中文译词，未命中读「什么/那个/嗯/这个」占位，避免逐字母念；给出基准 `A little bird lived in a tree` → `A(什么) little(小) bird(鸟) lived(住) in(在) a(一个) tree(树)`，并指定大小写/句首冠词、词形变化、标点保留、连续未命中限流等规则。
+
+**实现**：
+- 重写 `LvdouElocution.kt`：
+  - 按 `[A-Za-z][A-Za-z0-9]*(?:['’._+\-/&][A-Za-z0-9]+)*` 切英文 token，句末 `. , ! ? ; :` 不并入词，全部标点/空格/中文/数字原样保留；
+  - 词典约 300 词：26 字母 + 68 技术缩写品牌 + 冠词/代词/介词/连词 + 常见动词形容词名词（含 `little/bird/live/in/a/tree` 等）；
+  - 大小写归一后先精确查，再做轻量词干化（-ed/-ing/-s/-ies/-'s + 双写末字母 + STEMS 变形兜底）；句首大写冠词 `A/An` 判为未命中走占位，句中 `a` 读「一个」，精确匹配用户基准；
+  - 未命中从 `["什么","那个","嗯","这个"]` 轮转取占位词；连续未命中 1–2 逐词占位，≥3 合并成一个占位，≥5 降级「这里有一段英文」。
+- `TtsSettingsSheet.kt`：引擎更名「🫛 绿豆统一 · 英→中模糊替换」；示例新增 `A little bird lived in a tree` 与词形变化、连续未命中限流用例（共 8 条），Toast 显示「译词 N · 占位 N · 合并 N 词」。
+- `tools/verify_redline.py` 升级 v8.101 断言；`app/build.gradle.kts` vc427 / v8.101；README 徽章同步。
+
+**验证**：用真实 Kotlin 编译器编译 `LvdouElocution.kt` 跑 13 条用例，基准句输出「什么 小 鸟 住 在 一个 树」完全对齐，`tree.` 句号与 `,` `!` `?` 全部保留，`XXXXX YYYYY ZZZZZ` → 单占位、`XXXXX YYYYY ZZZZZ QQQQQ AAAAA` → 「这里有一段英文」，零拉丁字母残留；再用绿豆真实 `g2p.wasm` + `lvdou.wasm` 跑 13 条改写文本，G2P 全部有效、PCM 无 NaN、peak 21612–25784。`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…` v2；versionCode=427；包内绿豆 6 份资源、LtVox bridge、缓存红线 3 文件 MD5 与源码逐字节一致，dex 确认新规则字符串在场。旧 v8.100 包移入 `.archive-apks`。
+
+**交付**：`/workspace/Lumetro-v8.101-lvdou-fuzzy-en2zh.apk`，MD5 `08d135904bdaa638fa4160b5f16a902d`。
+**待真机验收**：点按首条 `A little bird lived in a tree` 与长英文句示例，确认逐词译词/占位节奏和标点断句；高频未命中词可继续补词典。
+
+
+## 2027-01-02 15:46 · v8.100-lvdou-elocution-mumble（绿豆统一朗读：英文译音 + 知识盲区「巴拉巴拉」含糊，彻底消除中英换人）
+
+**用户反馈**：两个 TTS 混合听感太割裂；选择本地方案 A（不联网、不耗 token、不走模型翻译），且要求「英文长句直接模拟真人遇到知识盲区说不认识或者巴拉巴拉拟声含糊过去」。
+
+**方案**：全部文本统一由绿豆单一 24kHz 声学模型出声；不再按中英边界切给 LtVox。分析依据是 `g2p.wasm` 仅 58 个汉语音素、无英语音素，端上无法借 LtVox 声码器或模型；模型语义翻译又保留 API/Python/GPS/GPT-4o 等专有名词，且需联网耗 token。
+
+**实现**：
+- 新增 `components/core/ai/LvdouElocution.kt`：26 字母 + 68 条高频缩写/术语/品牌中文译音表（`API→诶皮艾`、`GPS→吉皮艾斯`、`Python→派森`、`DeepSeek→深度求索`、`GPT-4o→吉皮提四欧` 等）；紧跟英文的版本号转中文（`3.11→三点一一`）；未收录单词与英文长句/短语按 6 条真人知识盲区口吻池轮转替换（「这一句英文我就不念啦，巴拉巴拉」「这段我不太认识，巴拉巴拉带过」等），并按后续字符自动补自然停顿标点，零残留拉丁字母。
+- `AiSpeaker.kt`：`splitHybrid` 改为先 `LvdouElocution.rewrite` 再输出单段绿豆；`ENGINE_LVDOU` 同样过改写；保留 `TtsAudioFocus`、一次性推进器与段级看门狗，onDone 恰好一次。
+- `TtsSettingsSheet.kt`：默认引擎更名「🫛 绿豆统一 · 英文译音/含糊」，仅纯 LtVox 时显示其声线/调节；测试示例补 2 条完整英文长句（共 7 条），Toast 显示「译音 N 处 · 含糊 N 处」，并写明零联网零 token。
+- `tools/verify_redline.py`：升级 v8.100 断言；`app/build.gradle.kts` vc426 / v8.100；README 徽章同步。
+
+**验证**：用真实 Kotlin 编译器直接编译 `LvdouElocution.kt` 跑 10 条用例，全部零拉丁字母、译音与含糊计数正确；再用绿豆真实 `g2p.wasm` + `lvdou.wasm` 跑 8 条改写文本，G2P 拼音全部有效、PCM 无 NaN、peak 19499–25849、2.66–5.86s。`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…` v2；versionCode=426；包内绿豆 6 份资源、LtVox bridge、缓存红线 3 文件 MD5 与源码逐字节一致，dex 确认新类与文案在场。旧 v8.99 包移入 `.archive-apks`。
+
+**交付**：`/workspace/Lumetro-v8.100-lvdou-elocution-mumble.apk`，MD5 `98a6b09a832cb175069fde07b685cd7e`。
+**待真机验收**：点按面板 7 条示例，确认英文术语按中文谐音朗读、英文长句自然含糊带过、全程单一声线；若想听标准英文原读可临时切「🌐 轻语 LtVox · 英文原读」。
+
+
+## 2027-01-02 12:49 · v8.99-hybrid-watchdog-lvdou-full-knobs-demo（混合播完英文卡住根修 + 绿豆完整调节接通 + 中英混合测试示例）
+
+**用户反馈**：①绿豆的调节项不完整；②中英混合实测播完英文就卡住；③增加中英混合测试示例。
+
+**根因**：
+1. `assets/lvdou/bridge.html` 的 `window.__lvdouSpeak` 只接 3 个参数 `(text, voiceId, seq)`，而 `LvdouTts.dispatch` 传了第 4 个 `knobsJson`，导致 8 个声学旋钮与 4 个环境场景全部被 JS 忽略；面板里也只放了 6 个音色（漏 `cold 冻僵了`、`crowd 一群绿豆`），没有任何旋钮/场景/预设控件。
+2. 混合串行 `AiSpeaker.playSegment` 只依赖单一 `onDone` 回调推进：任一引擎的 `onDone` 丢失（队列满导致哨兵 `pcmQueue.add` 抛异常、JavaBridge 线程被 `put` 阻塞、WebView 初始化/Asyncify 失联）就会永久卡在当前段，英文段播完后中文段与 `onDone` 都再不触发。
+
+**实现**：
+- `assets/lvdou/bridge.html`：`__lvdouSpeak(text, voiceId, seq, knobsJson)` 解析第 4 参数并与 `E.voiceOf(voiceId).v` 合并后传给 `E.say`，8 旋钮与 4 场景真正生效；保留音色基线（未调项不覆盖，如「小朋友」自带 pitch=6.5）。
+- `LvdouTts.kt`：音色补齐至 8 个；新增绿豆独立预设 `saveCurrentAsPreset/applyPreset/deletePreset`（音色 + 旋钮 + 场景，最多 12 组）；`enqueueChunk` 与 `onDone` 哨兵改用 `offer` 且满时丢最旧帧，杜绝阻塞 JavaBridge 线程或哨兵丢失；`stopInternal` 的 JS 调用加异常兜底。
+- `LtVoxTts.kt`：同样改 `offer` 哨兵与 `stopInternal` 兜底。
+- `AiSpeaker.kt`：为混合每段增加 `AtomicBoolean` 一次性推进器 + 段级看门狗（`12s + len*450ms`，上限 60s），超时主动停掉失联引擎并强制推进下一段；单引擎与系统 TTS 增加 45s 整句看门狗；`finish/stopInternal` 统一清理看门狗，`onDone` 恰好一次。
+- `TtsSettingsSheet.kt`：绿豆区补全 8 音色、8 声学旋钮（音高/语调起伏/嗓门粗细/语速/声带/气流/颤抖/一起说）、恢复默认、4 环境场景（原声/电话/山洞/喇叭）、绿豆调节预设；底部新增 5 条「🧪 中英混合测试示例」（英文开头、中英混排+版本号+算式、纯字母、数字/百分号、标点）与「🔊 播放综合示例 / ⏹ 停止试听」，点击 Toast 显示绿豆/轻语分段数。
+- `tools/verify_redline.py`：升级 v8.99 断言；`app/build.gradle.kts` vc425 / v8.99；README 徽章同步。
+
+**验证**：`node --check` 校验绿豆 bridge JS；`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…` v2；versionCode=425；包内绿豆 6 份资源、LtVox bridge、缓存红线 3 文件 MD5 与源码逐字节一致，dex 确认 `segment TIMEOUT`/`engine TIMEOUT`/新音色/新面板字符串在场。旧 v8.98 包移入 `.archive-apks`。
+**交付**：`/workspace/Lumetro-v8.99-hybrid-watchdog-lvdou-full-knobs-demo.apk`，MD5 `63bf3bbfbc7087a657dd6df16b62fda3`。
+**待真机验收**：依次点按 5 条中英混合测试示例，确认英文段播完必进中文段、按钮回到可重读；绿豆声学旋钮/场景/预设听感变化。
+
+## 2027-01-02 12:32 · v8.98-chat-read-aloud-hybrid-lvdou-ltvox（对话逐条朗读/重读按钮 + 中文绿豆/英文 LtVox 混合引擎）
+
+**用户反馈**：①会话中的对话下方没有朗读按钮，中途朗读被打断后无法重新朗读；②LtVox 语音不如「绿豆」自然，但绿豆不支持英文，问两者能否结合。
+
+**方案**：
+1. 逐条朗读按钮走运行时 DOM 注入（不改 2 个红线 HTML）：`#chatLog .msg.assistant .msgOps` 前置带文字的「🔊 朗读 / ⏹ 停止 / 🔊 重读」按钮，原生 `CXNative.aiSpeakMessage/aiStopSpeak/aiSpeakState` 维护当前消息 key 与播放态；自动朗读、手动停止、音频焦点抢占、窗口收起任一路径打断后均自动回到可重读状态，已播过的条目保留 `data-cx-spoke=1` 标记。
+2. 真混合引擎（默认 `hybrid`）：`AiSpeaker.splitHybrid()` 按中英边界切分，中文段（含数字、算式、百分号）交绿豆（自然中文 + 词典版 G2P），英文/字母/版本号交 LtVox（CMUdict 双语）；`LvdouTts`/`LtVoxTts` 新增 `externalFocus`，由 `AiSpeaker` 统一持有 `TtsAudioFocus` 并串行 `playSegment` 调度，任一段失败不卡后续，`onDone` 恰好一次。绿豆源码与 `assets/lvdou/` 6 份模型/脚本/许可从 v8.94 构建产物与会话记录完整恢复；旧「lvdou/ltvox」偏好统一迁移为 hybrid，显式「系统 TTS」保持；设置面板新增 4 引擎选项与绿豆 6 音色行，LtVox 声线/语气/调节/预设标注为英文段用。
+
+**改动**：`AiSpeaker.kt`（混合分段与串行调度）、`LvdouTts.kt`（恢复 + `externalFocus`）、`LtVoxTts.kt`（`ENGINE_HYBRID` 默认 + `externalFocus`）、`TtsSettingsSheet.kt`（4 引擎 + 双音色区）、`WebConsoleActivity.java`（`injectReadAloudButtons`、`aiAutoSpeak(key)`、`aiSpeakMessage/aiStopSpeak/aiSpeakState`、`onAiSpeakFinished`）、`tools/verify_redline.py`、build.gradle.kts（vc424 / v8.98）、README 徽章。
+
+**验证**：Node 模拟 DOM 完整跑通按钮创建/点击/停止/重读/打断状态机（并抓修 `var` 循环闭包导致所有按钮指向最后一条消息的真实 bug）；中英分段样本 6 组核对（版本号 `Python 3.11` 随英文段、纯算式走绿豆）；`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…` v2；versionCode=424；包内 lvdou 6 份资源 + ltvox bridge + 缓存红线 3 文件 MD5 与源码逐字节一致，dex 确认注入 JS 与混合字符串在场。旧 v8.97 包移入 `.archive-apks`。
+**交付**：`/workspace/Lumetro-v8.98-chat-read-aloud-hybrid-lvdou-ltvox.apk`，MD5 `f731393ab2a49706697949824b6c22c6`。
+**待真机验收**：对话每条助手回复下方朗读按钮显隐、自动朗读被打断后点「🔊 重读」、中英混句中文绿豆英文 LtVox 的衔接听感。
+
+## 2027-01-01 19:50 · v8.85-original-voice-float-tts-fix（大按钮回归最初独立浮窗方案 + TTS 入口收进侧栏汉堡栏 + 朗读无声根修）
+
+**依据**：用户要求「既然之前都是因为搞错窗口导致大按钮不显示，就按最初方案做；TTS 设置入口放进 AI 窗侧边汉堡栏；实测朗读没声音」。
+
+**根因**：
+1. v8.79~v8.84 把大按钮由 `TYPE_APPLICATION_OVERLAY` 独立浮窗改成 AI 窗子 View，偏离 v8.68 方案 §5.1「独立悬浮覆盖、随键盘显隐、不改 AI 窗布局」，并引入宿主拉锯与 `aiPanelContent` 底部让位。
+2. v8.84 的「🗣」右下角胶囊属额外悬浮入口；侧栏汉堡栏「系统」组已有 `injectNativeShortcuts` 注入能力。
+3. 朗读无声三因叠加：① 原自动朗读实现随 `AiChatOverlay` 死类删除后，`WebConsoleActivity` 无任何 AI 回复朗读；② 系统 TTS 缺中文语音数据时无回退，静默失败；③ `LvdouTts` 离屏 WebView 存在 `onPageFinished` 早于 module 脚本的初始化竞态，失败后无重建，永久停在 `pendingText`；另外 `TtsAudioFocus` 同 owner 重复申请会覆盖 `focusRequest` 造成焦点泄漏。
+
+**实现**：
+- `KeyboardVoiceBubble.kt`：彻底删除 v8.79~v8.84 嵌入模式（`attachAsChild`/`detachAsChild`/`setEmbeddedVisible`/`embeddedHostAlive`/`managedByHost`/`voiceReservePx`/`imeTopListener`）与两套宿主守卫，恢复唯一独立 `TYPE_APPLICATION_OVERLAY` 浮窗；`show()` 加 `PendingStickyBar.isShown()` 让位；保留 400ms 单轮询链、文本端点判停、看门狗、节点 recycle。
+- `WebConsoleActivity.java`：`attachAiVoiceBubble()` 回归 `prepare + show`，取消 `aiPanelContent` 底部 padding；`applyKeyboardLift` 在键盘弹出时 `show + bringToFront(true)` 提级、收起时 `hide()`；`collapseAiFloat` 改 `KeyboardVoiceBubble.hide()` + `AiSpeaker.stop(this)`；删除 3 处 `TtsSettingsSheet.attachEntry` 胶囊；侧栏「系统」组保留「🗣 朗读引擎」并新增「🔊 自动朗读：开/关」；新增 `injectAutoSpeakHook`（运行时 MutationObserver 监听 `#chatLog .msg.assistant .md`，停止输出 1.2s 后经 `CXNative.aiAutoSpeak` 朗读，不改 2 个红线 HTML）。
+- 新增 `AiSpeaker.kt`：全项目唯一朗读分流器，按 `LvdouTts.engine` 分流，系统 TTS 初始化失败或 `LANG_MISSING_DATA/LANG_NOT_SUPPORTED` 时自动回退绿豆离线并持久化；统一 `TtsAudioFocus` 与 `onDone` 一次回调。`PendingStickyBar`、`VoiceLiveSession`、`MessageActionSheet`、`TtsSettingsSheet` 试听全部接入。
+- `TtsAudioFocus.kt`：同 owner 重复申请幂等返回，消除焦点请求泄漏。
+- `LvdouTts.kt` + `assets/lvdou/bridge.html`：`onBoot` 自举 `__lvdouInit()`（幂等 Promise），初始化失败后可销毁重建离屏 WebView；反馈包白名单加入 `[LvdouTTS]`/`[AiSpeaker]`/`[TtsSheet]`/`autoSpeak` 行，`[DIAG]` 追加 `autoRead` 与 `AiSpeaker.debugState()`。
+- `TtsSettingsSheet.kt`：移除常驻胶囊入口，面板内新增自动朗读开关，试听走 `AiSpeaker` 当前引擎。
+- `verify_redline.py`：稳定性门禁升级为 v8.85 独立浮窗 + 汉堡栏入口 + 朗读分流断言；`build.gradle.kts` vc411，`README.md` 徽章同步。
+
+## 2027-01-01 19:10 · v8.84-real-ai-window-unified（纠正真机 AI 窗为 WebConsoleActivity + 清理全部废弃窗口/界面）
+
+**依据**：用户指出「AI 窗没有大按钮」与「朗读入口找不到」是同一个问题——一直改错了窗口。全链路核对确认：
+- `WorkbenchOverlay.showAppsList()` 在 `portraitAiMode` 下直接 `startActivity(WebConsoleActivity.class)`（日志 `showAppsList AI branch: launch WebConsoleActivity`）；`WebConsoleActivity.java:109` 注释明确「把窗口从全屏改为按 AI 窗参数定位的悬浮面板」，v6.93 起 `buildUi()` 的 UI 树挂在 `TYPE_APPLICATION_OVERLAY` 的 `aiFloatPanel` 里。
+- `WebAiChatWindow` 虽在 `AppListPanel` 构造，但 `showAiWindow()` 无任何外部调用（反馈包 `[DIAG] webAi=none`、`[WebAI]` 零行）；`AiChatOverlay`、`NativeAiChatWindow` 无实例化；`CodexHubActivity` 唯一入口在 `AiChatOverlay.openHub()`。四个类全为死代码，前十几版语音大按钮与 TTS 入口均打在空目标上。
+
+**实现**：
+- `WebConsoleActivity.java`：`attachAiVoiceBubble()` 把 `KeyboardVoiceBubble` 作为 `aiFloatPanel` 子 View 挂载（唯一宿主、y=父高−84dp−18dp 贴键盘上沿），`aiVoiceHost` 指向当前槽 WebView；新增 `injectVoiceSubmitHook`（`__cxVoiceSubmit` + `CXNative.aiPromptText` 文本镜像，纯运行时 JS 不改 HTML）；`aiPanelContent` 底部预留 `voiceReservePx()` 避免槽切换栏被盖；`collapseAiFloat()` 摘除按钮与面板，重挂时恢复；`[DIAG]` 改为 `webConsole=aiFloatShown=... panel=...`。
+- 朗读入口：`TtsSettingsSheet.kt` 常驻「🗣」胶囊挂 `aiFloatPanel` 右下角，Web 侧栏「系统」组通过 `injectNativeShortcuts` 注入「🗣 朗读引擎」→ `CXNative.openTtsSettings()`；面板含系统/绿豆离线切换、6 音色、试听、启动器设置（直达真机在用的 `WorkbenchSettingsActivity`）。
+- **废旧清理**（已备份 `/workspace/.archive-deadcode-20270101/`）：删除 `AiChatOverlay.kt`(2667行)、`NativeAiChatWindow.kt`(1686行)、`WebAiChatWindow.kt`(950行)、`CodexHubActivity.kt`、`ai/pages/CorePages.kt`、`ai/pages/ToolPages.kt` 共约 7300 行；清理 `AppListPanel`/`WorkbenchOverlay`/`AiConsoleClient` 中全部死引用、Manifest 中 `CodexHubActivity` 注册；`verify_redline.py` 稳定性校验重写为当前真机架构门禁并断言废弃类不得复现。
+- 红线：5 符号、2 HTML、system 前缀零改动，缓存命中率零影响。
+
+## 2027-01-01 18:46 · v8.83-tts-entry-in-live-ai-window（修复朗读引擎入口挂在未启用旧类导致真机找不到）
+
+**依据**：用户反馈 v8.82 宣称的两处朗读引擎入口均找不到。代码核对确认：真机 AI 窗实际为 `WebAiChatWindow`（`AppListPanel.kt:550` 实例化），而 v8.82 把「🗣 朗读引擎」加在未被引用的旧类 `AiChatOverlay` 抽屉里；`CodexHubActivity` 唯一启动点也在 `AiChatOverlay.openHub()`，因此两个入口都是死代码。
+
+**实现**：
+- `WebAiChatWindow.kt`：新增常驻右下角「🗣」入口（与底部语音大按钮同带、靠右不重叠、不压 WebView 内容），点击弹出原生面板：系统 TTS / 绿豆·离线引擎切换、6 音色选择、试听、直达 CodexHub「设置」页；BACK 先关面板，`hide()` 清理面板；`debugState()` 追加 `ttsEntry=... ttsPanel=...` 便于反馈包自证。
+- 保留 v8.82 的 `AiChatOverlay` 抽屉与 `ToolPages` 设置页入口（旧路径不回退），`verify_redline.py` v8.83 断言、`build.gradle.kts` vc409、`README.md` 同步。
+- 红线：5 符号、2 HTML、system 前缀零改动，缓存命中率零影响。
+
+## 2027-01-01 18:32 · v8.82-lvdou-offline-tts（集成绿豆离线 TTS 作为朗读引擎可选之一 + 设置入口）
+
+**依据**：用户要求将 `https://github.com/di404/lvdou-tts.git` 集成到项目作为朗读可选 TTS 并加设置入口。
+调研结论：源码 MIT，语音/拼音模型权重基于标贝 BZNSYP、限非商用；引擎为 16KB `lvdou.wasm` + 16KB `g2p.wasm` + 89KB `lvdou.lvd` + 12KB `g2p.zg2u`，浏览器离线运行。Node 实测 `load()` 12ms、G2P→合成 2.87 秒语音仅 76ms，无需 NDK 重编译即可复用预编译 WASM。
+
+**实现**：
+- 资产：`app/src/main/assets/lvdou/` 加入 `bridge.html`、`js/engine.js`、`lvdou.wasm`、`g2p.wasm`、`models/{lvdou.lvd,g2p.zg2u}`（共 164KB）；`app/src/main/assets/licenses/` 加入 MIT 与 `MODEL_LICENSE.md` 遵守非商用署名要求。
+- 新文件 `LvdouTts.kt`：离屏 WebView 以 `shouldInterceptRequest` 从 APK assets 加载 bridge（零网络请求），JS 侧 `toReading → say → Int16LE PCM`，按 32KB/块经 JS 桥回传，原生 `AudioTrack`（24kHz mono）播放，复用 `TtsAudioFocus` 音频焦点与媒体暂停/恢复；偏好持久化 `tts_engine` / `tts_lvdou_voice`，支持 6 种音色、8s 初始化超时兜底。
+- 朗读三入口按偏好分流：`AiChatOverlay.speakAuto`、`PendingStickyBar.doSpeak/speakQuestion`、`VoiceLiveSession.speak`，系统 TTS 默认不变，绿豆失败/打断回调与原有状态机一致。
+- 设置入口两处：AI 窗抽屉系统组「🗣 朗读引擎：系统 TTS / 绿豆 · 离线」点击切换；CodexHub「设置」页新增「朗读引擎（可选离线 TTS）」分区，含引擎分段、6 音色选择与试听按钮。
+- `[DIAG]` 追加 `tts=...` 供反馈包自证；`verify_redline.py` v8.82 断言、`build.gradle.kts` vc408、`README.md` 同步。
+
+**验证**：`verify_redline.py` ALL PASS（5 符号、2 HTML、system 前缀零改动）；`assembleRelease` BUILD SUCCESSFUL；v2/v3 签名通过，SHA-256 `d1bb29c2…`；包内 `lvdou/*` 与许可文件、`codexd.py` `755cd2fe`、`ui/index.html` `5c02b901`、`ui/chat.html` `bf8834de` 与源码一致。APK `/workspace/Lumetro-v8.82-lvdou-offline-tts.apk`，MD5 `c5f8738ac9b392d2c1053172393a8153`；v8.81 旧包已归档至 `/workspace/.archive-apks/`。
+
+## 2027-01-01 18:18 · v8.81-intent-dialog-voice-rootfix（移除搜索默认播放硬编 / 放开任务中途对话 / AI 窗常驻语音大按钮）
+
+**依据**：v8.79 反馈包最后一任务链（FILE_1798798095145.json，18:06:03「去搜索音乐」→ 18:07:00「谁让你自动播放的？」→ 18:07:26「什么意思？」→ 18:07:59「退下吧」）——
+1. 仅要求「去搜索音乐」，却被本地判成播放目标并点开具体内容播放：v8.78 给 `_PLAY_GOAL_INTENT_RE` 加了裸「音乐|歌曲|歌单」，`_PLAY_INTENT_RE` 含「B站|音乐|视频」平台/品类词，硬编注入「播放/内容类任务要点：要点进一条具体内容」，还把表单 intent 填成 play 触发 `play_random` 掷骰子点播。
+2. 任务中途沟通被本地槽位编排截断：「谁让你自动播放的？」被 `_task_slot_state` 判缺关键词，0 token 直接挂起「已打开应用，请告诉我要听/看/搜什么…」；「什么意思？」被当搜索词填入 keyword、本地挂起并中断模型本已给出的合理解释。
+3. `[DIAG] webAi=none voiceBubble=showing=false embedded=false` 且主日志无 `embedded addView OK`：AI 窗按钮在「内嵌子 View ↔ 独立浮窗」两套宿主之间被 `PendingStickyBar.show/hide` 与 `WebAiChatWindow.attachAsChild` 反复拆装，且 `syncVoiceBubble` 只在键盘 open 时设为 VISIBLE、`pendingShown` 时直接早退。
+
+**实现**：
+- `codexd.py`（纯本地编排层，5 符号 + system 前缀 + 2 HTML 零改动）：`_play_goal_intent` 增加「搜索动词且无播放动词→非播放目标」与对话句否决；`_PLAY_INTENT_RE` 移除裸平台名/品类词，只保留明确播放动词，`_play_op_hint` 对纯搜索目标返回空串，交回模型自行分析意图；新增 `_USER_DIALOG_RE` / `_is_user_dialog()`，`_task_slot_state` 与视觉闭环 `_need_keyword` 对质疑/追问直接放行，不当搜索词、不挂起、不中断模型回答。
+- `KeyboardVoiceBubble.kt`：新增 `embeddedHostAlive()` 宿主唯一化守卫，`show()`/`hide()` 在 AI 窗在场时不拆内嵌按钮；`attachAsChild` 幂等、`icon.elevation=1000f`、首次布局完成再贴底；新增 `lastEmbeddedDiag`，`debugState()` 追加 `lastVoice=...` 供导出时自证。
+- `WebAiChatWindow.kt`：`syncVoiceBubble` 删除 `pendingShown` 早退与键盘显隐条件，内嵌按钮常驻 VISIBLE；`applyImeLayout` 固定预留 `voiceReservePx()`（≈108dp），WebView 始终底部留白。
+- 同步 `verify_redline.py`（v8.81 断言）、`app/build.gradle.kts`（vc407）、`README.md`。
+
+**验证**：本地语句回归（12 条真实用户输入）确认「去搜索音乐/先从搜索框搜音乐」`play_intent=False, play_hint=False, need_kw=False`、「谁让你自动播放的？/什么意思？」`dialog=True, need_kw=False`、「播放2026年度top 100/播放周杰伦的歌」`play_intent=True`；`verify_redline.py` ALL PASS、`py_compile` OK、`assembleRelease` BUILD SUCCESSFUL；v2/v3 签名通过，SHA-256 `d1bb29c2…`；包内 `codexd.py` `755cd2fe`、`ui/index.html` `5c02b901`、`ui/chat.html` `bf8834de` 与源码一致。APK `/workspace/Lumetro-v8.81-intent-dialog-voice-rootfix.apk`，MD5 `178aac5e784f77e9a74dc6831ba21a6d`；v8.80 旧包已归档至 `/workspace/.archive-apks/`。
+
+## 2027-01-01 18:03 · v8.80-orchestration-state-rootfix（页面识别纠偏 / 导航类 finish-reject 豁免 / 阶段归档与暂停状态机衔接）
+
+**依据**：v8.79 反馈包（406，17:46–17:51，FILE_1798797426551.json）——
+1. 17:47:10、17:47:52 两轮 B站搜索页被【页面识别·本地】误标「当前已在聊天会话页，下方是聊天记录」，诱导「直接在输入框输入并点发送」。根因 `_screen_page_kind()` 只看屏幕文本：搜索结果里的 `11:06:41` 等视频时长被 `_TIME_PAIR_RE` 匹配成聊天时间戳，且未对搜索页特征/非聊天目标做否决。
+2. 「返回到B站首页」「返回上一页」被 `finish-reject` 一律按内容消费任务驳回「当前仍在搜索结果页，尚未进入具体内容；请 tap_text 点进一条具体结果」，继而触发 back-limit 假失败。
+3. 阶段归档把 `重试 2 次后仍与预期不符，已停止…` 等失败/停止文案当成「当前阶段已完成」注入新指令；「播放2026年度top 100」T3 点搜索提交后立刻命中底部活动指示器 `/api/chat/pause` 安全点，模型没机会看结果页并点进具体内容；`compile_form_to_flow` 的 `open_search` 模板直接归档「已完成」，无 handoff 上下文。
+
+**实现**（全部在 `codexd.py` 纯本地编排层，5 符号 + system 前缀 + 2 HTML 零改动）：
+- `_screen_page_kind(screen, pkg, goal)`：非聊天目标、搜索页特征直接返回 unknown；时间行先剥 `时:分:秒` 视频时长；调用点透传 `goal_for_agent`。
+- 新增 `_BACK_NAV_GOAL_RE` / `_is_back_nav_goal()`：导航类目标豁免 `_need_keyword` 挂起、`looks_search`、`_stalled`、`goal_achieved` 四道内容消费校验，复合播放/搜索目标仍照常校验。
+- `_stage_resume_note()`：过滤 done/归档简介中的「重试N次/与预期不符/已停止/暂停/失败/止损」文案，不再把旧失败当新目标。
+- 视觉闭环新增 `_pause_grace_used` / `_last_submit_step`：上一轮刚提交搜索时收到 pause，宽限一轮把结果页交给模型决策（pause 标志不清除，下一安全点再响应）。
+- `compile_form_to_flow` 与 `_match_flow_template` 的 `open_search` 增加 `handoff=True` + 结果页 handoff_note，结果页交模型决定「点进具体内容 / 询问选哪条 / 纯搜索 finish」，禁止重复 openapp/输入/提交。
+
+**验证**：`verify_redline.py` ALL PASS（v8.80 断言已补）；`py_compile` OK；`assembleRelease` BUILD SUCCESSFUL；v2/v3 签名通过，DN `CN=Android Debug, O=Android, C=US`、SHA-256 `d1bb29c2…`；包内 `codexd.py` `6261d9cc`（仅本地策略变动）、`ui/index.html` `5c02b901`、`ui/chat.html` `bf8834de` 与源码一致。APK `/workspace/Lumetro-v8.80-orchestration-state-rootfix.apk`，MD5 `6eac24c664211cf8b7c74afd5576b4b2`；v8.79 旧包已归档至 `/workspace/.archive-apks/`。
+
+## 2027-01-01 17:41 · v8.79-ai-window-embedded-voice（语音大按钮内嵌 AI 窗视图树根治遮挡 + 校验屏复用与无效帧早停）
+
+**依据**：v8.78 反馈包（404，17:13:22，FILE_1798794803943.json）——
+1. AI 窗语音大按钮仍不可见：反馈包 200 条主诊断行 `[WebAI]` 0 条、`[KeyboardVoice] bubble addView` 全部紧跟 `[PendingBar] addView`，说明导出窗口内 AI 窗未打开或日志被挤出，「反馈包无覆盖」本身成为诊断盲区。代码根因是 v8.68–v8.78 一直用独立 `TYPE_APPLICATION_OVERLAY` 浮窗 + `bringToFront` 跨窗抢 z-order；vivo Android 16 上同 type 窗口层级与裁剪不可可靠保证，且 a11y `top=1615` 与 insets `top=1796` 差 181px 的双源几何错位。
+2. 识屏动作可替代性与校验屏复用（详见 `/workspace/Lumetro-v8.79-识屏动作可替代性分析.md`）：12 轮任务 22 次 `👁 observe`，其中 17:10:56 T4 在 `finish-reject` 后重复抓几乎相同的校验屏并白烧一轮模型决策（全价 867）；17:04:57「打开workbuddy」拍到控制槽自身后仍连续 7 次无效 observe + 3 轮模型往返，最终 `stale_observations` 退出码 1（全价 3246）。`sense media` 已由 `_sys_media_state()` 零 token 直读 MediaController，本包模型往返 `sense media` 0 次，无需再改协议。
+
+**实现**：
+- `KeyboardVoiceBubble.kt`：新增嵌入模式 `attachAsChild(parent, ctx)` / `detachAsChild()` / `setEmbeddedVisible()` / `syncEmbeddedPosition()` / `debugState()`；大按钮挂为 `WebAiChatWindow` 子 View，y 仅由父窗高 - 84dp - 18dp 决定，与 AI 窗底边同源；嵌入态 `bringToFront` 直接 no-op，`show(ctx)` 抢占前先拆旧父窗。
+- `WebAiChatWindow.kt`：`show()` 调 `prepare(ctx)` + `attachAsChild(this, ctx)`；`applyImeLayout()` 让本窗整体延伸到键盘上沿（`targetH = imeTop - windowTop`）、`web.setPadding(0,0,0,reserve)` 让出 108dp，按钮完整落在窗内底部；`syncVoiceBubble(open)` 只管宿主与显隐，不再跨窗 add/remove；`hide()` 先 `detachAsChild()`；新增 `debugState()`。
+- `WebConsoleActivity.java`：反馈包导出固定追加 `[DIAG] webAi=... voiceBubble=... pendingBar=...`，消除「日志窗口未覆盖」诊断盲区。
+- `codexd.py`（纯本地编排层，5 符号 + system 前缀 + 2 HTML 零改动）：`finish-reject` 复用上一动作校验屏不再重抓；`_same_screen_pair` 扩展到同屏定位/输入类组合并用 `_ocr_skip_run` 限 2 次；`frame-refresh` 命中 `_is_console_self_screen` 直接 `policy-stop stale_console_frame` 早停。
+- 同步 `verify_redline.py`（v8.79 断言）、`app/build.gradle.kts`（vc405）、`README.md`。
+
+**验证**：`verify_redline.py` ALL PASS；`codexd.py` `py_compile` OK；`assembleRelease` BUILD SUCCESSFUL；`apksigner` v2/v3 通过，证书 DN `CN=Android Debug, O=Android, C=US`、SHA-256 `d1bb29c2…`；包内 `codexd.py` `136d09ae`（仅本地策略变动）、`ui/index.html` `5c02b901`、`ui/chat.html` `bf8834de` 与源码一致，缓存命中率零影响。APK `/workspace/Lumetro-v8.79-ai-window-embedded-voice.apk`，MD5 `16bf40548ff6f098be9a4cf3b503bc9a`；v8.78 及历史签名中间文件已归档至 `/workspace/.archive-apks/`。
+
+## 2027-01-01 16:35 · v8.78-ai-window-voice-rootfix（根除 AI 窗语音大按钮入口死锁与 z-order 竞争、泛音乐目标 sense 空转）
+
+**依据**：v8.77 反馈包（403，16:23:18，FILE_1798791799874.json）——
+1. AI 窗大按钮：反馈包 13:49–16:23 共 235 条诊断行中 `[WebAI]` 0 条，`[KeyboardVoice] bubble addView` 4 次全部紧跟 `[PendingBar] addView`，证明从「对话」入口冷启动 AI 窗时按钮从未挂载。代码核查发现确定性死锁：`KeyboardVoiceBubble.imeInfo()` 依赖 `appCtx`，`appCtx` 只在 `KeyboardVoiceBubble.show()` 的 `bindWindow()` 里赋值，而 `WebAiChatWindow.syncVoiceBubble(open)` 仅在 `imeInfo()` 判 `open=true` 时才调 `show()`；此外 AI 窗 `addView` 在按钮之后，会把已存在的按钮盖住，`bringToFront()` 的 600ms 节流 + 异步 `post` 使提级经常失效。
+2. 末尾失败退出：`[01-01 16:22] 。先从搜索框搜音乐` 已执行 12 步，T7..T12 连续 6 次 `sense media` 回传「系统媒体状态：正在播放（包名 tv.danmaku.bili）」，仍 `passive_wait_stall` 硬止损（退出码 1，in=54125 cached=45440 命中率 84.0%）。根因 `_PLAY_GOAL_INTENT_RE` 只含「播放/听歌/…」不含「音乐/歌曲」，导致 `_play_intent=False`，`media_playing[0]` 与就地 finish 分支全被否决；模型往返 sense 结果也未就地收尾。语音文本还带微信键盘回填残留的前导「。」。
+
+**实现**：
+- `KeyboardVoiceBubble.kt`：新增 `@JvmStatic prepare(ctx)` 在 AI 窗 show 时预绑定 context/`wm`/1×1 测量窗（不 addView），打破入口死锁；`imeInfo()` context 多源兜底（不依赖 `show()` 已执行），优先级改为 a11y `INPUT_METHOD` 优先（真机稳定 `top=1615`，消除与 insets `top=1796` 差 181px 的双源抖动）→ measure → insets；`bringToFront(force=false)` 主线程同步执行 + `force` 绕过 600ms 节流；`submitText()` 提交前本地规整前导标点/空白。
+- `WebAiChatWindow.kt`：`show()` 内先 `KeyboardVoiceBubble.prepare(ctx)`；`addStandaloneWindow()` 与 `applyImeLayout()` 高度变更后 `bringToFront(force = true)` 同步提级；`syncVoiceBubble(open)` 按状态切换强制提级（稳定后不重复 remove/add 防闪烁），键盘收起加 350ms 抖动宽限，新增 `syncVoiceBubble` 诊断日志。
+- `codexd.py`（纯本地策略，5 符号 + system 前缀 + 2 HTML 零改动）：`_PLAY_GOAL_INTENT_RE` 增补 `音乐|歌曲|歌单|搜歌|找歌|来点歌|听音乐`；模型往返 `sense media` 回传「正在播放」后立刻 `emit_vstep("finish")` 就地收尾（需要追问关键词时转询问窗），不再回模型反复确认烧到硬止损。
+- 同步 `verify_redline.py`（v8.78 断言）、`app/build.gradle.kts`（vc404）、`README.md`。
+
+**验证**：`verify_redline.py` ALL PASS；`codexd.py` `py_compile` OK；`assembleRelease` BUILD SUCCESSFUL；`apksigner` v2/v3 通过，证书 DN `CN=Android Debug, O=Android, C=US`、SHA-256 `d1bb29c2…`、MD5 `314c7fc6…`；包内 `codexd.py` `ce3582a7`（仅本地策略变动）、`ui/index.html` `5c02b901`、`ui/chat.html` `bf8834de` 与源码一致，缓存命中率零影响。APK `/workspace/Lumetro-v8.78-ai-window-voice-rootfix.apk`，MD5 `fa814c47ef5e8f8c3e78df68ca1045c9`；v8.77 及历史签名中间文件已归档至 `/workspace/.archive-apks/`。
+
+## 2027-01-01 16:10 · v8.77-play-intent-diag-fix（修复播放意图被 ^打开 否决与诊断窗口刷屏失真，AI 窗几何同源托管）
+
+**依据**：v8.76 反馈包（402，16:00:51）三轮「打开B站听歌」全部 `passive_wait_stall` 硬止损（15:57:51 14705 input、15:59:01 65918 input，合计占全包 96% input）；`diagHits=205` 中 `[AiLogOverlay]` 127 + `[AiLogLayer]` 62 = 189 条、`diagDedup=0`，`[WebAI]`/`[KeyboardVoice]`/`ime info`/`bubble positioned` 全 0 条。
+
+**根因**：
+1. `codexd.py:_play_goal_intent` 中 `_NON_PLAY_OP_RE.match("打开B站听歌")` 命中 `^打开`，直接返回 False → `_play_intent=False` → `media_playing[0]` 永 False → v8.76 就地 finish 完全未触发，模型反复 `sense media` 直到 6 次同帧无进展硬止损。
+2. `WebConsoleActivity.java` 去重正则只认 `YYYY-MM-DD HH:mm:ss`，实际日志前缀是 `MM-DD HH:mm:ss.SSS`，去重完全失效（diagDedup=0）；`AiLogOverlay/Layer` 重复行把 200 条主窗口占满，导致 AI 窗与语音链路日志无法证伪。
+3. `WebAiChatWindow.applyImeLayout` 用 `normalH - ime - reserve`，当 AI 窗全高与屏幕高不等时产生偏移；`KeyboardVoiceBubble` 在 `imeInfo()` 瞬时抖动时自行 `hide()`，AI 窗里按钮时有时无。
+
+**实现**：
+- `codexd.py`（仅本地策略，5 符号 + system 前缀逐字节不变）：`_play_goal_intent` 改为仅「暂停/停止/结束/关闭/退出」开头及否定播放词否决，其余按播放正则判定，「打开B站听歌」「搜索音乐然后随机播放」正确识别播放意图。
+- `WebConsoleActivity.java`：去重正则改为 `^[\\d-]{8,10}\\s+\\d{2}:...`；`[AiLogOverlay]/[AiLogLayer]/[AiLogBridge]/[TaskNotice]` 移出主窗口单独限额最近 30 条，主 200 条专留 `[WebAI]`/`[KeyboardVoice]`/`[DriveMode]`/`[FATAL]` 等关键日志。
+- `KeyboardVoiceBubble.kt`：新增 `setManagedByHost()`/`managedByHost`，AI 窗托管期间 `imeInfo()` 抖动不自行 removeView；`hideInternal()` 重置托管态。
+- `WebAiChatWindow.kt`：`targetH = (imeTop - reserve - windowTop)` 与按钮 `y = imeTop - 84dp - 18dp` 几何同源；每 400ms 强制输出 `[WebAI] 键盘 open=... imeTop=... src=... → lp.height=... changed=...`；`syncVoiceBubble(open)` 设托管标记。
+- 同步 `verify_redline.py`（v8.77 断言）、`app/build.gradle.kts`（403）、`README.md`。
+
+**验证**：`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 SHA-256 `d1bb29c2…`、v2/v3 通过；包内 `codexd.py`（`610b0123`，仅本地策略变动）、`index.html`（`5c02b901`）、`chat.html`（`bf8834de`）与源码一致，缓存命中率零影响。APK `/workspace/Lumetro-v8.77-play-intent-diag-fix.apk`，MD5 `d818cdda1f5a93fc5f0601ffd2cc1671`，v8.76 已归档。
+
+## 2027-01-01 15:40 · v8.76-root-cause-fix（逐轮日志根因总修：多源键盘高度同源、删除键无条件复位、诊断窗口限流、本地执行层四类闭环）
+
+**依据**：v8.75 反馈包（401，12 个任务轮次 + 13:50:04–07 询问窗段）逐条分析暴露：`[WebAI]` 0 条、无 `bubble positioned`/`voice-text`/`auto-end`/`shortcut reset`，核心改动零覆盖；`diagHits=199` 中 `[A11yWake]` 87 条挤占 200 条主窗口；13:12 `sense media` 连发 5 次硬止损（33787 input / 79.9%）；13:49:28 9 步、误 finish、local-relocate 绕过（36897 input / 82.9%）；13:48:46–13:49:16 三轮「搜索音乐」被暂停误杀；13:12:54 B站归档混入「已打开 拼多多」；13:50:04 `keyboard show ok=false` 两次、按钮停在 `y=0`。
+
+**实现**：
+- `KeyboardVoiceBubble`：新增 `ImeInfo` + 三级多源 `imeInfo()`（① 1×1 无焦点测量窗 `getWindowVisibleDisplayFrame`，不受 `FLAG_LAYOUT_IN_SCREEN` 影响；② 无障碍 `TYPE_INPUT_METHOD` bounds；③ `WindowMetrics.windowInsets(ime)`），`ensureMeasureView()`；`syncPosition()` 与 `WebAiChatWindow.applyImeLayout()` 全部改用同一 `imeInfo()`，键盘收起同步 `onImeTop(0,false)` 恢复全高；`removeBubbleView()` 重置 `lastLoggedY`，每轮强制输出 `ime info src=...` 与 `bubble positioned`；`syncVoiceBubble(open)` 收起即 `hide()`。
+- `KeyboardVoiceBubble`：按用户真机实证移除「输入框为空才点删除键」限制，找不到语音快捷按钮时先点一次删除键（最多 2 次、每次 1 字符），无界限制全部消除。
+- `WebConsoleActivity.java`：`[A11yWake]` 移出 200 条主窗口、单独限额保留最近 6 条，防止 `[WebAI]`/`[KeyboardVoice]`/`[FATAL]` 被挤掉；`PendingStickyBar.addView OK` 改打 `shown=${compactQuestion(question)} rawLen=...`；`headText()` 彻底隐藏「阶段 N · 已归档 M 阶段」机器抬头。
+- `codexd.py`（仅本地策略，5 符号 + 发给模型的 system 前缀逐字节不变）：本地消化 `sense media` 同步 `media_playing[0]=True` 并就地零 token finish；`FlowDone` 随机播放只信系统媒体态 `_mout`，去掉 `screen_has_playback` 假完成；`_task_slot_state` 放行「搜索音乐/在搜索栏搜索音乐」等明确动作 + 泛品类；`_stage_on_task_done` 从「已打开 X」反查目标包，阻止新应用文案串进旧阶段归档。
+- 同步 `verify_redline.py`（v8.76 断言）、`app/build.gradle.kts`（402）、`README.md`。
+
+**验证**：`verify_redline.py` ALL PASS（5 符号 + 2 HTML + py_compile）；`assembleRelease` BUILD SUCCESSFUL；签名 SHA-256 `d1bb29c2…`、v2/v3 通过；包内 `codexd.py`（`3d032628`，本地策略修复故整体 MD5 变化，5 符号未动）、`index.html`（`5c02b901`）、`chat.html`（`bf8834de`）与源码一致，缓存命中率零影响。APK `/workspace/Lumetro-v8.76-root-cause-fix.apk`，MD5 `8850687835092f79ba6c8d556f433a25`，v8.75 已归档。
+
+## 2027-01-01 13:21 · v8.75-ai-window-iml-reserve（AI 窗按「键盘高度 + 固定余量」上移，暴露大按钮 + WebAI 日志进反馈包）
+
+**依据**：用户反馈 AI 窗大按钮仍不显示、窗口没有抬高露出大按钮，建议「在键盘高度的基础上增加固定高度就可以了」。核对 `WebAiChatWindow.applyImeLayout()` 与反馈包后发现：`WebAiChatWindow` 的 `[WebAI]` 日志既未 `force=true`、也不在 `WebConsoleActivity` 反馈包导出白名单内，导致 AI 窗布局行为一直无法用真机日志验证；旧公式依赖 `activeBounds`/`imeTopPx()` 单次查询与 `voiceReservePx()` 初始化时机。
+
+**实现**（纯原生 Kotlin/Java；不碰缓存红线）：
+- `WebAiChatWindow.applyImeLayout()`：改为 `targetH = fullWindowHeight - 键盘高度 - 固定 108dp`（84dp 按钮 + 18dp + 6dp），直接从全窗高扣除，不依赖 `activeBounds` 是否与屏幕等高；键盘上沿优先 `KeyboardVoiceBubble.imeTopPx()`，抖动时回退 `lastImeTopPx()` 缓存，再回退 `getWindowVisibleDisplayFrame`；
+- `KeyboardVoiceBubble`：新增 `lastImeTopPx()` 缓存与 `ImeTopListener` 回调，在 400ms 定位轮询拿到 `imeRect` 时即时推送给 AI 窗，`hide` 时清零；AI 窗 `show()` 后立即调一次 `applyImeLayout()`，`syncVoiceBubble()` 补 `bringToFront()`；
+- `WebAiChatWindow.log()` 改 `force=true`、日志扩展 `ime/reserve/fullH/top/src`，`WebConsoleActivity.java` 导出白名单新增 `[WebAI]`，下一份反馈包可直接核对 AI 窗是否抬高；
+- 同步更新 `verify_redline.py`（新增 v8.75 断言，放宽历史版本名硬编码）、`app/build.gradle.kts`（401）、`README.md`。
+
+**验证**：`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 SHA-256 `d1bb29c2…`、v2/v3 通过；包内 `codexd.py`（`b26f98c8`）、`index.html`（`5c02b901`）、`chat.html`（`bf8834de`）MD5 与源码一致，缓存命中率零影响。APK `/workspace/Lumetro-v8.75-ai-window-iml-reserve.apk`，MD5 `5fecd3bb72752174ad197a00f1c257cf`，v8.74 已归档。
+
+## 2027-01-01 13:17 · v8.74-delete-key-shortcut-reset（点一次删除键收起粘贴条，露出「语音输入」快捷按钮）
+
+**依据**（用户 13:15 反馈 + `FILE_1798780461517.json` 反馈包，版本 8.73/399）：
+- 用户真机观察：微信键盘粘贴/剪切内容条占住快捷栏时，点一下输入法删除键即可清掉该条并露出「语音输入」按钮。
+- 反馈包实证 v8.73 判停已成功：`13:13:17.797→18.627` 实时回填 `搜/搜索/搜索美国/搜索美工刀`，`13:13:20.893 auto-end reason=text-plain-silence quiet=2266ms threshold=2200ms`，`13:13:21.586 voice auto-send len=5`（说完约 2.3s 即发，不再等 15s）。
+- 第二轮 `13:13:41.767 voice shortcut NOT FOUND`，IME dump 显示快捷栏 `y=1616..1756` 变为粘贴/候选条模式：`IME[8] t=美工刀 r=Rect(107,1646-291,1742)`，原语音按钮 `Rect(245,1647-396,1737)` 消失；`IME[6]` 带 `ACTION_DELETE(4096)`。
+
+**实现**（`KeyboardVoiceBubble.kt`，不碰剪贴板、不改实时回填链路）：
+- 拆分 `startVoiceByShortcut()` → `launchVoiceByShortcut()` / `onShortcutMissing()`；找不到语音按钮时，若 `currentText().isBlank()`（避免误删用户手打内容），进入 `shortcutResetting` 复位流程；
+- 新增 `findDeleteKey()`：无障碍 IME 树内找删除/退格键，优先明确文案/描述（删除、退格、delete、backspace），其次 `ACTION_DELETE(4096)` 且位于键盘区、尺寸 50..320 × 50..420 的节点，评分偏右；上限 240 节点，所有 `AccessibilityNodeInfo`/`WindowInfo` 立即 `recycle()`；
+- `tapDeleteKeyForShortcut()` 点一下删除键（90ms 手势），550ms 后 `onShortcutResetCheck()` 重查语音按钮；成功即 `launchVoiceByShortcut()` 开录，最多尝试 2 次，失败才 dump + 提示；`hideInternal()` 清理复位状态与定时任务；
+- 新增 `delete-key candidate`、`shortcut reset: tap delete key`、`shortcut reset OK after delete key` 日志，下一份反馈包可核出所选节点与恢复结果。
+- 同步更新 `verify_redline.py`（新增 v8.74 落点断言，移除 v8.73 历史版本名硬编码）、`app/build.gradle.kts`（400）、`README.md`。
+
+**验证**：`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 SHA-256 `d1bb29c2…`、v2/v3 通过；包内 `codexd.py`（`b26f98c8`）、`index.html`（`5c02b901`）、`chat.html`（`bf8834de`）MD5 与源码一致，缓存命中率零影响。APK `/workspace/Lumetro-v8.74-delete-key-shortcut-reset.apk`，MD5 `9bc5288ceea13c62bf2bd6b60a3a5562`，v8.73 已归档。
+
+## 2027-01-01 12:35 · v8.73-text-endpoint-voice（文本端点判停：句末标点 + N 秒无新文字即自动发送）
+
+**依据**：用户指出微信输入法语音输入是实时回填输入框的，要求以输入框内容判断语音是否说完（如句末出现句号后开始计时，N 秒无新文字即结束），对齐社区开源项目的非固定时长判停。
+
+**纠偏（实证）**：v8.72 `KeyboardVoiceBubble.monitorRecording()` 每 400ms 通过 `currentText()` 直接读 `PendingStickyBar.editView?.text`，实时回填完全能被读到；此前 4 份反馈包所有自动发送均为 `auto-end reason=max-duration drive=true limit=15000ms`、无一条 `silence-drive`，真因是旧条件 `recordStartMs>=8s && now-lastTextChangeMs>=10s`（最早 18s）永远晚于 15s 上限，成为死代码，而非「输入框不实时回填」。
+
+**实现**（`KeyboardVoiceBubble.kt`，零无障碍节点树遍历、零 token）：
+- 新增 `SENTENCE_END_PUNCT`（`。！？!?….`）、`MIN_TEXT_END_MS=800L`、标点后静默 `1.0s(驾驶)/1.2s(普通)`、无标点静默 `2.2s(驾驶)/2.6s(普通)`；
+- `monitorRecording()` 检测 `currentText()` 增量，有变化即刷新 `lastTextChangeMs` 并记 `voice-text len=... tail=...`，句子完整用短阈值、无标点用长阈值，期间来新文字自动重置；满足静默即 `finishVoiceAndSend(auto=true)` 并记 `auto-end reason=text-punct-silence` / `text-plain-silence`；
+- `recordWatchdog`（1s）同样驱动 `monitorRecording()`，定位链异常时判停仍生效；15s/20s 硬上限与显式点 🔴 即刻发送均保留；
+- 同步更新 `verify_redline.py`（新增 v8.73 落点断言，移除过时的历史版本名硬编码）、`app/build.gradle.kts`（399）、`README.md`。
+
+**验证**：`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 SHA-256 `d1bb29c2…`、v2/v3 通过；包内 `codexd.py`（`b26f98c8`）、`index.html`（`5c02b901`）、`chat.html`（`bf8834de`）MD5 与源码一致，缓存命中率零影响。APK `/workspace/Lumetro-v8.73-text-endpoint-voice.apk`，MD5 `a6f5dac1ba273d917dc3d6a77d403b73`，v8.72 已归档。
+
+## 2027-01-01 12:14 · v8.72-ai-window-lift-voice-stable（AI 窗上移让出大按钮 + 零录音态节点遍历 + 独立看门狗 + 询问窗精简）
+
+**依据**（用户 12:08 详细反馈 + 实机截图 + `FILE_1798776450974.json` 反馈包，版本 8.71/397）：
+- 用户三点明确要求：① 按第一次渲染图把 AI 窗口往上挪，把大按钮露出来；② 长按驾驶模式第一轮正常、第二轮连续对话卡死；③ 询问窗内容太多太繁琐，要像人与人对话一样简短。
+- 反馈包实证第一轮：`12:04:36` 询问窗 `bubble positioned y=1275 imeTop=1615 size=280`；`12:04:50.348` 长按 ENTER 驾驶模式；`12:04:50.824` 自动开语音；`12:05:06.266` 15s 上限自动结束 → `12:05:07.038` 自动发送「返回B站首页」闭环成功。
+- 反馈包实证第二轮：`12:05:42.317` 询问窗，`12:05:42.782` **TTS speak len=110**（约 17s 朗读，第一轮无 TTS）→ `12:05:59.665` drive auto start voice → `12:05:59.946 tap gesture completed` → **心跳于 12:06:02.867 停止**（自动开语音后 3.2s，恰为录音态 `findTouchToEditNode()` 节点遍历窗口），15s 上限与定位链全失效 → `12:06:39.078 [FATAL] suspected native/system process restart: gap=36211ms`。截图显示「🚗 聆听中 说完自动发」卡在录音态、上方询问窗 110 字长文本。
+
+**根因与修复**（纯原生 Kotlin；`codexd.py` MD5 `b26f98c8`、两 HTML、五符号逐字节不变，零 token、缓存命中率零影响）：
+- **AI 窗上移让位**：`WebAiChatWindow.applyImeLayout()` 改用与按钮同源的 `KeyboardVoiceBubble.imeTopPx()` 判键盘上沿，键盘打开时按 `voiceReservePx()`（84dp 按钮 + 18dp + 6dp = 108dp）把 AI 窗底部上移，大按钮完整落在 AI 窗与键盘之间；键盘收起恢复全高且按钮 hide。不再靠同 type z-order 竞争。
+- **第二轮连续对话卡死/重启**：录音期间彻底移除 `findTouchToEditNode()` 与 `dumpImeNodes("no-text")` 之外的所有 IME 节点树遍历（`monitorRecording()` 只做文本变化与静默判定，`finishVoiceAndSend()` 直接 tap IME body——第一轮已实证成功回填发送）；新增与定位链解耦的独立 1s `recordWatchdog`，持续 `beat()` 并保证 15s/20s 硬上限一定触发，杜绝录音态卡死。
+- **询问窗精简**：新增 `compactQuestion()` 去掉「当前页面：…。」屏幕元素罗列、✅ 符号、「阶段内继续下指令…」机器尾巴，只留一句核心结果（≤32 字）；隐藏「阶段 N · 已归档 M 阶段」抬头；hint 统一为「说点什么…」；TTS 直接朗读精简后短句（110 字 → ~10 字，约 1.5s 读完），同时大幅缩短 TTS 与微信键盘录音的音频焦点冲突窗口。
+
+**验证**：`tools/verify_redline.py` ALL PASS（新增 v8.72 落点断言，含 `findTouchToEditNode()` 调用数为 0）；`assembleRelease --offline` BUILD SUCCESSFUL（58 tasks，2m8s）；aapt versionCode=398 / versionName=8.72-ai-window-lift-voice-stable；apksigner v2/v3 校验通过，SHA-256 `d1bb29c2…`；包内 `codexd.py` `b26f98c8` / `index.html` `5c02b901` / `chat.html` `bf8834de` 与源码一致；整包 MD5 `3acee669b942e2a3782e04549a3155ec`。
+
+**交付**：`/workspace/Lumetro-v8.72-ai-window-lift-voice-stable.apk`；v8.71 APK 归档至 `/root/.codebuddy/artifact/2f8a7d30-9c21-4f0b-1dae-95d9b798d000/backup-apks/`。
+
+**待实机验收**：① AI 窗键盘弹出时窗口上移、大按钮完整露出；② 长按驾驶模式连续多轮对话不再卡死/重启，看门狗日志 `watchdog auto-end` 正常；③ 询问窗只剩一句短句、TTS 简短。
+
+## 2027-01-01 11:58 · v8.71-voice-poll-debounce-fix（单一轮询链 + 手势防风暴 + AI 窗按钮同源键盘判定）
+
+**依据**（用户 11:51 实机反馈「两个问题都没解决」+ `FILE_1798775489000.json` 反馈包，版本 8.70/396）：
+- 反馈包实证 v8.70 在询问窗里大按钮其实已挂载并可点击（`11:50:06.510 [KeyboardVoice] bubble addView OK size=280 y=0 mode=0 a11y=false`、`11:51:05.709 bubble click stage=1`）；但**同一次结束操作出现手势风暴**：`11:51:05.709/05.789/05.961` 三连 `bubble click stage=1` + 三连 `finishVoice`/`dispatchGesture`，随后 `11:51:06.066/06.088/06.104`（间隔 22ms/16ms）三连 `inline end button click` + `session end button clicked`；`11:51:06.418 bubble removeView` 后 `11:51:10.865 [FATAL] suspected native/system process restart: gap=47421ms since last beat`，`11:51:13.220 service connected`。无 `lumetro_crash.log`，仍为非 Java 异常重启。
+- `[FATAL] gap=47421ms` 恰好回到 `11:50:23.444` 的唯一一次 `beat()`，证明旧心跳只在启动语音时打点，47s 空窗无法定位真正死亡时刻；同时 `11:50:23.539` 开录后 42s 未触发 `MAX_RECORD_DRIVE_MS=15s`，说明 `monitorRecording()` 依赖 `imeBounds()` 分支、在 IME 窗口短暂异常时会被整体跳过。
+
+**根因与修复**（纯原生 Kotlin/Java；`codexd.py` MD5 `b26f98c8`、两 HTML、五符号逐字节不变，零 token、缓存命中率零影响）：
+- **轮询链指数叠加（native/Binder 压力与重启主因）**：`KeyboardVoiceBubble.show()` 末尾无条件 `syncPosition()`，而 `syncPosition()` 末尾无条件 `postDelayed(poll, 400L)`；询问窗 watchdog / `persistPending`、`WebAiChatWindow.applyImeLayout()` 250ms 轮询都会反复 `show()`，每条调用都生成一条永久 400ms 自循环链，主线程消息队列与 `SidebarAccessibilityService.windows` 遍历随使用时长线性膨胀。新增 `pollPosted` + `schedulePoll()` 保证全局唯一轮询链，`show()` 已 showing 时不再触发定位。
+- **AI 窗按钮显隐判定同源**：v8.70 `WebAiChatWindow.syncVoiceBubble(open)` 用 `getWindowVisibleDisplayFrame` 判键盘，在本窗口 `SOFT_INPUT_ADJUST_NOTHING` + `FLAG_LAYOUT_IN_SCREEN` 下可能恒为 `open=false`，导致按钮被 250ms 轮询持续 `hide()`。改为 `syncVoiceBubble()` 统一调用 `KeyboardVoiceBubble.show(ctx)`，显隐交由按钮自身无障碍 `TYPE_INPUT_METHOD` bounds 判定（与询问窗完全同源）；`updateViewLayout` 后按 600ms 节流调 `bringToFront()`，防 vivo ROM 提升 AI 窗 z-order 盖住按钮。
+- **手势风暴防重入**：`onBubbleClick()` 增加 `ending` + 700ms 防抖；`finishVoiceAndSend()` 增加 `ending` 重入保护；`startVoiceByShortcut()` / `finishVoiceAndSend()` 去掉 `dispatchGesture` 失败重试手势；`PendingStickyBar` 结束按钮 600ms 防抖并立即 `isEnabled=false`、朗读开关 400ms 防抖；`AiConsoleClient.endSession()` 600ms 防抖。
+- **监控与诊断补齐**：`monitorRecording()` 前移到 IME 判空之前，录音时长硬上限不再受 IME 窗口波动影响；`syncPosition()` 每 2s `ExternalLogger.beat()` 全链路心跳，`y` 变化时打印 `bubble positioned y=... imeTop=... size=...`（`[KeyboardVoice]` tag 保证进反馈包），下一轮可直接核对按钮是否定位/被遮挡。
+
+**验证**：`tools/verify_redline.py` ALL PASS（新增 v8.71 落点断言）；`assembleRelease --offline` BUILD SUCCESSFUL（58 tasks，2m10s）；aapt versionCode=397 / versionName=8.71-voice-poll-debounce-fix；apksigner v2/v3 校验通过，SHA-256 `d1bb29c2…`（可覆盖安装）；包内 `codexd.py` `b26f98c8` / `index.html` `5c02b901` / `chat.html` `bf8834de` 与源码一致；整包 MD5 `cb1a06145394bc66df919b234716b088`。
+
+**交付**：`/workspace/Lumetro-v8.71-voice-poll-debounce-fix.apk`；v8.70 APK 归档至 `/root/.codebuddy/artifact/2f8a7d30-9c21-4f0b-1dae-95d9b798d000/backup-apks/`。
+
+**待实机验收**：① AI 窗键盘弹出时按钮可见，反馈包出现 `bubble positioned y=...`；② 连续多轮语音/结束会话不再出现三连点击与 `[FATAL]` 重启；③ 若仍异常，[FATAL] gap 将精确到 2s 内。
+
+## 2027-01-01 11:42 · v8.70-webai-voice-fix（真 AI 窗接入语音大按钮 + 无障碍节点 recycle 防 native 泄漏）
+
+**依据**（用户 11:30 实机反馈 + `FILE_1798774163129.json` 调试反馈包）：① AI 窗仍看不到大按钮；② 语音对话时再次进程重启。反馈包实证：`11:21:24.597` 长按进入驾驶模式 → `11:21:25.086` 自动开语音 → `11:21:40.456` 15s 上限自动结束 → `11:21:41.254` 自动发送「返回主页」闭环成功；第二轮 `11:22:32.284` TTS 播报 → `11:22:49.011` `drive auto start voice` → `11:22:49.166` `dispatchGesture` → `11:22:50.020` `IME dump reason=after-start lines=14` → `11:23:15.125` `[LiveMobile] a11y connected`、`11:23:17.836` `pending restored from=prefs`（进程重启）。反馈包仍无 `lumetro_crash.log` / `[FATAL]` → 非 Java 未捕获异常，指向 native/系统级资源问题。
+
+**根因与修复**（纯原生 Kotlin；`codexd.py` MD5 `b26f98c8`、两 HTML、五符号逐字节不变，零额外 token、缓存命中率零影响）：
+- **AI 窗按钮未显示（实锤）**：真正生效的竖屏 AI 搜索/对话窗是 `WebAiChatWindow`（`AppListPanel.kt:139/550`），v8.68/v8.69 改的 `NativeAiChatWindow` 从未被 show（仅 `hideActive()` 被调用）。`WebAiChatWindow.kt` 新增 `aiVoiceHost`：运行时幂等注入 `__cxVoiceSubmit`（写 `#prompt` + 派发 input + 点击 `#btnSend`，走页面原发送链路）与 `aiPromptText` 桥接同步文本；`applyImeLayout()` 把 `syncVoiceBubble(open)` 移到提前 `return` 之前，键盘弹出即 `KeyboardVoiceBubble.show`、收起即 `hide`；`addStandaloneWindow()` 后调用 `bringToFront()` 刷新同 type z-order，保证按钮悬浮覆盖在 AI 窗上方；`hide()`/`release()` 同步清理宿主。
+- **崩溃加固（native 资源泄漏）**：`findVoiceShortcut`/`findTouchToEditNode`/`dumpImeNodes`/`imeBounds` 此前 BFS 遍历 `AccessibilityNodeInfo`/`AccessibilityWindowInfo` 从未 `recycle()`，连续语音对话每 400ms 累积 Binder/native 引用；现改为只返回 `Rect?`（不持有节点引用）、所有节点与窗口在 `finally` 中立即 `recycle()`，遍历上限 160→120；录音态节点查询由每 400ms 降为每 3 次轮询（~1.2s），并去掉崩溃前最后动作 `after-start` 全量 IME dump（仅 `shortcut-miss`/`no-text` 才转储，且逐行带 `[KeyboardVoice]` 保证进入反馈包）。
+- **浮层回退**：`KeyboardVoiceBubble.bindWindow()` 默认回退到已验证的 `TYPE_APPLICATION_OVERLAY`，`show()` 保持幂等（不再每次轮询重建），保留 `TYPE_ACCESSIBILITY_OVERLAY` 分支但默认关闭，避免无障碍服务生命周期与浮层耦合。
+- **诊断补盲**：`ExternalLogger` 新增 `beat()` / `checkUnexpectedRestart()`，语音关键动作写心跳，启动若距上次心跳 <90s 则强制落盘 `[FATAL] suspected native/system process restart`，下次可坐实非 Java 崩溃。
+
+**验证**：`tools/verify_redline.py` ALL PASS（新增 v8.70 落点断言）；编译修复 2 处 Kotlin 表达式体 `return` 语法后 BUILD SUCCESSFUL（58 tasks，3m15s）；aapt versionCode=396/versionName=8.70-webai-voice-fix；签名 SHA-256 `d1bb29c2…` v2 校验通过（可直接覆盖安装）；包内 `codexd.py`/`index.html`/`chat.html` MD5 与源码一致；整包 204,290,186 字节，MD5 `ac8d659c8a1cab8defb573eb7bfa7f10`。
+
+**交付**：`/workspace/Lumetro-v8.70-webai-voice-fix.apk`；v8.69 APK 移入临时归档（`/root/.codebuddy/artifact/2f8a7d30-9c21-4f0b-1dae-95d9b798d000/backup-apks/`）。
+
+**待实机验收**：① AI 窗键盘弹出时大按钮悬浮覆盖可见、语音回填并发送；② 连续多轮驾驶模式语音输入不再重启；③ 若仍重启，新反馈包应出现 `[FATAL] suspected native/system process restart` 与完整 IME 节点转储。
+
+## 2027-01-01 11:12 · v8.69-voice-drive-fix（无障碍浮层提级 + 长按即开语音 + 语音链路崩溃加固）
+
+**依据**（用户 11:00 实机反馈 + `FILE_1798772355818.json` 调试反馈包）：① AI 窗上方没能显示大按钮，怀疑层级被挡；② 长按大按钮后没能直接进入驾驶模式开始语音输入，需再点一次；③ 此时进程崩溃（`10:58:20.443` 最后一条 `[KeyboardVoice] IME dump`，`10:58:43.572` `[LiveMobile] a11y connected` 服务重连，`10:58:45.585` `[AiLogBridge] pending restored from=prefs` 证明进程重启）。反馈包无「应用崩溃日志」章节 → `lumetro_crash.log` 未生成，非 Java 未捕获异常；反馈包诊断筛选此前不含 `[FATAL]`/`[DriveMode]`，因此未导出堆栈。
+
+**根因与修复**（仅原生 Kotlin + Java 反馈包筛选 + 版本号/README/红线断言；`codexd.py` MD5 `b26f98c8`、两 HTML、五符号逐字节不变，缓存命中率零影响、零额外 token）：
+- **层级**：v8.68 大按钮用 `TYPE_APPLICATION_OVERLAY`，与 `NativeAiChatWindow` 同类；AI 窗每次 `show()` 重新 `addStandaloneWindow()`（且键盘态压到键盘上沿），按钮 `y = imeRect.top - 84dp - 18dp` 恰落在 AI 窗窗口范围内，被后添加的 AI 窗压住。`KeyboardVoiceBubble.kt` 新增 `bindWindow()`，优先借 `SidebarAccessibilityService` 以 `TYPE_ACCESSIBILITY_OVERLAY` 挂载（层级高于 `TYPE_APPLICATION_OVERLAY`，与工作台同级；无障碍服务不可用时回退），并在从应用浮层升级时重建视图刷新 z-order；新增 `windowCtx` / `usingA11yOverlay`；
+- **长按即开语音**：v8.68 长按只切状态 + 刷外观，`onFreshQuestion()` 仅在新询问窗 `fresh=true` 时触发，当前询问窗已在场故不会自动开语音，用户被迫再点一次。`onLongPress()` 在 `!wasDrive && isDriveMode() && PendingStickyBar.isShown()` 时直接 `autoStartVoice(ctx)`（450ms 延迟 + 最多 3 次 300ms 重试等待大按钮显示）；`autoStartVoiceNow()` 去掉 `!showing` 硬门槛并加 `ending` 守卫；
+- **不覆写问题文本**：`showNotice()` / `checkFilled` / `startVoiceByShortcut` 三处 `PendingStickyBar.showNoticeText()` 改为 `FloatToast.show()` 顶部提示，避免提示语顶掉询问窗问题文本与自动朗读内容；
+- **崩溃/ANR 加固**：`show`/`hide`/`syncPosition`/`monitorRecording`/`onLongPress`/`onLongPressTick`/`onBubbleClick`/`startVoiceByShortcut`/`finishVoiceAndSend`/`finishPendingDriveToggle`/`renderIcon`/`checkFilled`/`autoStartVoiceNow`/`tapAt` 全路径 `catch (Throwable)` 并打印 `[KeyboardVoice] ... FAILED`；`findVoiceShortcut`/`findTouchToEditNode`/`dumpImeNodes` 节点遍历加 160 上限与 `catch (Throwable)`；`dumpImeNodes` 从 45 条 `force=true` MediaStore 追加合并为 1 条（避免高频 I/O 卡主线程）；`buildView` 显式 `isLongClickable = false` 消除系统长按与自绘 600ms 环形进度竞争；
+- **诊断补盲**：`WebConsoleActivity.java` 反馈包筛选新增 `[DriveMode]`、`[FATAL]`、`[CrashLogger]`、`\tat `、`Caused by:`；版本号 395 / `8.69-voice-drive-fix`，`verify_redline.py` 新增 v8.69 落点断言，README 徽章同步 8.69。
+
+**验证**：`tools/verify_redline.py` ALL PASS；编译期间修复 4 处 Kotlin 标签/表达式体语法错误后 BUILD SUCCESSFUL（58 tasks，3m19s）；aapt versionCode=395/versionName=8.69-voice-drive-fix、minSdk 24/targetSdk 34；签名 SHA-256 `d1bb29c2…` / MD5 `314c7fc6…` v2 校验通过（可直接覆盖安装）；包内 `codexd.py`/`index.html`/`chat.html` MD5 与源码一致；整包 204,289,738 字节，MD5 `a2e2d06207ae0375289d4ea41a134f1b`。
+
+**交付**：`/workspace/Lumetro-v8.69-voice-drive-fix.apk`；v8.68 APK 移入临时归档（`/root/.codebuddy/artifact/2f8a7d30-9c21-4f0b-1dae-95d9b798d000/backup-apks/`）。
+
+**待实机验收**：① AI 窗键盘弹出时大按钮悬浮覆盖可见、询问窗同位置、键盘收起即消失；② 长按 ≥600ms 直接进入驾驶模式并 450ms 后自动开语音，不再需要二次点击；③ 驾驶模式完整闭环与自动判停；④ 若仍出现进程重启，新反馈包应带 `[FATAL]`/`lumetro_crash.log` 堆栈，可据此精确定位（现有反馈包证据不足以坐实 native/系统级崩溃点）。
+
+## 2027-01-01 10:48 · v8.68-voice-drive-mode（AI 窗统一覆盖大按钮 + 自动朗读开关 + 长按驾驶模式与自动判停）
+
+**依据**（用户 10:31 确认方案「可以，动手吧」；10:36 纠正：「AI 窗搜索界面中大按钮可以覆盖在窗口上方，因为我们只有键盘弹出时才显示大按钮所以当我们收起键盘时就不再遮挡窗口内容」；配套《Lumetro-v8.68-语音驾驶模式方案.md》与双屏对照效果图）：
+
+**改动**（仅原生 Kotlin + 版本号 + README 徽章 + 红线门禁断言；`codexd.py` MD5 `b26f98c8`、两 HTML、五符号逐字节不变，缓存命中率零影响、零额外 token）：
+- 新增 `DriveModeController.kt`：本地 `SharedPreferences("lumetro_voice_prefs")` 键 `auto_read_enabled` 持久化自动朗读开关；驾驶模式状态中枢（进入时记住原偏好并强制 ON，退出恢复）+ 震动反馈 + 状态监听；
+- `KeyboardVoiceBubble.kt`：① 统一 `MODE_STICKY, 0`，`syncPosition()` 固定键盘上沿居中 +18dp、84dp，不再给 AI 窗额外上移 `rowDp`，以独立 `TYPE_APPLICATION_OVERLAY` 悬浮覆盖在窗口上方，键盘收起即 `hide()`；② `BubbleProgressDrawable` 圆形底 + 状态描边 + 600ms 环形进度，驾驶模式叠蓝绿双环；③ `OnTouchListener` 手势分流：短按 <600ms 保留原两段式，长按 ≥600ms 震动并切换驾驶模式（录音中先结束本轮再切换）；④ A 层结束判定 `monitorRecording()`：录音态「轻触编辑」节点连续 2×400ms 消失 / 驾驶模式静默 10s / 硬上限（驾驶 15s、普通 20s）任一满足即自动结束，沿用 650ms+900ms 回填轮询、文本非空才提交、1.5s 去重防双发；⑤ `VoiceHost.clearText()` 清空宿主输入；⑥ `autoStartVoice()` 驾驶模式延迟 450ms 自动点开快捷栏「语音输入」；
+- `PendingStickyBar.kt`：① `🔊 朗读` 单次动作改为 `🔊 自动朗读` 持久化开关（ON 绿色），新询问窗 `onFreshQuestion()` 在 ON 时自动本地 TTS 朗读（`speakQuestion` 增加 `onFinished` 回调），同一问题重复 show 不重复播报；② 驾驶模式下播报完成 450ms 后自动开语音，形成「朗读→开语音→说完自动发→下一轮」闭环；③ 「结束」按钮退出驾驶模式；④ 系统 ASR 可用时 RecognizerIntent 增加 `COMPLETE_SILENCE_LENGTH_MILLIS`（普通 1200ms / 驾驶 800ms）与 `MINIMUM_LENGTH_MILLIS=800`；
+- `NativeAiChatWindow.kt`：`MODE_AI + rowDp` 改 `MODE_STICKY, 0`，`aiVoiceHost.clearText()`；返回键/点窗口外部退出驾驶模式；
+- 版本号 394 / `8.68-voice-drive-mode`，`verify_redline.py` 新增 v8.68 落点断言，README 徽章同步 8.68。
+
+**验证**：`tools/verify_redline.py` ALL PASS；首次编译两处 Kotlin 编译错误（`Rect.centerX()` Int→Float、`var progress` 与 `setProgress` JVM 签名冲突）已修复；`./gradlew :app:assembleRelease --no-daemon` BUILD SUCCESSFUL（58 tasks，3m07s）；aapt versionCode=394/versionName=8.68-voice-drive-mode、minSdk 24/targetSdk 34；签名 SHA-256 `d1bb29c2…` / MD5 `314c7fc6…` v2 校验通过（与 v8.67 完全一致，可直接覆盖安装）；包内 `codexd.py`/`index.html`/`chat.html` MD5 与源码一致，classes.dex 含 `auto_read_enabled` / `自动朗读` / `LUMETRO_IME_VOICE_BUBBLE` 落点；整包 204,288,194 字节，MD5 `e9553c84a338c4b0df59eb1d47eef9a2`。
+
+**交付**：`/workspace/Lumetro-v8.68-voice-drive-mode.apk`；旧包 `Lumetro-v8.67-ime-voice-two-stage.apk` 已移入临时归档（`/root/.codebuddy/artifact/2f8a7d30-9c21-4f0b-1dae-95d9b798d000/backup-apks/`），`/workspace` 仅留最终 APK、密钥与 v8.68 方案/效果图。
+
+**待实机验收**：① Ai 窗与询问窗大按钮坐标一致、悬浮覆盖 AI 窗，键盘收起无残影；② 「朗读」开关 ON/OFF 生效且重复 show 不重复朗读；③ 短按 <600ms 原两段式、长按 ≥600ms 进入/退出驾驶模式；④ 驾驶模式询问窗出现→自动朗读→450ms 自动开语音→静默 10s / 显式结束 / 15s 上限→非空自动发送→下一轮；⑤ 空文本不发送、1.5s 内不双发；⑥ 来电/音乐时 TTS 避让、退出驾驶模式恢复原朗读偏好。
+
 ## 2027-01-01 09:18 · v8.67-ime-voice-two-stage（两段式结束即发 + 询问窗精简 + AI 窗键盘联动）
 
 **依据**（用户 09:17「移除询问悬浮窗的语音、自检按钮，将输入栏另起一行。中央大按钮改为两段式，一段点击语音输入，二段点击键盘区域结束语音并直接发送。还有，在 AI 窗键盘弹出时也显示语音输入大图标按钮，同样随键盘收起隐藏」）：
@@ -8005,3 +8499,201 @@ v6.25 反馈包任务2 闲鱼搜"手机"跑 12 轮、input=71789、全价 10221�
 **交付**：Lumetro-v6.58.0-manualrec.apk（裸 apk，解压即装，不套 zip）；旧 v6.57 apk 已清理。
 **GitHub**：改动前已推 v6.53–v6.57（7d7dee1）；本版 v6.58 尚未提交/推送（如需入库另行 commit+push）。
 **待实机验收**：①点「历史记录」旁「手动编程」出录制悬浮球、开始录制；②正常操作手机（启动应用/点击/输入(长按球)/滑动/长按/拖动/多指）后点悬浮球结束，流程归档到快捷列表；③快捷列表点按可回放、长按可微调步骤；④任务归档无「流程审查」、条目无日期时间；⑤搜索/发送/回放既有功能零回归；⑥重点确认 getevent 在本机（vivo）能读到触摸、坐标正确、多指识别生效。
+
+## 2027-01-01 20:28 · v8.86-drive-shortcut-lvdou-voice-fix（移除 AI 窗大按钮 + 驾驶模式快捷键 + 绿豆 TTS 无声根修）
+
+**用户诉求**：移除 AI 窗大按钮，增加「驾驶模式」快捷键；绿豆 TTS 依旧没有声音，结合原项目代码修复。
+
+**绿豆无声根因（可复现实证）**：对比上游 `di404/lvdou-tts`，`web/js/engine.js` 的 `VOICES` 是 `[id, name, v]` 包装数组，`scripts/verify_web.mjs` 调用 `say(hello, v.v)`；本仓 `assets/lvdou/bridge.html` 把 `E.voiceOf(voiceId)` 整个包装对象传给了 `E.say()`，导致 `speed/range/pitch/cord/air/tract/shake` 全为 `undefined` → `tuner()` 把 `lf0` 全置 `NaN` → WASM 渲染 `h/n` 全 `NaN` → `b64Int16` 的 `setInt16(NaN)` 落盘为 0 → PCM 全 0 静音。Node 复现修复前 `frames=58144 nan=58144`，修复后 `rms=0.14174 peak=23304`。
+
+**改动**：
+1. `assets/lvdou/bridge.html`：`E.voiceOf(...).v` 修正音色传参；`b64Int16` 增加 `Number.isFinite` 保护；合成结果增加空 PCM / NaN 校验并通过 `onError` 上报；`onBoot('v8.86-voice-v')`。同步上游 `g2p.wasm`、`models/g2p.zg2u`。
+2. `LvdouTts.kt`：`AudioTrack` 与 `TtsAudioFocus` 统一 `USAGE_MEDIA` + `setVolume(1.0f)`，避开 ROM 独立助手音量流静音；首块 PCM 打印 `peak/rms` 供真机自证；`AudioTrack play` 打点。
+3. `KeyboardVoiceBubble.kt`：`BIG_BUTTON_ENABLED = false`，`show()` 只绑定测高/看门狗不 addView、`bringToFront` 直返；新增 `hideBubbleOnly()` 供键盘收起时不清判停链路；心跳与 `monitorRecording()` 提前到 `showing` 守卫之前；`autoStartVoiceNow()` 不再依赖 `showing`。语音快捷键点击、文本端点判停、自动提交完整保留。
+4. `WebConsoleActivity.java`：汉堡栏系统组新增「🚗 驾驶模式：开/关」快捷键（`data-cx-drive-mode`），`NativeBridge` 新增 `driveModeState()/toggleDriveMode()`，进入时强制自动朗读并自动开语音输入，退出时停朗读、停录音；`refreshDriveModeShortcut()` 同步文案；移除 `bringToFront` 调用。
+5. `tools/verify_redline.py`、`app/build.gradle.kts`（vc412 / v8.86）、`README.md` 徽章同步更新。
+
+**验证**：`verify_redline.py` ALL PASS（5 符号 + 2 HTML + P0/P1 + v8.86 落点）；直接执行真实 `bridge.html` 端到端：boot=v8.86-voice-v、ready=true 14ms、6 块共 171008 字节 PCM、peak=23304、rms=4644、0 error；`assembleRelease` BUILD SUCCESSFUL；apk SHA-256 `d1bb29c2…`，MD5 `66a3dfa84688f724e686edd2736ff3de`；包内 `bridge.html`/`g2p.wasm`/`g2p.zg2u`/`codexd.py`/2 HTML 与源码 MD5 全部一致。旧 v8.85 APK 已归档 `.archive-apks`。
+
+**待真机验收**：①AI 窗不再出现键盘上沿圆形大按钮；②汉堡栏「🚗 驾驶模式」一键开/关，开后自动语音输入与自动朗读；③绿豆试听/自动朗读实际出声，日志出现 `[LvdouTTS] first chunk ... peak=` 与 `AudioTrack play`。
+
+## 2027-01-01 20:57 · v8.87-quick-drive-lvdou-engine-inject（驾驶模式开关移入「快捷」tab 快捷键 + 绿豆初始化超时根修）
+
+**用户反馈**：v8.86 驾驶模式开关位置搞错了，要放在「快捷」tab 的「快捷键 · 点按 / 长按双快捷」里；绿豆 TTS 仍无声，附真机反馈包 `/root/uploads/1798807544234523228-FILE_1798807498722.json`。
+
+**真机日志实证（v8.86 无声根因）**：`[LvdouTTS] init start` → `asset miss favicon.ico` → 8s 后 `init TIMEOUT`；全程没有 `bridge boot`、没有 `init ready`、没有 `engine` 加载。说明 v8.87 之前的 `voice.v` 修复根本没执行到：Android 16 / vivo V2352A WebView 对 `shouldInterceptRequest` 返回资源中的 `<script type="module">` + `import './js/engine.js'` 静默加载失败，HTML 已解析（请求了 favicon）但内联 module 脚本未运行。
+
+**改动**：
+1. `LvdouTts.kt`：新增 `injectEngine()`——`onPageFinished` 时读取上游 `assets/lvdou/js/engine.js` 原文件、正则剥离顶层 `export `、用 `new Function(src+';return {28 个导出符号};')()` 注入 `window.__lvdouEngine`，再调 `window.__lvdouInit()`；`WebResourceResponse` 改 6 参构造函数，补 `Access-Control-Allow-Origin: *` / `Cache-Control: no-store` 与正确 MIME/encoding；新增 `WebChromeClient.onConsoleMessage` 与 `onReceivedError` 日志，消除 JS 报错盲区。
+2. `assets/lvdou/bridge.html`：`<script type="module">` + `import` 改为普通 `<script>`，从 `window.__lvdouEngine` 取引擎；保留 v8.86 `E.voiceOf(...).v` 根修与 PCM 有限值校验；`onBoot('v8.87-native-engine')`。
+3. 驾驶模式开关从汉堡栏移除，改为「快捷」tab 快捷键首位常驻项 `sc:builtin_drive_mode`：`KeyboardKeyBindings.BuiltinAction.DRIVE_MODE` + `isKeepFloatAction`、`AppListPanel.executeBuiltin` 统一切换逻辑（自动朗读 + 自动语音输入、保持 AI 悬浮窗常驻）、`SlotPanels.java` 首格显示「🚗 驾驶模式 / 🚗 驾驶模式：开」并即时刷新文案、`ShortcutBindingEditor.pickBuiltin` 增加可配置选项。
+4. `tools/verify_redline.py`、build.gradle.kts（vc413 / v8.87）、README 徽章同步。
+
+**验证**：`verify_redline.py` ALL PASS；按 Kotlin 注入逻辑在 Node 中完整模拟 `new Function` 注入 + 真实 bridge.html 执行：`engine injected keys=28`、`boot=v8.87-native-engine`、`ready=true 27ms`、6 块共 171008 字节 PCM、`peak=23304`、`rms=4644`、0 error；`assembleRelease` BUILD SUCCESSFUL；apk SHA-256 `d1bb29c2…`，MD5 `93b1f7760a25ce56823061997c760888`；包内 7 项资源与源码 MD5 全一致。旧 v8.86 包已归档 `.archive-apks`。
+
+**待真机验收**：①「快捷」tab 第一格出现「🚗 驾驶模式」，点按切换为「开」且 AI 悬浮窗不收起；②绿豆试听日志出现 `[LvdouTTS] engine injected`、`bridge boot=v8.87-native-engine`、`init ready=true`、`first chunk seq=... peak=` 且实际出声；③若仍有异常，新日志会出现 `js console` / `page error` 具体原因。
+
+## 2027-01-01 21:20 · 绿豆 TTS 网页版独立测试页（隔离诊断工具）
+
+**用户反馈**：v8.87「快捷」tab 驾驶模式开/关均正常；绿豆 TTS 仍无声，建议先做网页版测试。
+
+**产出**：`/workspace/lvdou-web-test.html`（单文件 206764 字节，零网络/零 fetch，双击即可离线运行）。内嵌原项目 `js/engine.js`（与 `LvdouTts.injectEngine` 相同的去 export + 28 符号导出）、`lvdou.wasm`、`g2p.wasm`、`models/lvdou.lvd`、`models/g2p.zg2u` 全部 base64，用与上游 `web/js/bean.js` 相同的 Web Audio API 播放（点击手势同步创建/恢复 AudioContext，24kHz 单声道）。
+
+**诊断能力**：440Hz 单音自检（区分设备音频输出问题）、8 音色合成、分步日志、PCM 帧/peak/rms/NaN 统计、波形绘制、WAV 下载、按 APK `bridge.html` 的 `CHUNK_FRAMES=16384` + `b64Int16` 做原生桥分块模拟（与真机 `[LvdouTTS] first chunk ... peak=` 逐项对照）。
+
+**验证**：真实 headless Chromium 打开 `file://`：引擎 16ms 就绪，拼音 `ni2 hao3 _ wo3 shi4 lv4 dou4 _ ...`，85504 帧 / 3.56s，peak=0.7112、rms=0.1417、nan=0，AudioContext `running @24000Hz`，分块模拟 6 块 / 171008B / peak=23304 / rms=4644，零 JS 错误；440Hz 自检通过。已推送系统分享卡。
+
+**分流判据**：网页版有声 → 引擎与 PCM 正确，问题在 APK 离屏 WebView 或原生 AudioTrack 播放层；网页版无声（或 440Hz 自检也无声）→ 设备/浏览器音频输出或引擎层问题。
+
+## 2027-01-01 21:32 · v8.88-lvdou-embedded-web-audio-parity（网页版有声对照后，重建 APK 绿豆链路）
+
+**用户反馈**：网页版 `lvdou-web-test.html` 的 440Hz 单音自检与绿豆合成**都有声音**。因此引擎、WASM 模型、拼音与 PCM 全部正确，断点只在 APK 的「离屏 WebView 资源加载 / AudioTrack 播放 / 音频焦点」链路。
+
+**改动**：
+1. `assets/lvdou/bridge.html` 改为**完全自包含**（与已实测有声的网页版测试页同源，198670 字节）：普通 `<script>` 内嵌去 export 的 `engine.js`（28 导出符号）、内嵌 4 个 base64 资源（lvdou.wasm / g2p.wasm / models/lvdou.lvd / models/g2p.zg2u），`E.setReader` 从 base64 解码，零 fetch、零 module、零 `shouldInterceptRequest` 资源、零 `new Function`。保留 `E.voiceOf(...).v` 与 PCM 有限值校验；新增 `onDiag(tag,msg)` 逐步把 boot/init/reading/pcm/chunks/done/error 上报到 `[LvdouTTS]` 日志。
+2. `LvdouTts.kt`：删除 `injectEngine()` 与 `engineInjected`，改为 `loadDataWithBaseURL(BASE_URL, html, ...)` 直接灌入内嵌 HTML；`shouldInterceptRequest` 对衍生请求统一 204 空响应（零触网）；新增 `Bridge.onDiag`；`AudioTrack` 补 `write` 返回值与 `release ... written=N bytes` 日志。
+3. `TtsAudioFocus.kt`：`AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK` 不再触发 `notifyLost()`。此前把 duck 与 LOSS 同等对待直接停止朗读，vivo 上输入法/语音输入/系统提示音频繁触发 duck，会把刚起播的绿豆瞬间掐断，是「有 PCM 却无声」的高概率二次根因。
+4. `tools/verify_redline.py`、build.gradle.kts（vc414 / v8.88）、README 徽章同步。
+
+**验证**：真实 Chromium 执行 v8.88 `bridge.html`：`bridge boot=v8.88-embedded`、`engineSymbols=28`、`init load ok 15ms`、`frames=85504 peak=0.71119 rms=0.14174 nan=0`、`first chunk int16peak=21660`、`chunks=6 pcmBytes=171008 ms=97`、0 error（与网页版数据完全一致）；`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；apk SHA-256 `d1bb29c2…`，MD5 `4699cabb5a91fab8f5b8dc0210cad176`；包内 7 项资源及 4 项内嵌 base64 与源码 MD5 全一致。旧 v8.87 包已归档 `.archive-apks`。
+
+**待真机验收**：试听/自动朗读应出声；日志完整序列为 `init start embedded len=...` → `bridge boot=v8.88-embedded` → `[init] load ok` → `[speak] frames=... peak=...` → `first chunk seq=... bytes=... int16peak=...` → `AudioTrack play` → `AudioTrack release ... written=171008 bytes`。任一环缺失即可精确断点。
+
+## 2027-01-01 22:08 · v8.89-voice-glow-overlay-drive-autostart（驾驶模式打开双窗默认语音 + 输入框半透明炫酷光条）
+
+**用户诉求**：①「快捷」栏驾驶模式开启后，每次打开 AI 窗或询问窗都默认激活语音输入；②把原语音大按钮改造成半透明长方形炫酷特效覆盖在输入框上层，既保留功能又不影响界面；③询问窗与 AI 窗都要实现。
+
+**改动**：
+1. `KeyboardVoiceBubble.kt`：恢复 `BIG_BUTTON_ENABLED = true`，但形态彻底改造——`VoiceOverlayDrawable`（半透明深色薄底 + 流光渐变扫过 + 呼吸霓虹描边 + 底缘 16 根动态声波条 + 长按进度线，1400ms ValueAnimator 仅在浮层可见时运行）。拆成两层独立浮窗：视觉层 `FLAG_NOT_TOUCHABLE` 完整透传输入框编辑；右侧 82dp 热区层保留短按说话/结束、长按 600ms 切驾驶模式，不挡输入文字。`VoiceHost` 新增 `inputRect()` 与 `refreshInputRect()`，`syncPosition()` 按宿主矩形同步两层几何，无宿主矩形时按键盘上沿推算 62dp 输入条兜底；心跳、看门狗、文本端点判停、自动提交与节点 recycle 全保留。
+2. `PendingStickyBar.kt`：`stickyVoiceHost().inputRect()` 返回原生 `editView` 的 `getLocationOnScreen` 矩形；`attach()` 两处在驾驶模式开启且未启用自动朗读时补 `autoStartVoice(ctx)`（自动朗读开启时由 `onFreshQuestion` 在播报后激活，避免抢麦）。
+3. `WebConsoleActivity.java`：新增 `promptRect` 与 `NativeBridge.aiPromptRect(left,top,width,height)`（主线程内 `web.getLocationOnScreen` 换算屏幕坐标）；`injectVoiceSubmitHook` 注入 `window.__cxPromptRect`，监听 resize/scroll/focus/input 并由 `syncPosition` 每 400ms 主动刷新；`aiVoiceHost` 实现 `inputRect()/refreshInputRect()`；`attachAiVoiceBubble()` 与 `applyKeyboardLift(kb>0)` 在驾驶模式开启时调 `autoStartVoice(this)`（幂等）。
+4. `tools/verify_redline.py`、build.gradle.kts（vc415 / v8.89）、README 徽章同步。
+
+**验证**：`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；apk SHA-256 `d1bb29c2…`，MD5 `baf4d47a6109d3c76a3c1b2f088e7a1c`；包内 `bridge.html`/`engine.js`/`codexd.py`/2 红线 HTML 与源码 MD5 全一致。旧 v8.88 包已归档 `.archive-apks`。
+
+**待真机验收**：①驾驶模式开→打开询问窗或 AI 窗即自动点开语音输入（自动朗读开时读完问题后开）；②弹键盘时输入框上层出现半透明流光声波长方形，左侧可正常打字、右侧点击说话/长按切驾驶模式；③日志出现 `voice overlay rect=...` 及 `drive auto start voice`。
+
+## 2027-01-01 22:27 · v8.90-glow-align-chat-longpress-autosend（光条精确对齐输入区 + 覆盖「对话」Web 槽 + 还原长按驾驶模式与文本自动发送）
+
+**用户反馈**：①特效层没正确覆盖输入框；②希望把驾驶模式光条同时应用到「对话」模式界面（Web 内嵌）；③还原此前长按大按钮开启驾驶模式、检测输入框内容自动发送的能力。
+
+**四处根因（代码实证）**：
+1. `aiPromptRect` 把 WebView `getBoundingClientRect()` 的 CSS px 直接当屏幕物理 px 用；前端 viewport=device-width，1 CSS px = 1 dp = density 物理 px，漏乘 density 导致光条缩到 1/density 并偏移到输入区之外。
+2. 只取 `#prompt` 单行 textarea 矩形，未覆盖 `.composer` 整个输入区（文本 + 工具/发送行），视觉上高度过窄且位置偏上。
+3. 初始挂载顺序：`attachAiVoiceBubble()` 在 `aiFloatRoot addView` 之前调用，`show()` 幂等不重挂，导致 `aiFloatRoot`/询问窗窗口排在光条之上把它盖住。
+4. `monitorRecording()` 与看门狗强依赖 `showing`，`hideBubbleOnly()` 后判停链断，文本自动发送丢失；后台 Web 槽上报的矩形还会覆盖活动槽。
+
+**改动**：
+1. `WebConsoleActivity.java`：新增 `NativeBridge.aiInputGeometry(slot, boxL/T/W/H, taL/T/W/H)`，JS 以 CSS px 上报 `.composer`（视觉光条）与 `#prompt`（热区行），原生按 `density` × `web.getLocationOnScreen` 换算屏幕物理坐标；仅接受 `slot == activeSlot`；`VoiceHost` 新增 `hotRect()`，热区落在 `#prompt` 行右侧、不遮挡 `#btnSend`；`__cxPromptRect` 监听 resize/scroll/focus/input/visualViewport/MutationObserver；`switchSlot` 切到 Web 槽重测/切到槽0收光条；`ensureAiFloatShown` 在 `aiWm.addView(aiFloatRoot)` 后 `KeyboardVoiceBubble.bringToFront(true)`。
+2. `KeyboardVoiceBubble.kt`：视觉层几何改由 `host.inputRect()` + `host.hotRect()` 精确驱动，宿主矩形未就绪 800ms 内不闪 fallback；`show()` 在宿主/窗口上下文变化时重建两层浮窗杜绝 z-order 反超；新增 `monitorActive` 与 `hideVisualOnly()`，文本端点判停、独立看门狗与回填自动发送脱离 `showing`，键盘收起但已有文字时直接提交；长按 600ms 切驾驶模式后若输入窗在场即自动开语音，进度线画在光条顶部。
+3. `PendingStickyBar.kt`：`stickyVoiceHost()` 补 `hotRect()`；`wm.addView` 后 `bringToFront(true)`；退出驾驶模式改用 `hideVisualOnly()` 保留进行中语音闭环。
+4. `tools/verify_redline.py`、build.gradle.kts（vc416 / v8.90）、README 徽章同步。
+
+**验证**：`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；v2 签名 `d1bb29c2…`（DN=CN=Android Debug, O=Android, C=US）；versionCode=416；包内 codexd.py / chat.html / index.html / bridge.html MD5 与源码一致；dex 含 `aiInputGeometry`/`__cxPromptRect`/`onLongPress`。旧 v8.89 包归档 `.archive-apks`。
+
+**交付**：`/workspace/Lumetro-v8.90-glow-align-chat-longpress-autosend.apk`，MD5 `b1c421359a41bc0da44f86046a721971`。
+**待真机验收**：①「对话」槽与询问窗的光条完整贴合输入区、不遮挡发送键；②右侧热区短按说话/结束、长按 600ms 切驾驶模式；③语音识别文本出现并静默后自动提交；④驾驶模式开时打开对话/询问窗仍自动激活语音。
+
+## 2027-01-02 00:18 · v8.91-glass-glow-native-rect-drive-switch（光条贴合原生输入栏 + 玻璃虹彩升级 + Web 键盘发送 + 驾驶模式切页续语音）
+
+**用户反馈**：AI 窗「快捷」页光条覆盖偏高（截图实证跨到快捷键第二行），特效不够高级；「对话」「模式」Web 输入框希望支持键盘直接发送；驾驶模式开启后切页会换新键盘导致语音终止，建议切页时重弹键盘顺带重新触发语音输入。
+
+**根因**：v8.90 槽0 原生输入栏无 `VoiceHost.inputRect()`，光条走 `fallbackInputRect`（键盘上沿 -62dp），比真实 EditText 高出约 40dp；且槽0 宿主仍指向 Web `aiVoiceHost`，语音文本镜像与提交都落在隐藏 WebView 上。
+
+**改动**：
+1. `WebConsoleActivity.java`：新增 `searchVoiceHost`（直接取 `SearchPanel.input()` 的 `getLocationOnScreen` 矩形与右侧热区，提交走 `IME_ACTION_SEND` 复用既有发送链路），`attachAiVoiceBubble()` 按 `activeSlot == 0` 选宿主；`injectVoiceSubmitHook` 给 `#prompt` 加 `enterkeyhint="send"`，并补 bubble 阶段 Enter 兜底发送（检查 `defaultPrevented` 防重复）；新增 `restartKeyboardAndDriveVoice()`，`switchSlot` 时复位旧录音态→收旧键盘→重弹新输入框键盘→自动续接语音。
+2. `KeyboardVoiceBubble.kt`：`VoiceOverlayDrawable` 升级为玻璃拟态渐变底 + 斜向镜面扫光 + 虹彩呼吸描边/三层外柔光 + 四角精密卡扣 + 26 根上下镜像声波 + 底部长按流光进度；新增 `resetVoiceForPageSwitch()`、`autoStartVoiceNow()` 等 IME 就绪重试、`syncPosition()` IME source 变化自动重武装语音。
+3. `tools/verify_redline.py`、build.gradle.kts（vc417 / v8.91）、README 徽章同步。
+
+**验证**：`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…`；versionCode=417。旧 v8.90 包归档 `.archive-apks`。
+**交付**：`/workspace/Lumetro-v8.91-glass-glow-native-rect-drive-switch.apk`。
+
+## 2027-01-02 00:35 · v8.92-sticky-glow-offswitch-rebind-math-tts（询问窗光条/自动发送 + 关驾驶模式切页重绑 + 绿豆数学符号读法）
+
+**用户反馈**：①截图中光条错位只在驾驶模式关闭时切换页面出现，开启时正常；②询问窗没有覆盖特效和自动发送；③询问绿豆 TTS 是否不支持英文字母和数学符号。
+
+**根因（代码实证）**：
+1. v8.91 `switchSlot` 删掉了 `else { attachAiVoiceBubble(); }`，而 `restartKeyboardAndDriveVoice()` 在驾驶模式关闭时直接 return，导致关驾驶模式切到「对话」后光条仍挂在旧宿主、坐标超过 800ms 回退到 `fallbackInputRect`（键盘上沿 -56dp），正好压在 `.row` 工具行与底部槽栏之间（与截图吻合）。
+2. `KeyboardVoiceBubble.show()` 仍保留 v8.68 守卫 `if (PendingStickyBar.isShown()) return@post`，把询问窗自己的 `show(ctx)` 一并拦截，询问窗从未挂上光条/热区，自然也无法触发快捷语音与自动发送。
+3. 真实 G2P WASM 实测：`"Hello" -> "ei1 chi5 yi4 ai4 er5 ai4 er5 ou1"`（英文逐字母拼读）、`"AI" -> "ei1 ai4"`、`"123" -> "yi1 bai3 er4 shi2 san1"`、`"2+2=4" -> "er4 er4 si4"`（运算符被丢弃）、`"+ - × ÷ = %" -> ""`（纯符号句被 `toReading` 过滤而静音）。
+
+**改动**：
+1. `WebConsoleActivity.java`：`switchSlot` 恢复 `else { attachAiVoiceBubble(); aiVoiceHost.refreshInputRect(); }`，驾驶模式开/关切页都会重绑宿主并重测输入区。
+2. `KeyboardVoiceBubble.kt`：移除 `show()` 中误拦询问窗的 `PendingStickyBar.isShown()` 守卫（宿主归属由调用方保证）；`PendingStickyBar.attach()` 两处 `show(ctx)` 后补 `bringToFront(true)`。
+3. `LvdouTts.kt`：新增 `normalizeForG2p()`，把 `+ − × ÷ = ≥ ≤ ≠ ≈ ± √ ∞ π ° % $ ¥ € £ & @ #` 及数字后的 `%` 转成中文读法送入 G2P；数学上下文的 `*` 读「乘」。实测 `"2+2=4" -> "er4 jia1 er4 deng3 yu2 si4"`、`"$100" -> "mei3 yuan2 yi1 bai3"`、`"50%" -> "bai3 fen1 zhi1 wu3 shi2"`、`"√9=3" -> "gen1 hao4 jiu2 deng3 yu2 san1"`。英文仍为上游逐字母拼读（未改模型）。
+4. `tools/verify_redline.py`、build.gradle.kts（vc418 / v8.92）、README 徽章同步。
+
+**验证**：真实 G2P WASM 样本对照；`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…`；versionCode=418。旧 v8.91 包归档 `.archive-apks`。
+**交付**：`/workspace/Lumetro-v8.92-sticky-glow-offswitch-rebind-math-tts.apk`，MD5 `1c0b3769eb3760d920dca4019e8b410c`。
+
+## 2027-01-02 00:51 · v8.93-lvdou-letter-spelling-speak-refocus（绿豆字母表中文谐音 + 朗读结束回焦输入框呼出键盘）
+
+**用户反馈**：①绿豆 TTS 读英文字母表为何奇怪、拼音和英语混着来；②「对话」这类界面希望朗读完后对焦输入框呼出键盘。
+
+**根因（真实 G2P WASM 实测）**：
+`g2p.zg2u` 是中文拼音模型，ASCII 字母被按拼音首字母/缩略词解码：`"A B C" → "ei1 zi4 jie2 xi1"`（诶·字节·西）、`"B" → "zi4 jie2"`、`"Hello" → "ei1 chi5 yi4 ai4 er5 ai4 er5 ou1"`；只有 A 恰好输出 `ei1` 接近英语，于是听感上「拼音和英语混着来」。
+自动朗读链路 `WebConsoleActivity.NativeBridge.aiAutoSpeak()` 传 `onDone=null`，朗读结束无任何后续动作。
+
+**改动**：
+1. `LvdouTts.kt`：新增 `LETTER_PRONUNCIATIONS`（26 字母经真实 G2P 逐一校验的中文近音字，如 B→逼 bi1、F→艾夫 ai4 fu1、H→诶吃 ei5 chi1、W→达不溜 da2 bu4 liu1、X→诶克斯 ei5 ke4 si1、Z→贼伊 zei2 yi1）与 `spellEnglishLetters()`，在 `normalizeForG2p()` 末尾逐字母替换并空格分隔。`"A B C" → "ei1 bi1 xi1"`、`"A..Z" → "ei1 bi1 xi1 di1 yi1 ai4 fu1 ji1 ei5 chi1 ai4 ei5 jie2 kai1 ai4 le4 ai4 mu3 en1 ou1 pi2 qiu1 a1 er3 ei5 si1 ti1 you1 wei1 da2 bu4 liu1 ei5 ke4 si1 wai1 zei2 yi1"`。仅影响绿豆分支，系统 TTS 不变。
+2. `WebConsoleActivity.java`：`aiAutoSpeak()` 传入 `onDone`（Kotlin 函数类型需显式 `return kotlin.Unit.INSTANCE`），朗读结束后在当前 AI 浮层对焦并呼出键盘：槽0 走 `focusAndForceImeFloat(searchPanel.input())`，Web 槽走 `focusPromptAndShowKeyboard(0)`，并重挂光条；驾驶模式下再幂等补一次 `KeyboardVoiceBubble.autoStartVoice()`。
+3. `tools/verify_redline.py`、build.gradle.kts（vc419 / v8.93）、README 徽章同步。
+
+**验证**：真实 G2P WASM 全字母表对照；`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…`；versionCode=419；包内新增谐音常量已核对。旧 v8.92 包归档 `.archive-apks`。
+**交付**：`/workspace/Lumetro-v8.93-lvdou-letter-spelling-speak-refocus.apk`。
+
+## 2027-01-02 08:22 · v8.94-lvdou-dict-g2p-sync（同步线上原版词典版 G2P 资源）
+
+**用户反馈**：实听原版 B 不读「字节」，质疑我们 G2P 资源与原版不一致。
+
+**核查实证**：抓取线上体验页 `https://di404.github.io/lvdou-tts/` 真实资源，发现线上 `engine.js` 已切换为 `g2p.wasm?v=2`（18225B，`88d03af6…`）+ `models/g2p-dict.zg2u?v=1`（50204B，`357a3359…`），而 APK 内嵌仍是旧版 `g2p.wasm`（16080B）+ `g2p.zg2u`（10637B）。线上词典模型对孤立 `B` → `zi4 jie2`（与中文「字节」音素序列完全相同），对连续 `ABCDEFG` → `ei1 bi4 xi1 di4 yi4 ai4 fu5 ji4`（B 读 `bi4`，非「字节」），证实两种读法取决于字母是否连写，且线上 G2P 词典覆盖明显优于旧版。
+
+**改动**：
+1. `app/src/main/assets/lvdou/`：同步线上 `g2p.wasm` 与 `models/g2p-dict.zg2u`，移除旧 `models/g2p.zg2u`（备份 `/tmp/g2p.zg2u.old`）。
+2. `bridge.html` 与 `/workspace/lvdou-web-test.html`：内嵌 base64 同步为上述 2 份新资源，键名与 `G2P.model` 同步改为 `models/g2p-dict.zg2u`；`setReader` 去 `?`/`./` 后查 ASSETS 天然兼容，零 fetch / 零拦截 / 零 module。
+3. `LvdouTts.kt` 注释、`tools/verify_redline.py`、build.gradle.kts（vc420 / v8.94）、README 徽章同步。v8.93 字母谐音映射在新词典模型下全字母表读音回归验证一致。
+
+**验证**：4 份内嵌资源解码 MD5 与线上逐份一致；真实 G2P 新词典回归字母表与中文多音字；`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…`；versionCode=420；包内 bridge.html / g2p.wasm / g2p-dict.zg2u / 缓存红线 3 文件 MD5 与源码一致；旧 g2p.zg2u 已从 APK 移除。旧 v8.93 包归档 `.archive-apks`。
+**交付**：`/workspace/Lumetro-v8.94-lvdou-dict-g2p-sync.apk`。
+
+## 2027-01-02 09:28 · v8.95-archive-newsession-tts-knobs-exit（AI窗会话自动归档 + 绿豆完整调节 + 询问窗双层退出）
+
+**用户三项需求**：①AI 窗隐藏时自动归档会话、下次打开新会话，汉堡侧边栏增加「归档会话」项；②绿豆 TTS 完整调节；③询问窗口语化退出不全，希望结合用户指令与模型回复强化退出。
+
+**改动**：
+1. 会话归档：`ArchivedSessionsSheet.kt`（新建，本地 SharedPreferences 最多 50 条，sid/首条用户消息标题/时间/槽位）；`WebConsoleActivity.collapseAiFloat()` 入口触发 `archiveActiveSessionOnCollapse()`（仅会话≥2条消息、无挂起询问、任务空闲时归档），`NativeBridge.cxArchiveCurrent()` 落库后调 `rotateSession()` 复用前端 `newSession()`（恢复原 workMode、同步 `cx.slot.sid.i` 与 `cxSlotSid`）实现下次打开即新会话；侧栏新增 `📦 归档会话 (N)`，点开原生卡片支持打开/删除归档与立即开启新会话，`refreshAutoReadShortcut()` 同步数量。
+2. 绿豆完整调节：`bridge.html` 的 `window.__lvdouSpeak(text, voiceId, seq, knobsJson)` 在原版音色基线之上叠加并限幅 pitch/range/tract/speed/cord/air/shake/crowd + place；`LvdouTts.kt` 新增 KNOB_SPECS/PLACES 与仅存用户显式改项的 `knobsJson()`（不改项沿用音色基线，如「小朋友」pitch=6.5）；`TtsSettingsSheet.kt` 改为可滚动卡片，8 个 SeekBar + 4 种场景 + 恢复默认 + 试听。
+3. 询问窗双层退出：`PendingStickyBar.kt` 新增 `isExitUserIntent()`（整句宽匹配 + 口语短语，含「不要退出/继续/退出导航」误伤保护）与 `isExitModelReply()`（「退下啦」「有事情再告诉我」「不打扰了」等告别语）；提交命中用户退出即本地零 token 关窗清挂起，不再送给模型耗一轮；`attach()` 命中模型告别语即兜底关窗。
+4. `tools/verify_redline.py`、build.gradle.kts（vc421 / v8.95）、README 徽章同步。
+
+**验证**：正则语料 20 条对照（口语化退出全部命中、动作/否定指令零误伤）；`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…`；versionCode=421；包内 bridge.html/G2P 新词典/缓存红线 3 文件 MD5 与源码一致；新功能字符串常量已核对入包。旧 v8.94 包归档 `.archive-apks`。
+**交付**：`/workspace/Lumetro-v8.95-archive-newsession-tts-knobs-exit.apk`。
+**待真机验收**：AI 窗收起→重开是否新会话且侧栏归档列表可回看；绿豆 8 旋钮+场景调节是否实时生效；口语化退出与告别语兜底关窗。
+
+## 2027-01-02 10:20 · v8.96-revert-archive-tts-knobs-exit（撤销误加的会话归档，保留绿豆完整调节与询问窗双层退出）
+
+**用户纠正**：v8.95 中「AI窗对话界面的会话」被误解为「快捷」原生指令栏，实际指截图所示 WebView 内嵌的「对话」槽；且用户明确「会话归档可以不做，因为我们有历史会话用起来一样」（`chat.html` 已有 `/api/sessions` 历史会话列表、搜索、打开、删除）。要求先恢复再做正确修改。
+
+**回退（先恢复）**：
+1. 删除新建的 `ArchivedSessionsSheet.kt`。
+2. `WebConsoleActivity.java`：移除 `collapseAiFloat()` 中的归档调用、`archiveActiveSessionOnCollapse()`、`rotateSession()`、`restoreArchivedSession()`、`openArchivedSessions()`、`deleteArchivedSessionRemote()`、`NativeBridge.cxArchiveCurrent/archivedSessionCount/openArchivedSessions`、汉堡侧栏 `📦 归档会话 (N)` 注入，恢复 `refreshAutoReadShortcut()` 仅同步自动朗读文案。
+3. `tools/verify_redline.py`：断言改为确认归档相关符号已清零，保留绿豆调节与双层退出断言；build.gradle.kts（vc422 / v8.96）、README 徽章同步。
+
+**保留**：v8.95 的绿豆 TTS 完整声学调节（8 旋钮 + 4 场景 + 恢复默认）、询问窗双层退出（用户口语指令 + 模型告别语），以及 v8.94 的线上词典版 G2P。
+
+**验证**：`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…`；versionCode=422；包内 6 项资源 MD5 与源码一致；dex 确认归档字符串清零、调节/退出常量在场。旧 v8.95 包归档 `.archive-apks`。
+**交付**：`/workspace/Lumetro-v8.96-revert-archive-tts-knobs-exit.apk`。
+
+## 2027-01-02 11:55 · v8.97-chat-newsession-ltvox-bilingual-presets（对话槽重开新会话 + LtVox 中英双语 TTS 与自定义调节预设）
+
+**用户三项需求**：①隐藏 AI 窗再次打开并切到 Web 内嵌「对话」界面应以新会话进行，旧会话留在历史会话；②TTS 支持把自定义调节保存为选项；③把离线 TTS 更换为 `https://github.com/lotsbiss/ltvox-esp32c3.git`。
+
+**改动**：
+1. 「对话」槽重开新会话（`WebConsoleActivity.java`）：`collapseAiFloat()` 在真正隐藏时置 `chatNewSessionOnOpen=true`；重开时若已停在槽1或首次 `switchSlot(1)`，消费标记并延迟调用 `rotateChatSlotSession(1)`，复用前端 `newSession()`（POST /api/sessions + 清屏 + meta），同步 `cx.slot.sid.1` 与 `cxSlotSid(1)`；旧会话不删除，可从历史会话打开；有挂起询问或任务忙时跳过；槽2/3 不受影响。
+2. LtVox 轻语替换绿豆：`assets/ltvox/bridge.html` 自包含 2.18MB（线上同源 WASM + 共享声学 441484B + 声码器 135792B + 中英词库 735408B + 3 声线各 10864B），零 Worker/fetch/module/eval，Asyncify 每 1600 点（100ms @16kHz）通过 `LtVoxBridge.onChunk` 回传 PCM16LE；`LtVoxTts.kt` 替代 `LvdouTts.kt`，16kHz AudioTrack、USAGE_MEDIA、`TtsAudioFocus`、重初始化与首块峰值日志均沿用；`AiSpeaker`/`TtsSettingsSheet`/`MessageActionSheet`/`TtsAudioFocus` 引用同步；旧 `assets/lvdou/` 与旧许可移除，附 Apache-2.0 `ltvox_LICENSE.txt` + `ltvox_NOTICE.txt`。默认引擎改为 LtVox，兼容旧「lvdou」偏好，系统 TTS 缺中文数据仍自动回退 LtVox。无需任何 G2P/字母谐音 hack，英文与中英混读由 CMUdict 词库原生处理。
+3. 调节与预设：`TtsSettingsSheet` 提供 3 声线（含双声混合与比例滑块）× 6 语气 + 语速/音调/停顿 3 滑块；`LtVoxTts` 新增 `Preset` 与 `saveCurrentAsPreset/applyPreset/deletePreset`（SharedPreferences 最多 12 组），面板内输入名称保存，点按套用、长按删除。
+4. `tools/verify_redline.py`、build.gradle.kts（vc423 / v8.97）、README 徽章同步；`/workspace/ltvox-web-test.html` 保存线上自包含试音页。
+
+**验证**：Node 以 bridge.html 原码实测中英混合句输出 56800 点 / 36 块 / 113600B / peak 23196 零报错；真实 WASM 中文、英文、中英混排、多角色标签四组样本均正常出声；`verify_redline.py` ALL PASS；`assembleRelease` BUILD SUCCESSFUL；签名 `d1bb29c2…`；versionCode=423；包内 bridge.html/许可/缓存红线 3 文件 MD5 与源码一致，旧 lvdou 资产清零，dex 新功能字符串已核对。旧 v8.96 包归档 `.archive-apks`。
+**交付**：`/workspace/Lumetro-v8.97-chat-newsession-ltvox-bilingual-presets.apk`。
+**待真机验收**：AI 窗收起→重开切「对话」为新会话且历史会话可回看；侧栏「🗣 朗读引擎」中 LtVox 英文/中英混读与自定义预设保存套用。

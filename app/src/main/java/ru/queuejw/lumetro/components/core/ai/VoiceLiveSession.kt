@@ -86,7 +86,6 @@ class VoiceLiveSession(
     private var bargeRecorder: AudioRecord? = null
     private var echo: AcousticEchoCanceler? = null
     private var player: AudioTrack? = null
-    private var tts: TextToSpeech? = null
     private var recognizer: SpeechRecognizer? = null
     private var consecutiveErrors = 0
     /** v8.63: 离线引擎不可用时自动回退在线识别，避免 vivo 等 ROM 直接 error=2/13 死循环。 */
@@ -117,7 +116,6 @@ class VoiceLiveSession(
             val track = buildPlayer()
             player = track
             thread(name = "VoiceLive playback") { play(track) }
-            initTts()
             state = State.LISTENING
             ExternalLogger.log(TAG, "start ok rate=$INPUT_RATE mode=recognizer-loop", force = true)
             startListeningLoop()
@@ -366,69 +364,27 @@ class VoiceLiveSession(
 
     // ============ TTS 播报 ============
 
-    private fun initTts() {
-        if (tts != null) return
-        try {
-            tts = TextToSpeech(ctx.applicationContext) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    tts?.setLanguage(Locale.CHINESE)
-                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {
-                            main.post { if (!closed) state = State.SPEAKING }
-                        }
-                        override fun onDone(utteranceId: String?) {
-                            main.post {
-                                if (!closed) {
-                                    stopBargeDetector()
-                                    if (TtsAudioFocus.isHeldBy(VoiceLiveSession)) {
-                                        TtsAudioFocus.abandon(VoiceLiveSession)
-                                    }
-                                    state = State.LISTENING
-                                    startListeningLoop()
-                                }
-                            }
-                        }
-                        override fun onError(utteranceId: String?) {
-                            main.post {
-                                if (!closed) {
-                                    stopBargeDetector()
-                                    if (TtsAudioFocus.isHeldBy(VoiceLiveSession)) {
-                                        TtsAudioFocus.abandon(VoiceLiveSession)
-                                    }
-                                    state = State.LISTENING
-                                    startListeningLoop()
-                                }
-                            }
-                        }
-                    })
-                } else {
-                    ExternalLogger.log(TAG, "TTS init failed status=$status", force = true)
-                }
-            }
-        } catch (e: Exception) {
-            ExternalLogger.log(TAG, "TTS init FAILED: ${e.message}", force = true)
-        }
-    }
-
-    /** 语音播报询问/回复；用户开口立即打断。 */
+    /** 语音播报询问/回复；用户开口立即打断。v8.85 统一走 AiSpeaker 分流。 */
     fun speak(text: String) {
         val clean = text.trim()
         if (closed || clean.isEmpty()) return
-        initTts()
-        val engine = tts ?: return
-        if (!TtsAudioFocus.request(ctx, VoiceLiveSession) { stopSpeaking() }) return
         stopRecognition()
         speakStartedAt = System.currentTimeMillis()
         state = State.SPEAKING
         startBargeDetector()
-        engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "voice_live_${System.currentTimeMillis()}")
-        ExternalLogger.log(TAG, "speak len=${clean.length}", force = true)
+        AiSpeaker.speak(ctx, VoiceLiveSession, clean) {
+            if (!closed) {
+                stopBargeDetector()
+                AiSpeaker.abandon(VoiceLiveSession)
+                state = State.LISTENING
+                startListeningLoop()
+            }
+        }
     }
 
     fun stopSpeaking() {
         stopBargeDetector()
-        if (TtsAudioFocus.isHeldBy(VoiceLiveSession)) TtsAudioFocus.abandon(VoiceLiveSession)
-        try { tts?.stop() } catch (_: Throwable) {}
+        AiSpeaker.stop(VoiceLiveSession)
         playback.clear()
         pendingBytes.set(0)
         if (!closed && !recognizing) state = State.LISTENING
@@ -473,8 +429,6 @@ class VoiceLiveSession(
         stopRecognition()
         stopSpeaking()
         playback.add(ByteArray(0))
-        try { tts?.shutdown() } catch (_: Throwable) {}
-        tts = null
         ExternalLogger.log(TAG, "stopped", force = true)
         main.post { onStop() }
     }

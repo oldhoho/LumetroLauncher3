@@ -41,11 +41,16 @@ class KeyboardKeyBindings(context: Context) {
         const val ONE_KEY_FREEZE = "one_key_freeze"    // 「已冻结」键长按：一键冻结冻结列表应用
         const val POWER_SAVE = "power_save"            // 「控制/省电」键长按：省电暗幕图层
         const val LOCK_MODE = "lock_mode"              // 「隐藏/锁定」键长按：隐藏并锁定图层
+        const val DRIVE_MODE = "drive_mode"            // v8.87: 「快捷」tab 驾驶模式开关（自动朗读 + 自动语音）
 
         /** v7.39: 这三个列表动作只刷新悬浮窗内的应用列表，不收起 AI 悬浮窗。 */
         @JvmStatic
         fun isListAction(action: String): Boolean =
             action == FROZEN_LIST || action == UNFROZEN_LIST || action == ALL_LIST
+
+        /** v8.87: 列表动作与驾驶模式切换都要求 AI 悬浮窗常驻。 */
+        @JvmStatic
+        fun isKeepFloatAction(action: String): Boolean = isListAction(action) || action == DRIVE_MODE
     }
 
     data class Binding @JvmOverloads constructor(
